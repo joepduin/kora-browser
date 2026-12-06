@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, ipcMain, Menu, safeStorage } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, safeStorage, shell } from 'electron';
 import { IPC } from '../shared/ipc';
 import type {
   AgentProfile,
@@ -290,6 +290,7 @@ function createWindow(dataDir: string): void {
     portableExePath: process.env.PORTABLE_EXECUTABLE_FILE || undefined,
     appPid: process.pid,
     onProgress: (ev) => sendToRenderer(IPC.EVENT_UPDATE_PROGRESS, ev),
+    onOpenInstaller: (installerPath) => shell.openPath(installerPath),
     onRequestQuit: () => {
       browserManager?.destroyAll();
       app.quit();
@@ -316,6 +317,22 @@ function createWindow(dataDir: string): void {
   ipcMain.handle(IPC.UPDATER_BACKUP, () => ({
     backupPath: createDataBackup(dataDir, backupsDir),
   }));
+  ipcMain.handle(IPC.UPDATER_OPEN_INSTALLER, async () => {
+    const p = updater.getLastDownloadedInstallerPath();
+    if (!p || !fs.existsSync(p)) {
+      return { ok: false, error: 'Nog geen gedownloade installer gevonden.' };
+    }
+    const err = await shell.openPath(p);
+    return { ok: err === '', error: err || undefined };
+  });
+  ipcMain.handle(IPC.UPDATER_REVEAL_INSTALLER, async () => {
+    const p = updater.getLastDownloadedInstallerPath();
+    if (!p || !fs.existsSync(p)) {
+      return { ok: false };
+    }
+    shell.showItemInFolder(p);
+    return { ok: true };
+  });
 
   const devUrl = process.env.KORA_DEV_URL;
   if (devUrl) {

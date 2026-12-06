@@ -230,6 +230,8 @@ describe('GitHubUpdater (Private Repo & Backup)', () => {
     // 4. Download + pre-update backup + SHA-256 check + auth header stripped on redirect
     const dl = await updater.downloadUpdateToTemp(check);
     expect(mock.getCdnSawAuthHeader()).toBe(false);
+    expect(dl.installerPath).toBe(path.join(backupsDir, 'downloads', 'Kora-1.0.99-win-x64-nsis.exe'));
+    expect(updater.getLastDownloadedInstallerPath()).toBe(dl.installerPath);
     expect(fs.readFileSync(dl.installerPath)).toEqual(installerBytes);
     expect(fs.existsSync(path.join(dl.backupPath, 'vault.json'))).toBe(true);
     expect(fs.existsSync(path.join(dl.backupPath, 'agents'))).toBe(true);
@@ -326,28 +328,30 @@ describe('GitHubUpdater (Private Repo & Backup)', () => {
     );
 
     const dl = await updater.downloadUpdateToTemp(check);
+    expect(dl.installerPath).toBe(
+      path.join(backupsDir, 'downloads', 'Kora-1.0.99-win-x64-portable.exe')
+    );
+    expect(updater.getLastDownloadedInstallerPath()).toBe(dl.installerPath);
     expect(fs.readFileSync(dl.installerPath)).toEqual(portableBytes);
     fs.unlinkSync(dl.installerPath);
 
-    // NSIS script: PID poll, single-quote escaping, /S --updated /D=$installDir unquoted, elevation probe, relaunch, no cmd.exe or timeout.exe
+    // NSIS fallback script: PID poll, single-quote escaping, interactive --updated (NO silent /S and NO buggy /D=)
     const nsisScript = buildWindowsUpdateScript({
       mode: 'nsis',
       appPid: 4242,
-      downloadedExePath: "C:\\Users\\Joep's PC\\Temp\\kora-update.exe",
+      downloadedExePath: "C:\\Users\\Joep's PC\\AppData\\Kora\\backups\\downloads\\Kora.exe",
       targetExePath: "C:\\Users\\Joep's PC\\AppData\\Local\\Programs\\Kora\\Kora.exe",
       logPath: "C:\\Users\\Joep's PC\\AppData\\Roaming\\Kora\\backups\\last-update.log",
     });
     expect(nsisScript).toContain("C:\\Users\\Joep''s PC\\AppData\\Local\\Programs\\Kora\\Kora.exe");
     expect(nsisScript).toContain('Get-Process -Id $appPid');
-    expect(nsisScript).toContain('/S --updated /D=$installDir');
-    expect(nsisScript).not.toContain('"/D=');
-    expect(nsisScript).toContain(".Verb = 'runas'");
-    expect(nsisScript).toContain("Start-Process -FilePath $downloadedExePath -ArgumentList '--updated'");
-    expect(nsisScript).toContain('Start-Process -FilePath $launchExe');
+    expect(nsisScript).toContain("Start-Process -FilePath $downloadedExePath -ArgumentList '--updated' -PassThru");
+    expect(nsisScript).not.toContain('/S');
+    expect(nsisScript).not.toContain('/D=');
     expect(nsisScript).not.toContain('timeout /t');
     expect(nsisScript).not.toContain('cmd.exe');
 
-    // Portable script: PID poll, retry copy with .bak backup & cleanup, relaunch
+    // Portable script: visible window title, PID + outer wrapper process wait, 40-retry .bak copy, Explorer fallback
     const portableScript = buildWindowsUpdateScript({
       mode: 'portable',
       appPid: 5150,
@@ -356,9 +360,12 @@ describe('GitHubUpdater (Private Repo & Backup)', () => {
       logPath: 'C:\\AppData\\Kora\\backups\\last-update.log',
     });
     expect(portableScript).toContain("$mode = 'portable'");
+    expect(portableScript).toContain("$Host.UI.RawUI.WindowTitle = 'Kora Update installeren...'");
     expect(portableScript).toContain('Get-Process -Id $appPid');
+    expect(portableScript).toContain('[string]::Equals($_.Path, $targetExePath, [System.StringComparison]::OrdinalIgnoreCase)');
     expect(portableScript).toContain('$bakPath = "$targetExePath.bak"');
     expect(portableScript).toContain('Copy-Item -LiteralPath $downloadedExePath -Destination $targetExePath -Force');
     expect(portableScript).toContain('Start-Process -FilePath $targetExePath');
+    expect(portableScript).toContain('Start-Process explorer.exe -ArgumentList');
   });
 });

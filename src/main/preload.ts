@@ -92,6 +92,8 @@ const api: KoraApi = {
     check: () => ipcRenderer.invoke(IPC.UPDATER_CHECK),
     downloadAndInstall: () => ipcRenderer.invoke(IPC.UPDATER_INSTALL),
     createBackup: () => ipcRenderer.invoke(IPC.UPDATER_BACKUP),
+    openDownloadedInstaller: () => ipcRenderer.invoke(IPC.UPDATER_OPEN_INSTALLER),
+    revealDownloadedInstaller: () => ipcRenderer.invoke(IPC.UPDATER_REVEAL_INSTALLER),
   },
   on: {
     chatStream: (cb) => subscribe<ChatStreamEvent>(IPC.EVENT_CHAT_STREAM, cb),

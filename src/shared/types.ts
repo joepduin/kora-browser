@@ -334,7 +334,7 @@ export interface UpdateProgressEvent {
 
 export interface UpdateInstallResult {
   started: boolean;
-  mode: 'windows_silent_installer' | 'windows_portable_replace' | 'downloaded_only';
+  mode: 'windows_interactive_installer' | 'windows_portable_replace' | 'downloaded_only';
   backupPath: string;
   installerPath: string;
   sha256: string;
@@ -417,6 +417,8 @@ export interface KoraApi {
     check(): Promise<UpdateCheckResult>;
     downloadAndInstall(): Promise<UpdateInstallResult>;
     createBackup(): Promise<{ backupPath: string }>;
+    openDownloadedInstaller(): Promise<{ ok: boolean; error?: string }>;
+    revealDownloadedInstaller(): Promise<{ ok: boolean }>;
   };
   on: {
     chatStream(cb: (ev: ChatStreamEvent) => void): () => void;

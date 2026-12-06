@@ -3,6 +3,7 @@ import {
   Archive,
   CheckCircle2,
   Download,
+  FolderOpen,
   GitBranch,
   RefreshCw,
   ShieldCheck,
@@ -45,12 +46,16 @@ export const UpdateModal: React.FC<Props> = ({
   const [installing, setInstalling] = useState(false);
   const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(null);
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
+  const [downloadedInstallerPath, setDownloadedInstallerPath] = useState('');
   const [backupNotice, setBackupNotice] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => {
     const unsub = window.kora.on.updateProgress((ev) => {
       setProgress(ev);
+      if (ev.installerPath) {
+        setDownloadedInstallerPath(ev.installerPath);
+      }
     });
     return unsub;
   }, []);
@@ -59,6 +64,7 @@ export const UpdateModal: React.FC<Props> = ({
     if (!open) return;
     setErrorMsg('');
     setBackupNotice('');
+    setDownloadedInstallerPath('');
     void (async () => {
       const [bi, cfg] = await Promise.all([
         window.kora.updater.getBuildInfo(),
@@ -119,7 +125,10 @@ export const UpdateModal: React.FC<Props> = ({
     setInstalling(true);
     try {
       const res = await window.kora.updater.downloadAndInstall();
-      if (!res.started) {
+      if (res.installerPath) {
+        setDownloadedInstallerPath(res.installerPath);
+      }
+      if (!res.started || res.mode === 'windows_interactive_installer') {
         setBackupNotice(res.message);
       }
     } catch (err) {
@@ -310,6 +319,33 @@ export const UpdateModal: React.FC<Props> = ({
                     />
                   </div>
                 )}
+              </div>
+            )}
+
+            {downloadedInstallerPath && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() =>
+                    void window.kora.updater.openDownloadedInstaller().then((r) => {
+                      if (!r.ok) {
+                        setErrorMsg(r.error || 'Kon de gedownloade installer niet openen.');
+                      }
+                    })
+                  }
+                >
+                  <Download size={13} />
+                  <span>Installer handmatig openen</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void window.kora.updater.revealDownloadedInstaller()}
+                >
+                  <FolderOpen size={13} />
+                  <span>Map openen</span>
+                </button>
               </div>
             )}
           </div>

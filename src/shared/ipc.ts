@@ -54,6 +54,8 @@ export const IPC = {
   UPDATER_CHECK: 'updater:check',
   UPDATER_INSTALL: 'updater:install',
   UPDATER_BACKUP: 'updater:backup',
+  UPDATER_OPEN_INSTALLER: 'updater:openInstaller',
+  UPDATER_REVEAL_INSTALLER: 'updater:revealInstaller',
 
   EVENT_CHAT_STREAM: 'event:chat-stream',
   EVENT_AGENT_STATUS: 'event:agent-status',

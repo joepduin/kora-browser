@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type {
   BuildInfo,
@@ -37,6 +36,15 @@ function psSingleQuote(val: string): string {
   return `'${val.replace(/'/g, "''")}'`;
 }
 
+function appendUpdateLog(logPath: string, message: string): void {
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.appendFileSync(logPath, `${new Date().toISOString()} ${message}\n`, 'utf8');
+  } catch {
+    // ignore logging failure
+  }
+}
+
 export function buildWindowsUpdateScript(opts: {
   mode: 'nsis' | 'portable';
   appPid: number;
@@ -50,8 +58,9 @@ export function buildWindowsUpdateScript(opts: {
   const logLit = psSingleQuote(opts.logPath);
   const pidNum = Math.max(0, Math.floor(opts.appPid));
 
-  return [
+  const header: string[] = [
     `$ErrorActionPreference = 'Stop'`,
+    `$Host.UI.RawUI.WindowTitle = 'Kora Update installeren...'`,
     `$mode = ${modeLit}`,
     `$appPid = ${pidNum}`,
     `$downloadedExePath = ${downloadedLit}`,
@@ -67,7 +76,9 @@ export function buildWindowsUpdateScript(opts: {
     `}`,
     ``,
     `try {`,
+    `  Write-Host 'Kora wordt bijgewerkt...'`,
     `  Write-UpdateLog "Starting Kora updater mode=$mode pid=$appPid downloaded=$downloadedExePath target=$targetExePath"`,
+    `  Write-Host 'Wachten tot Kora volledig is afgesloten...'`,
     `  if ($appPid -gt 0) {`,
     `    for ($i = 0; $i -lt 80; $i++) {`,
     `      if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) { break }`,
@@ -80,103 +91,83 @@ export function buildWindowsUpdateScript(opts: {
     `    }`,
     `  }`,
     ``,
-    `  if ($mode -eq 'nsis') {`,
-    `    $installDir = Split-Path -Parent $targetExePath`,
-    `    $exeName = [System.IO.Path]::GetFileNameWithoutExtension($targetExePath)`,
-    `    for ($j = 0; $j -lt 20; $j++) {`,
-    `      $remaining = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue | Where-Object {`,
-    `        try { $_.Path -and $_.Path.StartsWith($installDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }`,
-    `      })`,
-    `      if ($remaining.Count -eq 0) { break }`,
-    `      Start-Sleep -Milliseconds 500`,
-    `    }`,
-    `    $stillOpen = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue | Where-Object {`,
-    `      try { $_.Path -and $_.Path.StartsWith($installDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }`,
-    `    })`,
-    `    if ($stillOpen.Count -gt 0) {`,
-    `      Write-UpdateLog "Stopping $($stillOpen.Count) lingering $exeName processes in $installDir"`,
-    `      foreach ($p in $stillOpen) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }`,
-    `      Start-Sleep -Milliseconds 1000`,
-    `    }`,
-    ``,
-    `    $needsElevation = $false`,
-    `    $probePath = Join-Path $installDir ".kora-write-test-$PID"`,
-    `    try {`,
-    `      [System.IO.File]::WriteAllText($probePath, 'ok')`,
-    `      Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue`,
-    `    } catch {`,
-    `      $needsElevation = $true`,
-    `    }`,
-    ``,
-    `    $psi = New-Object System.Diagnostics.ProcessStartInfo`,
-    `    $psi.FileName = $downloadedExePath`,
-    `    $psi.Arguments = "/S --updated /D=$installDir"`,
-    `    $psi.UseShellExecute = $true`,
-    `    if ($needsElevation) { $psi.Verb = 'runas' }`,
-    `    Write-UpdateLog "Launching NSIS installer elevated=$needsElevation args=$($psi.Arguments)"`,
-    `    $proc = [System.Diagnostics.Process]::Start($psi)`,
-    `    if ($null -eq $proc) { throw 'Failed to start NSIS installer process.' }`,
-    `    $proc.WaitForExit()`,
-    `    $exitCode = $proc.ExitCode`,
-    `    Write-UpdateLog "NSIS installer exited with code $exitCode"`,
-    ``,
-    `    if ($exitCode -ne 0) {`,
-    `      Write-UpdateLog "Silent install failed (code $exitCode); launching interactive wizard"`,
-    `      Start-Process -FilePath $downloadedExePath -ArgumentList '--updated'`,
-    `      return`,
-    `    }`,
-    ``,
-    `    Remove-Item -LiteralPath $downloadedExePath -Force -ErrorAction SilentlyContinue`,
-    `    Start-Sleep -Milliseconds 500`,
-    `    $launchExe = if (Test-Path -LiteralPath $targetExePath) { $targetExePath } else { Join-Path $installDir 'Kora.exe' }`,
-    `    if (Test-Path -LiteralPath $launchExe) {`,
-    `      Write-UpdateLog "Relaunching updated app: $launchExe"`,
-    `      Start-Process -FilePath $launchExe`,
-    `    } else {`,
-    `      Write-UpdateLog "Relaunch exe missing at $launchExe"`,
-    `    }`,
-    `  } else {`,
-    `    $bakPath = "$targetExePath.bak"`,
-    `    $replaced = $false`,
-    `    $lastErr = ''`,
-    `    for ($r = 0; $r -lt 30; $r++) {`,
-    `      try {`,
-    `        if (Test-Path -LiteralPath $targetExePath) {`,
-    `          Copy-Item -LiteralPath $targetExePath -Destination $bakPath -Force`,
-    `        }`,
-    `        Copy-Item -LiteralPath $downloadedExePath -Destination $targetExePath -Force`,
-    `        $item = Get-Item -LiteralPath $targetExePath -ErrorAction Stop`,
-    `        if ($item.Length -gt 0) {`,
-    `          $replaced = $true`,
-    `          break`,
-    `        }`,
-    `      } catch {`,
-    `        $lastErr = $_.Exception.Message`,
-    `        Start-Sleep -Milliseconds 500`,
-    `      }`,
-    `    }`,
-    ``,
-    `    if ($replaced) {`,
-    `      Remove-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue`,
-    `      Remove-Item -LiteralPath $downloadedExePath -Force -ErrorAction SilentlyContinue`,
-    `      Write-UpdateLog "Portable executable replaced cleanly at $targetExePath"`,
-    `    } else {`,
-    `      if ((Test-Path -LiteralPath $bakPath) -and -not (Test-Path -LiteralPath $targetExePath)) {`,
-    `        Copy-Item -LiteralPath $bakPath -Destination $targetExePath -Force -ErrorAction SilentlyContinue`,
-    `      }`,
-    `      Write-UpdateLog "Portable replacement failed: $lastErr"`,
-    `    }`,
-    `    if (Test-Path -LiteralPath $targetExePath) {`,
-    `      Write-UpdateLog "Relaunching portable app: $targetExePath"`,
-    `      Start-Process -FilePath $targetExePath`,
-    `    }`,
-    `  }`,
+  ];
+
+  const body: string[] =
+    opts.mode === 'nsis'
+      ? [
+          `  Write-Host 'Nieuwe versie installeren...'`,
+          `  Write-UpdateLog "Launching interactive NSIS Setup: $downloadedExePath --updated"`,
+          `  $proc = Start-Process -FilePath $downloadedExePath -ArgumentList '--updated' -PassThru`,
+          `  if ($null -eq $proc) { throw 'Kon de Kora Setup installer niet starten.' }`,
+          `  Write-UpdateLog "Interactive NSIS Setup started (PID $($proc.Id))"`,
+        ]
+      : [
+          `  for ($w = 0; $w -lt 40; $w++) {`,
+          `    $wrappers = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {`,
+          `      try { $_.Path -and [string]::Equals($_.Path, $targetExePath, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }`,
+          `    })`,
+          `    if ($wrappers.Count -eq 0) { break }`,
+          `    Start-Sleep -Milliseconds 500`,
+          `  }`,
+          ``,
+          `  Write-Host 'Nieuwe versie installeren...'`,
+          `  $bakPath = "$targetExePath.bak"`,
+          `  $replaced = $false`,
+          `  $lastErr = ''`,
+          `  for ($r = 0; $r -lt 40; $r++) {`,
+          `    try {`,
+          `      if (Test-Path -LiteralPath $targetExePath) {`,
+          `        Copy-Item -LiteralPath $targetExePath -Destination $bakPath -Force`,
+          `      }`,
+          `      Copy-Item -LiteralPath $downloadedExePath -Destination $targetExePath -Force`,
+          `      $item = Get-Item -LiteralPath $targetExePath -ErrorAction Stop`,
+          `      if ($item.Length -gt 0) {`,
+          `        $replaced = $true`,
+          `        break`,
+          `      }`,
+          `    } catch {`,
+          `      $lastErr = $_.Exception.Message`,
+          `      Start-Sleep -Milliseconds 500`,
+          `    }`,
+          `  }`,
+          ``,
+          `  if ($replaced) {`,
+          `    Remove-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue`,
+          `    Remove-Item -LiteralPath $downloadedExePath -Force -ErrorAction SilentlyContinue`,
+          `    Write-UpdateLog "Portable executable replaced cleanly at $targetExePath"`,
+          `    Write-Host 'Kora opnieuw opstarten...'`,
+          `    if (Test-Path -LiteralPath $targetExePath) {`,
+          `      Start-Process -FilePath $targetExePath`,
+          `    }`,
+          `  } else {`,
+          `    if ((Test-Path -LiteralPath $bakPath) -and -not (Test-Path -LiteralPath $targetExePath)) {`,
+          `      Copy-Item -LiteralPath $bakPath -Destination $targetExePath -Force -ErrorAction SilentlyContinue`,
+          `    }`,
+          `    Write-UpdateLog "Portable replacement failed: $lastErr"`,
+          `    Write-Host 'Automatisch vervangen mislukt; nieuwe versie handmatig openen...'`,
+          `    if (Test-Path -LiteralPath $downloadedExePath) {`,
+          `      Start-Process -FilePath $downloadedExePath`,
+          `      Start-Process explorer.exe -ArgumentList ('/select,"' + $downloadedExePath + '"')`,
+          `    }`,
+          `  }`,
+        ];
+
+  const footer: string[] = [
     `} catch {`,
     `  Write-UpdateLog "Updater script error: $($_.Exception.Message)"`,
+    `  if (Test-Path -LiteralPath $downloadedExePath) {`,
+    `    try {`,
+    `      Start-Process -FilePath $downloadedExePath`,
+    `      Start-Process explorer.exe -ArgumentList ('/select,"' + $downloadedExePath + '"')`,
+    `    } catch {}`,
+    `  }`,
     `} finally {`,
     `  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue`,
     `}`,
-  ].join('\r\n');
+  ];
+
+  return [...header, ...body, ...footer].join('\r\n');
 }
 
 export function getBuildInfo(): BuildInfo {
@@ -237,6 +228,7 @@ export interface GitHubUpdaterOptions {
   appPid?: number;
   apiBaseUrl?: string;
   onProgress?: (ev: UpdateProgressEvent) => void;
+  onOpenInstaller?: (installerPath: string) => Promise<string>;
   onRequestQuit?: () => void;
 }
 
@@ -250,7 +242,9 @@ export class GitHubUpdater {
   private readonly appPid: number;
   private readonly apiBaseUrl: string;
   private readonly onProgress?: (ev: UpdateProgressEvent) => void;
+  private readonly onOpenInstaller?: (installerPath: string) => Promise<string>;
   private readonly onRequestQuit?: () => void;
+  private lastDownloadedInstallerPath: string | null = null;
 
   constructor(opts: GitHubUpdaterOptions) {
     this.dataStore = opts.dataStore;
@@ -262,7 +256,45 @@ export class GitHubUpdater {
     this.appPid = opts.appPid ?? process.pid;
     this.apiBaseUrl = (opts.apiBaseUrl || 'https://api.github.com').replace(/\/+$/, '');
     this.onProgress = opts.onProgress;
+    this.onOpenInstaller = opts.onOpenInstaller;
     this.onRequestQuit = opts.onRequestQuit;
+  }
+
+  getLastDownloadedInstallerPath(): string | null {
+    return this.lastDownloadedInstallerPath;
+  }
+
+  private async monitorDetachedLaunch(
+    child: ReturnType<typeof spawn>,
+    waitMs: number,
+    fallbackMsg: string
+  ): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (!child.pid) reject(new Error(fallbackMsg));
+        else resolve();
+      }, waitMs);
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      child.once('error', (err) => finish(err));
+      child.once('exit', (code) => {
+        if (code !== null && code !== 0) {
+          finish(new Error(`${fallbackMsg} (exitcode ${code})`));
+        } else {
+          finish();
+        }
+      });
+    });
   }
 
   private emitProgress(ev: UpdateProgressEvent): void {
@@ -547,11 +579,22 @@ export class GitHubUpdater {
       token
     );
 
-    const safeFileName = path.basename(check.installerFile || 'kora-update.exe').replace(
+    const safeFileName = path.basename(check.installerFile || 'Kora-Setup.exe').replace(
       /[^a-zA-Z0-9._-]/g,
       '_'
     );
-    const installerPath = path.join(os.tmpdir(), `kora-update-${Date.now()}-${safeFileName}`);
+    const downloadsDir = path.join(this.backupsDir, 'downloads');
+    fs.mkdirSync(downloadsDir, { recursive: true });
+    for (const entry of fs.readdirSync(downloadsDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.toLowerCase().endsWith('.exe')) {
+        try {
+          fs.unlinkSync(path.join(downloadsDir, entry.name));
+        } catch {
+          // ignore locked previous installer
+        }
+      }
+    }
+    const installerPath = path.join(downloadsDir, safeFileName);
     const totalBytes = Number(res.headers.get('content-length')) || check.installerSize || 0;
     const hash = crypto.createHash('sha256');
     const writeStream = fs.createWriteStream(installerPath);
@@ -618,6 +661,7 @@ export class GitHubUpdater {
       throw new Error(errMsg);
     }
 
+    this.lastDownloadedInstallerPath = installerPath;
     return { installerPath, backupPath, sha256: actualSha };
   }
 
@@ -630,24 +674,98 @@ export class GitHubUpdater {
         const targetExePath = this.portableExePath || this.execPath;
         const logPath = path.join(this.backupsDir, 'last-update.log');
 
+        if (!isPortable) {
+          appendUpdateLog(
+            logPath,
+            `Starting interactive NSIS update: installer=${installerPath} execPath=${this.execPath} pid=${this.appPid}`
+          );
+          this.emitProgress({
+            stage: 'installing',
+            percent: 100,
+            message: 'Kora Setup openen — klik op Installeren…',
+            backupPath,
+            installerPath,
+          });
+
+          let launchOk = false;
+          let launchErrMsg = '';
+          try {
+            const child = spawn(installerPath, ['--updated'], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: false,
+            });
+            await this.monitorDetachedLaunch(child, 750, 'Kon Kora Setup niet direct starten.');
+            child.unref();
+            launchOk = true;
+            appendUpdateLog(
+              logPath,
+              `Spawned visible NSIS Setup directly (pid=${child.pid ?? 'exited-0'})`
+            );
+          } catch (err) {
+            launchErrMsg = err instanceof Error ? err.message : String(err);
+            appendUpdateLog(logPath, `Direct spawn failed: ${launchErrMsg}`);
+          }
+
+          if (!launchOk && this.onOpenInstaller) {
+            try {
+              const shellErr = await this.onOpenInstaller(installerPath);
+              if (!shellErr) {
+                launchOk = true;
+                appendUpdateLog(logPath, 'Fallback shell.openPath succeeded');
+              } else {
+                launchErrMsg = shellErr;
+                appendUpdateLog(logPath, `Fallback shell.openPath error: ${shellErr}`);
+              }
+            } catch (openErr) {
+              launchErrMsg = openErr instanceof Error ? openErr.message : String(openErr);
+              appendUpdateLog(logPath, `Fallback shell.openPath threw: ${launchErrMsg}`);
+            }
+          }
+
+          if (!launchOk) {
+            const msg = `Kon de installer niet automatisch openen (${launchErrMsg || 'onbekende fout'}). Gebruik de knop "Installer handmatig openen" hieronder.`;
+            this.emitProgress({ stage: 'error', message: msg, backupPath, installerPath });
+            throw new Error(msg);
+          }
+
+          setTimeout(() => {
+            this.onRequestQuit?.();
+          }, 900);
+
+          return {
+            started: true,
+            mode: 'windows_interactive_installer',
+            backupPath,
+            installerPath,
+            sha256,
+            message: 'Kora Setup is geopend. Klik op Installeren om de update af te ronden.',
+          };
+        }
+
+        // Portable build: launch visible PowerShell window that replaces portable .exe once stub exits
+        appendUpdateLog(
+          logPath,
+          `Starting portable update: downloaded=${installerPath} target=${targetExePath} pid=${this.appPid}`
+        );
         this.emitProgress({
           stage: 'installing',
           percent: 100,
-          message: isPortable
-            ? 'Portable-versie bijwerken en Kora opnieuw openen…'
-            : 'Installer starten en Kora opnieuw openen…',
+          message: 'Portable-versie bijwerken en Kora opnieuw openen…',
           backupPath,
           installerPath,
         });
 
         const scriptContent = buildWindowsUpdateScript({
-          mode: isPortable ? 'portable' : 'nsis',
+          mode: 'portable',
           appPid: this.appPid,
           downloadedExePath: installerPath,
           targetExePath,
           logPath,
         });
-        const scriptPath = path.join(os.tmpdir(), `kora-apply-update-${Date.now()}.ps1`);
+        const downloadsDir = path.join(this.backupsDir, 'downloads');
+        fs.mkdirSync(downloadsDir, { recursive: true });
+        const scriptPath = path.join(downloadsDir, 'apply-portable-update.ps1');
         fs.writeFileSync(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
 
         const winPs = path.join(
@@ -659,61 +777,71 @@ export class GitHubUpdater {
         );
         const psExe = fs.existsSync(winPs) ? winPs : 'powershell.exe';
 
-        const child = spawn(
-          psExe,
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-WindowStyle',
-            'Hidden',
-            '-File',
-            scriptPath,
-          ],
-          {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true,
-          }
-        );
-
+        let launchOk = false;
+        let launchErrMsg = '';
         try {
-          await new Promise<void>((resolve, reject) => {
-            let settled = false;
-            const finish = (err?: Error) => {
-              if (settled) return;
-              settled = true;
-              if (err) reject(err);
-              else resolve();
-            };
-            child.once('error', (err) => finish(err));
-            setTimeout(() => {
-              if (!child.pid) {
-                finish(new Error('Kon PowerShell update-runner niet starten (geen PID).'));
-              } else {
-                finish();
-              }
-            }, 150);
-          });
-        } catch (spawnErr) {
-          if (fs.existsSync(scriptPath)) fs.unlinkSync(scriptPath);
-          throw spawnErr;
+          const child = spawn(
+            psExe,
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+            {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: false,
+            }
+          );
+          await this.monitorDetachedLaunch(
+            child,
+            500,
+            'Kon PowerShell portable-updater niet starten.'
+          );
+          child.unref();
+          launchOk = true;
+          appendUpdateLog(logPath, `Spawned visible PowerShell portable updater (pid=${child.pid ?? 'ok'})`);
+        } catch (err) {
+          launchErrMsg = err instanceof Error ? err.message : String(err);
+          appendUpdateLog(logPath, `Portable PowerShell spawn failed: ${launchErrMsg}`);
         }
 
-        child.unref();
+        if (!launchOk && this.onOpenInstaller) {
+          try {
+            const shellErr = await this.onOpenInstaller(installerPath);
+            if (!shellErr) {
+              launchOk = true;
+              appendUpdateLog(logPath, 'Portable fallback shell.openPath succeeded');
+            } else {
+              launchErrMsg = shellErr;
+              appendUpdateLog(logPath, `Portable fallback shell.openPath error: ${shellErr}`);
+            }
+          } catch (openErr) {
+            launchErrMsg = openErr instanceof Error ? openErr.message : String(openErr);
+            appendUpdateLog(logPath, `Portable fallback shell.openPath threw: ${launchErrMsg}`);
+          }
+        }
+
+        if (!launchOk) {
+          if (fs.existsSync(scriptPath)) {
+            try {
+              fs.unlinkSync(scriptPath);
+            } catch {
+              // ignore cleanup failure
+            }
+          }
+          const msg = `Kon de portable update niet automatisch starten (${launchErrMsg || 'onbekende fout'}). Gebruik de knop "Installer handmatig openen" hieronder.`;
+          this.emitProgress({ stage: 'error', message: msg, backupPath, installerPath });
+          throw new Error(msg);
+        }
 
         setTimeout(() => {
           this.onRequestQuit?.();
-        }, 350);
+        }, 500);
 
         return {
           started: true,
-          mode: isPortable ? 'windows_portable_replace' : 'windows_silent_installer',
+          mode: 'windows_portable_replace',
           backupPath,
           installerPath,
           sha256,
-          message: 'Update wordt geïnstalleerd en Kora start zo opnieuw op.',
+          message: 'Portable update wordt geïnstalleerd en Kora start zo opnieuw op.',
         };
       }
 
