@@ -274,7 +274,7 @@ const BROWSER_TOOLS: OpenAIToolDefinition[] = [
     function: {
       name: 'request_user_help',
       description:
-        'Pauzeer de taak en vraag de gebruiker om in te grijpen (bijv. bij CAPTCHA, 2FA, handmatige login of betaling).',
+        'Pauzeer de taak en vraag de gebruiker om hulp. GEBRUIK DIT UITSLUITEND bij een echte zichtbare CAPTCHA, 2FA-code, betaalmuur, ontbrekend Vault-wachtwoord of pas NADAT je 5 verschillende eigen pogingen hebt gedaan. Vraag NOOIT om hulp bij normale vragen, popups of knoppen.',
       parameters: {
         type: 'object',
         properties: {
@@ -492,15 +492,17 @@ export class AgentOrchestrator {
       const creds = this.vaultStore.listMetadataForAgent(profile.id, currentHostname);
       lines.push(
         '',
-        '=== BROWSER & SURVEY REGELS (TOKEN-ZUINIG EN SNEL) ===',
-        '1. Vul waar mogelijk alle velden op de huidige pagina én klik de knop Volgende/Verstuur in ÉÉN batch_actions-aanroep.',
-        '2. Gebruik voor vragen/surveys altijd eerst de gegevens uit je info-bestand. Staat een detail er niet in, bedenk dan een realistisch en logisch antwoord dat past bij je profiel.',
-        '3. Is het nieuwe bedachte feit blijvend belangrijk voor toekomstige vragen (zoals automerk, huisdier, opleiding, favoriete winkel, gezinssamenstelling)? Sla het direct op met save_persona_fact (zonder toestemming te vragen).',
-        '4. Gebruik inspect_page(mode="screenshot") ALLEEN als de DOM onduidelijk is, bij afbeeldingen/visuele puzzels of als acties mislukken.',
-        '5. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
-        '6. Probeer NOOIT een CAPTCHA, 2FA-code of betaalmuur zelf te omzeilen; roep direct request_user_help aan.',
-        '7. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan om veilig lokaal in te vullen.',
-        '8. Als je klaar bent, roep finish_task aan met een beknopte Nederlandse samenvatting.'
+        '=== BROWSER & SURVEY REGELS (ZELFSTANDIG, NAUWKEURIG EN TOKEN-ZUINIG) ===',
+        '1. Los ALLES zelfstandig op en val de gebruiker NIET onnodig lastig.',
+        '2. Vul waar mogelijk alle velden op de huidige pagina én klik de knop Volgende/Verstuur in ÉÉN batch_actions-aanroep.',
+        '3. Let bij klikken scherp op regio en kaarttitel: geef voorkeur aan (dialog) en hoofdinhoud boven (nav)/(footer), en kies exact de juiste context (bijv. "Titel -> Start") zodat je nooit op de verkeerde knop klikt.',
+        '4. Gebruik voor vragen/surveys eerst info.md. Ontbreekt een detail? Verzin dan ZELF een consistent, realistisch antwoord dat past bij je persona en sla blijvende feiten direct op met save_persona_fact (vraag de gebruiker hier NOOIT om hulp).',
+        '5. Werkt een actie niet of blijft de pagina gelijk? Probeer ZELF minimaal 5 verschillende aanpakken (bekijk [ALERTS], bekijk de genummerde SoM-screenshot, sluit popups/cookiebanners met Escape of klik op accepteren/sluiten, scroll omlaag/omhoog, gebruik click_text of click_coords).',
+        '6. Gebruik inspect_page(mode="screenshot") als je visueel wilt controleren welke knop of popup er staat.',
+        '7. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
+        '8. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan zodra [VAULT LOGIN BESCHIKBAAR] of inlogvelden verschijnen.',
+        '9. Roep request_user_help UITSLUITEND aan bij een echte zichtbare CAPTCHA, 2FA-code, betaalmuur, ontbrekend Vault-wachtwoord of pas nadat je 5 serieuze eigen pogingen hebt gedaan.',
+        '10. Als je klaar bent, roep finish_task aan met een beknopte Nederlandse samenvatting.'
       );
 
       if (creds.length > 0) {
@@ -1101,6 +1103,7 @@ export class AgentOrchestrator {
     let prevSnapshot: DomSnapshot | null = null;
     let initialObsText = '(Leeg tabblad about:blank — gebruik navigate om een website te openen.)';
     let lastDiffNote = '';
+    let recoveryHint = '';
     let forceFullTextNext = false;
 
     if (currentUrl !== 'about:blank') {
@@ -1133,6 +1136,10 @@ export class AgentOrchestrator {
         parts.push(`[LAATSTE WIJZIGINGEN]\n${lastDiffNote}`);
       }
 
+      if (recoveryHint) {
+        parts.push(recoveryHint);
+      }
+
       if (prevSnapshot) {
         parts.push(formatDomSnapshot(prevSnapshot, forceFullTextNext ? 'full_text' : 'compact'));
       } else {
@@ -1143,10 +1150,12 @@ export class AgentOrchestrator {
 
     const turns: HistoryTurn[] = [];
     const compressedDigest: string[] = [];
+    const triedVaultUrls = new Set<string>();
     let pendingScreenshot: { base64: string; detail: 'low' | 'high'; note: string } | null = null;
     let escalateNextTurn = false;
-    let sameFingerprintCount = 0;
+    let stuckAttempts = 0;
     let lastFingerprint = prevSnapshot?.fingerprint ?? '';
+    let lastUrl = prevSnapshot?.url ?? '';
     let stepCounter = 0;
 
     for (let iter = 0; iter < MAX_AGENT_ITERATIONS; iter++) {
@@ -1166,6 +1175,7 @@ export class AgentOrchestrator {
       const currentObservationBlock = buildCurrentObservationBlock();
       forceFullTextNext = false;
       lastDiffNote = '';
+      recoveryHint = '';
 
       const messages = this.buildWindowedAgentMessages({
         staticSystem,
@@ -1204,7 +1214,8 @@ export class AgentOrchestrator {
           if (resumedSnap) {
             prevSnapshot = resumedSnap;
             lastFingerprint = resumedSnap.fingerprint;
-            sameFingerprintCount = 0;
+            lastUrl = resumedSnap.url;
+            stuckAttempts = 0;
             compressedDigest.push(
               `Gebruiker nam pauze en hervatte taak${note ? `: ${note}` : ''}`
             );
@@ -1235,6 +1246,7 @@ export class AgentOrchestrator {
       const toolResponseMsgs: OpenAIMessage[] = [];
       const turnSummaries: string[] = [];
       let finishedByTool = false;
+      let turnAllOk = true;
       const mutatingTurn = resp.toolCalls.some(
         (tc) =>
           tc.function.name === 'batch_actions' ||
@@ -1267,6 +1279,7 @@ export class AgentOrchestrator {
             driver = this.browser.getCdpDriver(agentId);
             const urlBefore = this.browser.getCurrentUrl(agentId);
             const results: string[] = [];
+            let batchHadError = false;
 
             for (let aIdx = 0; aIdx < actions.length; aIdx++) {
               if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
@@ -1274,73 +1287,86 @@ export class AgentOrchestrator {
               const actType = String(act.type ?? '');
               const elId = typeof act.element_id === 'number' ? act.element_id : undefined;
 
-              if (actType === 'click' && elId !== undefined) {
-                await driver.clickElement(elId, opts.profile.speedMode);
-                results.push(`click[${elId}] ok`);
-              } else if (actType === 'click_text' && driver.clickByText) {
-                const clickedLabel = await driver.clickByText(
-                  String(act.text ?? act.value ?? ''),
-                  opts.profile.speedMode
+              try {
+                if (actType === 'click' && elId !== undefined) {
+                  const targetLabel = prevSnapshot?.elements.find((e) => e.id === elId)?.label;
+                  await driver.clickElement(elId, opts.profile.speedMode);
+                  results.push(
+                    targetLabel ? `click[${elId}] ("${targetLabel.slice(0, 32)}") ok` : `click[${elId}] ok`
+                  );
+                } else if (actType === 'click_text' && driver.clickByText) {
+                  const clickedLabel = await driver.clickByText(
+                    String(act.text ?? act.value ?? ''),
+                    opts.profile.speedMode
+                  );
+                  results.push(`click_text("${clickedLabel}") ok`);
+                } else if (
+                  actType === 'click_coords' &&
+                  driver.clickCoords &&
+                  typeof act.x === 'number' &&
+                  typeof act.y === 'number'
+                ) {
+                  await driver.clickCoords(act.x, act.y, opts.profile.speedMode);
+                  results.push(`click_coords(${act.x},${act.y}) ok`);
+                } else if (actType === 'type' && elId !== undefined) {
+                  await driver.typeElement(elId, String(act.text ?? act.value ?? ''), {
+                    clear: act.clear !== false,
+                    pressEnter: Boolean(act.press_enter),
+                    speedMode: opts.profile.speedMode,
+                  });
+                  results.push(`type[${elId}] ok`);
+                } else if (actType === 'select' && elId !== undefined) {
+                  const chosen = await driver.selectOption(
+                    elId,
+                    String(act.value ?? act.text ?? ''),
+                    opts.profile.speedMode
+                  );
+                  results.push(`select[${elId}]="${chosen}"`);
+                } else if (actType === 'check' && elId !== undefined) {
+                  await driver.setChecked(elId, act.checked !== false, opts.profile.speedMode);
+                  results.push(`check[${elId}]=${act.checked !== false}`);
+                } else if (actType === 'slider' && elId !== undefined) {
+                  const num = Number(act.value ?? 0);
+                  await driver.setSliderValue(elId, num, opts.profile.speedMode);
+                  results.push(`slider[${elId}]=${num}`);
+                } else if (actType === 'drag' && elId !== undefined) {
+                  await driver.dragAndDrop(
+                    elId,
+                    {
+                      toElementId:
+                        typeof act.to_element_id === 'number' ? act.to_element_id : undefined,
+                      offsetX: typeof act.offset_x === 'number' ? act.offset_x : undefined,
+                      offsetY: typeof act.offset_y === 'number' ? act.offset_y : undefined,
+                    },
+                    opts.profile.speedMode
+                  );
+                  results.push(`drag[${elId}] ok`);
+                } else if (actType === 'hover' && elId !== undefined) {
+                  await driver.hoverElement(elId, opts.profile.speedMode);
+                  results.push(`hover[${elId}] ok`);
+                } else if (actType === 'press_key') {
+                  await driver.pressKey(String(act.key ?? 'Enter'));
+                  results.push(`key(${act.key ?? 'Enter'}) ok`);
+                } else if (actType === 'scroll') {
+                  await driver.scroll(
+                    (act.direction as 'up' | 'down' | 'top' | 'bottom') ?? 'down',
+                    typeof act.amount === 'number' ? act.amount : 450
+                  );
+                  results.push(`scroll(${act.direction ?? 'down'}) ok`);
+                } else if (actType === 'wait') {
+                  await sleep(Math.min(3000, Number(act.ms ?? 350)));
+                  results.push(`wait ok`);
+                } else {
+                  results.push(`onbekende actie ${actType}`);
+                }
+              } catch (actErr) {
+                const errMsg = actErr instanceof Error ? actErr.message : String(actErr);
+                results.push(
+                  `FOUT bij ${actType}${elId !== undefined ? `[${elId}]` : ''}: ${errMsg}`
                 );
-                results.push(`click_text("${clickedLabel}") ok`);
-              } else if (
-                actType === 'click_coords' &&
-                driver.clickCoords &&
-                typeof act.x === 'number' &&
-                typeof act.y === 'number'
-              ) {
-                await driver.clickCoords(act.x, act.y, opts.profile.speedMode);
-                results.push(`click_coords(${act.x},${act.y}) ok`);
-              } else if (actType === 'type' && elId !== undefined) {
-                await driver.typeElement(elId, String(act.text ?? act.value ?? ''), {
-                  clear: act.clear !== false,
-                  pressEnter: Boolean(act.press_enter),
-                  speedMode: opts.profile.speedMode,
-                });
-                results.push(`type[${elId}] ok`);
-              } else if (actType === 'select' && elId !== undefined) {
-                const chosen = await driver.selectOption(
-                  elId,
-                  String(act.value ?? act.text ?? ''),
-                  opts.profile.speedMode
-                );
-                results.push(`select[${elId}]="${chosen}"`);
-              } else if (actType === 'check' && elId !== undefined) {
-                await driver.setChecked(elId, act.checked !== false, opts.profile.speedMode);
-                results.push(`check[${elId}]=${act.checked !== false}`);
-              } else if (actType === 'slider' && elId !== undefined) {
-                const num = Number(act.value ?? 0);
-                await driver.setSliderValue(elId, num, opts.profile.speedMode);
-                results.push(`slider[${elId}]=${num}`);
-              } else if (actType === 'drag' && elId !== undefined) {
-                await driver.dragAndDrop(
-                  elId,
-                  {
-                    toElementId:
-                      typeof act.to_element_id === 'number' ? act.to_element_id : undefined,
-                    offsetX: typeof act.offset_x === 'number' ? act.offset_x : undefined,
-                    offsetY: typeof act.offset_y === 'number' ? act.offset_y : undefined,
-                  },
-                  opts.profile.speedMode
-                );
-                results.push(`drag[${elId}] ok`);
-              } else if (actType === 'hover' && elId !== undefined) {
-                await driver.hoverElement(elId, opts.profile.speedMode);
-                results.push(`hover[${elId}] ok`);
-              } else if (actType === 'press_key') {
-                await driver.pressKey(String(act.key ?? 'Enter'));
-                results.push(`key(${act.key ?? 'Enter'}) ok`);
-              } else if (actType === 'scroll') {
-                await driver.scroll(
-                  (act.direction as 'up' | 'down' | 'top' | 'bottom') ?? 'down',
-                  typeof act.amount === 'number' ? act.amount : 450
-                );
-                results.push(`scroll(${act.direction ?? 'down'}) ok`);
-              } else if (actType === 'wait') {
-                await sleep(Math.min(3000, Number(act.ms ?? 350)));
-                results.push(`wait ok`);
-              } else {
-                results.push(`onbekende actie ${actType}`);
+                batchHadError = true;
+                escalateNextTurn = true;
+                break;
               }
 
               await sleep(70);
@@ -1359,6 +1385,7 @@ export class AgentOrchestrator {
             const diff = computeSnapshotDiff(prevSnapshot, cap.snapshot);
             prevSnapshot = cap.snapshot;
             if (diff.isDiff) lastDiffNote = diff.text;
+            if (batchHadError) stepOk = false;
             stepSummary = note || `${results.length} acties (${results.slice(0, 3).join(', ')})`;
             toolOutput = `Acties: ${results.join('; ')}`;
 
@@ -1369,9 +1396,12 @@ export class AgentOrchestrator {
                 opts.assistantMsg,
                 cap.blocker
               );
+              stuckAttempts = 0;
               driver = this.browser.getCdpDriver(agentId);
               const after = await driver.captureSnapshot();
               prevSnapshot = after;
+              lastFingerprint = after.fingerprint;
+              lastUrl = after.url;
               lastDiffNote = userNote ? `[Gebruiker hervat: ${userNote}]` : '';
               toolOutput += `\n[Gebruiker hervat${userNote ? `: ${userNote}` : ''}]`;
             }
@@ -1393,8 +1423,11 @@ export class AgentOrchestrator {
                 opts.assistantMsg,
                 cap.blocker
               );
+              stuckAttempts = 0;
               const after = await driver.captureSnapshot();
               prevSnapshot = after;
+              lastFingerprint = after.fingerprint;
+              lastUrl = after.url;
               toolOutput += ` [Gebruiker hervat${userNote ? `: ${userNote}` : ''}]`;
             }
           } else if (name === 'tab_manage') {
@@ -1458,6 +1491,8 @@ export class AgentOrchestrator {
           } else if (name === 'fill_credential') {
             const vaultId = String(args.vault_id ?? '');
             const secret = this.vaultStore.getSecretForInjection(vaultId, agentId);
+            triedVaultUrls.add(prevSnapshot?.url ?? '');
+            triedVaultUrls.add(this.browser.getCurrentUrl(agentId));
             this.setRunStatus(opts.ctrl, 'running', `Lokaal inloggen met Vault (${secret.title})`);
             driver = this.browser.getCdpDriver(agentId);
             const res = await driver.fillCredentialLocally({
@@ -1522,16 +1557,90 @@ export class AgentOrchestrator {
           } else if (name === 'request_user_help') {
             const reason = String(args.reason ?? 'Hulp van gebruiker nodig.');
             const blockerType = (args.blocker_type as HelpRequestInfo['blockerType']) ?? 'clarification';
-            stepSummary = `Wacht op gebruiker: ${reason}`;
-            const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
-              reason,
-              blockerType,
-            });
-            driver = this.browser.getCdpDriver(agentId);
-            const snap = await driver.captureSnapshot();
-            prevSnapshot = snap;
-            lastDiffNote = note ? `[Gebruiker hervat: ${note}]` : '';
-            toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]`;
+
+            if (blockerType === 'captcha' || blockerType === '2fa' || blockerType === 'payment') {
+              stepSummary = `Wacht op gebruiker: ${reason}`;
+              const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
+                reason,
+                blockerType,
+              });
+              stuckAttempts = 0;
+              driver = this.browser.getCdpDriver(agentId);
+              const snap = await driver.captureSnapshot();
+              prevSnapshot = snap;
+              lastFingerprint = snap.fingerprint;
+              lastUrl = snap.url;
+              lastDiffNote = note ? `[Gebruiker hervat: ${note}]` : '';
+              toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]`;
+            } else if (blockerType === 'login') {
+              let host: string | undefined;
+              try {
+                if (prevSnapshot?.url && prevSnapshot.url !== 'about:blank') {
+                  host = new URL(prevSnapshot.url).hostname;
+                }
+              } catch {
+                host = undefined;
+              }
+              const vaultUnlocked = this.vaultStore.getStatus().unlocked;
+              const { matched } = vaultUnlocked
+                ? this.vaultStore.matchCredentialsForPage(agentId, host, prevSnapshot?.title)
+                : { matched: [] };
+              const urlKey = prevSnapshot?.url ?? '';
+
+              if (vaultUnlocked && matched.length > 0 && !triedVaultUrls.has(urlKey)) {
+                stepOk = false;
+                escalateNextTurn = true;
+                stepSummary = 'Vault login eerst zelf proberen';
+                toolOutput = `Hulp-verzoek geweigerd: er is al een passend Vault-account beschikbaar (vault_id="${matched[0].id}", gebruiker="${matched[0].username}"). Roep eerst zelf fill_credential(vault_id="${matched[0].id}") aan!`;
+              } else {
+                stepSummary = `Wacht op gebruiker: ${reason}`;
+                const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
+                  reason,
+                  blockerType,
+                });
+                stuckAttempts = 0;
+                driver = this.browser.getCdpDriver(agentId);
+                const snap = await driver.captureSnapshot();
+                prevSnapshot = snap;
+                lastFingerprint = snap.fingerprint;
+                lastUrl = snap.url;
+                lastDiffNote = note ? `[Gebruiker hervat: ${note}]` : '';
+                toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]`;
+              }
+            } else if (stuckAttempts < 5) {
+              stuckAttempts++;
+              stepOk = false;
+              escalateNextTurn = true;
+              forceFullTextNext = true;
+              stepSummary = `Zelf oplossen (poging ${stuckAttempts}/5)`;
+              if (!pendingScreenshot) {
+                try {
+                  const b64 = await driver.captureScreenshot(true, 75);
+                  pendingScreenshot = {
+                    base64: b64,
+                    detail: 'high',
+                    note: `Autonome herstelpoging ${stuckAttempts}/5: bekijk de genummerde SoM-elementen op de screenshot en los het zelf op zonder de gebruiker te storen.`,
+                  };
+                } catch {
+                  // ignore screenshot error
+                }
+              }
+              toolOutput = `Hulp-verzoek geweigerd (poging ${stuckAttempts}/5): val de gebruiker nog niet lastig en los dit ZELF op. Gebruik je persona/info.md voor keuzes, bekijk de bijgevoegde SoM-screenshot om de juiste knop of kaart te kiezen, sluit popups/overlays (Escape of sluit-/accepteerknop), scroll omlaag/omhoog of probeer click_text / click_coords. Pas na 5 eigen pogingen mag je om hulp vragen.`;
+            } else {
+              stepSummary = `Wacht op gebruiker: ${reason}`;
+              const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
+                reason,
+                blockerType,
+              });
+              stuckAttempts = 0;
+              driver = this.browser.getCdpDriver(agentId);
+              const snap = await driver.captureSnapshot();
+              prevSnapshot = snap;
+              lastFingerprint = snap.fingerprint;
+              lastUrl = snap.url;
+              lastDiffNote = note ? `[Gebruiker hervat: ${note}]` : '';
+              toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]`;
+            }
           } else if (name === 'finish_task') {
             const summary = String(args.summary ?? 'Taak voltooid.');
             opts.assistantMsg.content = summary;
@@ -1550,6 +1659,8 @@ export class AgentOrchestrator {
           toolOutput = `FOUT bij ${name}: ${errMsg}`;
           escalateNextTurn = true;
         }
+
+        if (!stepOk) turnAllOk = false;
 
         stepCounter++;
         const stepRecord = {
@@ -1598,42 +1709,76 @@ export class AgentOrchestrator {
         break;
       }
 
-      // Loop detection ONLY on page-mutating turns with unchanged full fingerprint
+      // 5-attempt progressive recovery ladder on page-mutating turns
       if (mutatingTurn) {
         const currentFp = prevSnapshot?.fingerprint ?? '';
-        if (currentFp && currentFp === lastFingerprint) {
-          sameFingerprintCount++;
-          if (sameFingerprintCount === 2 && !pendingScreenshot) {
+        const currentPageUrl = prevSnapshot?.url ?? '';
+        const urlChanged = Boolean(currentPageUrl && currentPageUrl !== lastUrl);
+        const progressed = urlChanged || (turnAllOk && currentFp !== '' && currentFp !== lastFingerprint);
+
+        if (progressed) {
+          stuckAttempts = 0;
+          lastFingerprint = currentFp;
+          lastUrl = currentPageUrl;
+        } else {
+          stuckAttempts++;
+          if (stuckAttempts === 1) {
+            recoveryHint =
+              '[HERSTELPOGING 1/5] De vorige actie veranderde de pagina niet of mislukte. Controleer [ALERTS] voor verplichte velden, let op (dialog)/(main) vs (nav) zodat je de juiste knop kiest, en probeer een ander element of click_text.';
+          } else if (stuckAttempts === 2) {
             escalateNextTurn = true;
             try {
-              const b64 = await driver.captureScreenshot(true, 50);
+              const b64 = await driver.captureScreenshot(true, 75);
               pendingScreenshot = {
                 base64: b64,
-                detail: 'low',
-                note: 'Let op: pagina lijkt ongewijzigd na 2 acties. Bekijk deze screenshot, probeer zo nodig click_text, scroll of inspect_page(mode="full_text"), of roep request_user_help aan.',
+                detail: 'high',
+                note: 'HERSTELPOGING 2/5: bekijk de genummerde vakjes op de SoM-screenshot en klik exact op het juiste element of sluit een zichtbare popup/cookiebanner.',
               };
             } catch {
               // ignore screenshot error
             }
-          } else if (sameFingerprintCount >= 4) {
+          } else if (stuckAttempts === 3) {
+            escalateNextTurn = true;
+            forceFullTextNext = true;
+            try {
+              const b64 = await driver.captureScreenshot(true, 75);
+              pendingScreenshot = {
+                base64: b64,
+                detail: 'high',
+                note: 'HERSTELPOGING 3/5: verander van strategie! Sluit popups/overlays (press_key Escape of klik sluiten/accepteren), scroll omlaag/omhoog om gemiste velden te zien, of gebruik click_text met de exacte zichtbare tekst.',
+              };
+            } catch {
+              // ignore screenshot error
+            }
+          } else if (stuckAttempts === 4) {
+            escalateNextTurn = true;
+            try {
+              const b64 = await driver.captureScreenshot(true, 75);
+              pendingScreenshot = {
+                base64: b64,
+                detail: 'high',
+                note: 'HERSTELPOGING 4/5 (laatste poging voor overleg): probeer click_coords(x, y) direct op het visuele doel op de screenshot, druk Enter/Tab, check tab_manage(action="list") op nieuw geopende tabs of scroll langs verplichte velden.',
+              };
+            } catch {
+              // ignore screenshot error
+            }
+          } else if (stuckAttempts >= 5) {
             const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
               blockerType: 'loop',
               reason:
-                'De agent komt op deze pagina al 4 pogingen niet verder. Neem de browser even over of geef een hint en klik op Hervat.',
+                'De agent heeft 5 verschillende pogingen gedaan (inclusief screenshot-analyse, alternatieve klikmethodes en scrollen) maar komt op deze pagina niet verder. Neem even over of geef een korte aanwijzing en klik op Hervat.',
             });
-            sameFingerprintCount = 0;
+            stuckAttempts = 0;
             if (note) {
-              compressedDigest.push(`Gebruiker hint na loop: ${note}`);
+              compressedDigest.push(`Gebruiker hint na 5 pogingen: ${note}`);
             }
             driver = this.browser.getCdpDriver(agentId);
             const snap = await driver.captureSnapshot();
             prevSnapshot = snap;
             lastFingerprint = snap.fingerprint;
+            lastUrl = snap.url;
             lastDiffNote = note ? `[Gebruiker hint: ${note}]` : '';
           }
-        } else {
-          sameFingerprintCount = 0;
-          lastFingerprint = currentFp;
         }
       }
     }

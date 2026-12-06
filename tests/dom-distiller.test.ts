@@ -151,4 +151,47 @@ describe('DomDistiller', () => {
     const text = formatDomSnapshot(snap, 'compact');
     expect(text).toContain('[BLOCKER] Zichtbare CAPTCHA widget gedetecteerd');
   });
+
+  it('formats region tags, selected state, and card context for accurate button disambiguation', () => {
+    const snap = makeSnapshot({
+      elements: [
+        {
+          id: 1,
+          tag: 'a',
+          label: 'Start',
+          region: 'nav',
+          rect: { x: 40, y: 20, w: 60, h: 24 },
+        },
+        {
+          id: 2,
+          tag: 'button',
+          label: 'Start',
+          questionContext: 'Consumentenonderzoek 2026',
+          region: 'main',
+          selected: true,
+          rect: { x: 200, y: 240, w: 100, h: 36 },
+        },
+        {
+          id: 3,
+          tag: 'button',
+          label: 'Accepteren',
+          region: 'dialog',
+          rect: { x: 500, y: 400, w: 120, h: 36 },
+        },
+        {
+          id: 4,
+          tag: 'a',
+          label: 'Privacy',
+          region: 'footer',
+          rect: { x: 100, y: 900, w: 80, h: 20 },
+        },
+      ],
+    });
+
+    const text = formatDomSnapshot(snap, 'compact');
+    expect(text).toContain('[1] a "Start" (nav)');
+    expect(text).toContain('[2] button "Consumentenonderzoek 2026 -> Start" (selected)');
+    expect(text).toContain('[3] button "Accepteren" (dialog)');
+    expect(text).toContain('[4] a "Privacy" (footer)');
+  });
 });

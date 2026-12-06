@@ -600,4 +600,348 @@ describe('AgentOrchestrator', () => {
     expect(mockBrowser.clickTextLogs).toContain('Volgende');
     expect(doneEvents[0]).toBe('Dynamische login en meta-stappen afgerond!');
   });
+
+  it('rejects soft request_user_help until 5 autonomous attempts fail and enforces Vault login before asking user', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const vaultSecret = 'NoInterruptPass!777';
+    const cred = vaultStore.saveCredential({
+      title: 'Survey Portal',
+      domains: ['survey.local'],
+      username: 'bram@survey.local',
+      password: vaultSecret,
+      scope: 'all',
+      allowedAgentIds: [],
+    });
+
+    const mockBrowser = makeMockBrowser();
+    mockBrowser.setPage('https://survey.local/login', 0);
+
+    const helpEvents: Array<{ blockerType?: string; reason: string }> = [];
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      // Turn 0: LLM asks user for login help even though Vault has matching unlocked cred -> MUST BE REJECTED!
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'try_login_help',
+                    type: 'function',
+                    function: {
+                      name: 'request_user_help',
+                      arguments: JSON.stringify({
+                        blocker_type: 'login',
+                        reason: 'Wil je even inloggen?',
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      // Turn 1: Now LLM uses Vault fill_credential itself
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'use_vault_self',
+                    type: 'function',
+                    function: {
+                      name: 'fill_credential',
+                      arguments: JSON.stringify({ vault_id: cred.id }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      // Turns 2..7: LLM tries soft clarification request -> attempts 1..5 rejected, pauses once stuckAttempts === 5
+      if (idx >= 2 && idx <= 7) {
+        return {
+          model,
+          usage: { prompt_tokens: 250, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: `soft_help_${idx}`,
+                    type: 'function',
+                    function: {
+                      name: 'request_user_help',
+                      arguments: JSON.stringify({
+                        blocker_type: 'clarification',
+                        reason: `Ik twijfel over keuze ${idx}`,
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 260, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'soft_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Zelf opgelost na aanwijzing!' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock OpenAI',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'mock-key',
+      models: ['worker-mini', 'strong-vision'],
+      enabled: true,
+    });
+
+    const { profile } = dataStore.createAgent({
+      name: 'Bram Autonoom',
+      providerId: prov.id,
+      workerModel: 'worker-mini',
+      dualModelEnabled: true,
+      strongProviderId: prov.id,
+      strongModel: 'strong-vision',
+      autoSaveFacts: true,
+    });
+
+    const chats = dataStore.listChats(profile.id);
+    const doneEvents: string[] = [];
+
+    const orchestrator = new AgentOrchestrator(dataStore, vaultStore, mockBrowser.backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'help' && ev.helpRequest) {
+          helpEvents.push(ev.helpRequest);
+          setTimeout(() => {
+            void orchestrator.resumeAgent(profile.id, 'Kies optie A');
+          }, 15);
+        }
+        if (ev.type === 'done') doneEvents.push(ev.message?.content || '');
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chats[0].id,
+      content: 'Log in en rond de taak af.',
+      mode: 'browser',
+    });
+
+    // Vault login happened locally without bothering user
+    expect(mockBrowser.injectedSecrets).toHaveLength(1);
+    const turn1Str = JSON.stringify(capturedPayloads[1]);
+    expect(turn1Str).toContain('Hulp-verzoek geweigerd: er is al een passend Vault-account beschikbaar');
+    expect(turn1Str).not.toContain(vaultSecret);
+
+    // Soft clarification was rejected for attempts 1..5 (escalating to strong-vision + SoM screenshot) and paused once stuckAttempts === 5
+    expect(helpEvents).toHaveLength(1);
+    expect(helpEvents[0].blockerType).toBe('clarification');
+    expect(JSON.stringify(capturedPayloads[3])).toContain('Hulp-verzoek geweigerd (poging 1/5)');
+    expect(JSON.stringify(capturedPayloads[7])).toContain('Hulp-verzoek geweigerd (poging 5/5)');
+    expect(capturedPayloads[3].model).toBe('strong-vision');
+    expect(doneEvents[0]).toBe('Zelf opgelost na aanwijzing!');
+  });
+
+  it('executes 5-attempt progressive recovery ladder on stuck mutating actions before pausing, while hard CAPTCHAs pause immediately', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const mockBrowser = makeMockBrowser();
+    mockBrowser.setPage('https://survey.local/stuck', 0);
+    // Override clickElement to NOT mutate pageStep so fingerprint stays identical
+    const stuckDriver = mockBrowser.backend.getCdpDriver('a');
+    stuckDriver.clickElement = async () => {
+      mockBrowser.batchLogs.push('stuck-click');
+    };
+
+    const helpEvents: Array<{ blockerType?: string; reason: string }> = [];
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      // Attempts 1..5 all click element 3 with unchanged page fingerprint
+      if (idx >= 0 && idx <= 4) {
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: `stuck_${idx}`,
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: `Poging ${idx + 1}`,
+                        actions: [{ type: 'click', element_id: 3 }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      // After pause on 5th stuck attempt, test immediate CAPTCHA hard-blocker pause
+      if (idx === 5) {
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'real_captcha',
+                    type: 'function',
+                    function: {
+                      name: 'request_user_help',
+                      arguments: JSON.stringify({
+                        blocker_type: 'captcha',
+                        reason: 'Zichtbare reCAPTCHA op scherm',
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 220, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'stuck_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Afgerond na 5 pogingen en CAPTCHA!' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock OpenAI',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'mock-key',
+      models: ['worker-mini', 'strong-vision'],
+      enabled: true,
+    });
+
+    const { profile } = dataStore.createAgent({
+      name: 'Bram Recovery',
+      providerId: prov.id,
+      workerModel: 'worker-mini',
+      dualModelEnabled: true,
+      strongProviderId: prov.id,
+      strongModel: 'strong-vision',
+      autoSaveFacts: true,
+    });
+
+    const chats = dataStore.listChats(profile.id);
+    const doneEvents: string[] = [];
+
+    const orchestrator = new AgentOrchestrator(dataStore, vaultStore, mockBrowser.backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'help' && ev.helpRequest) {
+          helpEvents.push(ev.helpRequest);
+          setTimeout(() => {
+            void orchestrator.resumeAgent(profile.id, 'Hervat test');
+          }, 15);
+        }
+        if (ev.type === 'done') doneEvents.push(ev.message?.content || '');
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chats[0].id,
+      content: 'Klik op Volgende.',
+      mode: 'browser',
+    });
+
+    // Progressive ladder: hint at 1, SoM screenshots + escalation at 2, 3, 4; loop pause only at 5; immediate pause on captcha
+    expect(JSON.stringify(capturedPayloads[1])).toContain('[HERSTELPOGING 1/5]');
+    expect(JSON.stringify(capturedPayloads[2])).toContain('HERSTELPOGING 2/5');
+    expect(JSON.stringify(capturedPayloads[3])).toContain('HERSTELPOGING 3/5');
+    expect(JSON.stringify(capturedPayloads[4])).toContain('HERSTELPOGING 4/5');
+    expect(capturedPayloads[2].model).toBe('strong-vision');
+    expect(capturedPayloads[3].model).toBe('strong-vision');
+    expect(capturedPayloads[4].model).toBe('strong-vision');
+
+    expect(helpEvents).toHaveLength(2);
+    expect(helpEvents[0].blockerType).toBe('loop');
+    expect(helpEvents[1].blockerType).toBe('captcha');
+    expect(doneEvents[0]).toBe('Afgerond na 5 pogingen en CAPTCHA!');
+  });
 });

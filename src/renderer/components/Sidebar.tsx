@@ -4,10 +4,13 @@ import {
   Download,
   KeyRound,
   MessageSquare,
+  Monitor,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   ServerCog,
+  Sun,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -41,12 +44,20 @@ interface SidebarProps {
 }
 
 const STATUS_LABELS: Record<AgentStatus, string> = {
-  idle: 'Klaar',
-  running: 'Bezig…',
+  idle: 'Gereed',
+  running: 'Actief…',
   paused: 'Gepauzeerd',
-  waiting_for_user: 'Hulp nodig',
+  waiting_for_user: 'Wacht op jou',
   error: 'Fout',
 };
+
+const KoraMark: React.FC = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <circle cx="12" cy="12" r="9.25" stroke="currentColor" strokeWidth="1.9" />
+    <path d="M8.5 15.5L15.8 8.2" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
+    <circle cx="15.8" cy="15.8" r="1.4" fill="currentColor" />
+  </svg>
+);
 
 export const Sidebar: React.FC<SidebarProps> = ({
   collapsed,
@@ -97,7 +108,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             className="icon-btn"
             onClick={onNewGeneralChat}
-            title="Nieuwe algemene chat"
+            title="Nieuwe chat"
           >
             <MessageSquare size={16} />
           </button>
@@ -131,7 +142,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="icon-btn"
             onClick={onOpenUpdates}
             title="Updates"
-            style={updateAvailable ? { color: 'var(--accent-text)' } : undefined}
+            style={updateAvailable ? { color: 'var(--text-primary)' } : undefined}
           >
             <Download size={16} />
           </button>
@@ -144,7 +155,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     <aside className="sidebar">
       <div className="sidebar-top">
         <div className="brand-mark">
-          <div className="brand-dot">K</div>
+          <KoraMark />
           <span>Kora</span>
         </div>
         <button
@@ -165,7 +176,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           title="Normale chat zonder browser"
         >
           <Plus size={14} />
-          <span>Chat</span>
+          <span>Nieuwe chat</span>
         </button>
         <button
           type="button"
@@ -180,7 +191,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       <div className="sidebar-scroll">
         <div className="sidebar-section-label">
-          <span>Agents ({agents.length})</span>
+          <span>Agents</span>
+          <span>{agents.length}</span>
         </div>
 
         {agents.map((ag) => {
@@ -204,7 +216,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               >
                 <div
                   className="agent-avatar"
-                  style={{ background: ag.profile.avatarColor || '#10A37F' }}
+                  style={{ background: ag.profile.avatarColor || 'var(--bg-elevated)' }}
                 >
                   {ag.profile.name.slice(0, 1).toUpperCase()}
                 </div>
@@ -262,22 +274,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
           );
         })}
 
-        <div className="sidebar-section-label" style={{ marginTop: 8 }}>
-          <span>Algemene Chats</span>
+        <div className="sidebar-section-label" style={{ marginTop: 10 }}>
+          <span>Chats</span>
           <button
             type="button"
             className="icon-btn"
             style={{ width: 22, height: 22 }}
             onClick={onNewGeneralChat}
-            title="Nieuwe algemene chat"
+            title="Nieuwe chat"
           >
             <Plus size={12} />
           </button>
         </div>
 
         {generalChats.length === 0 ? (
-          <div style={{ padding: '4px 8px', fontSize: 12, color: 'var(--text-muted)' }}>
-            Geen algemene chats.
+          <div style={{ padding: '4px 9px', fontSize: 12, color: 'var(--text-muted)' }}>
+            Geen chats.
           </div>
         ) : (
           generalChats.map((c) => (
@@ -312,7 +324,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button type="button" className="nav-item" onClick={onOpenVault}>
           <KeyRound size={15} />
           <span className="nav-item-label">Password Vault</span>
-          <span className={`badge-soft ${vaultUnlocked ? 'green' : ''}`}>
+          <span className={`badge-soft ${vaultUnlocked ? 'active-pill' : ''}`}>
             {vaultUnlocked ? 'Open' : 'Slot'}
           </span>
         </button>
@@ -324,8 +336,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <button type="button" className="nav-item" onClick={onOpenUpdates}>
           <Download size={15} />
-          <span className="nav-item-label">Updates (GitHub)</span>
-          {updateAvailable && <span className="badge-soft green">Nieuw</span>}
+          <span className="nav-item-label">Updates</span>
+          {updateAvailable && <span className="badge-soft active-pill">Nieuw</span>}
         </button>
 
         <div className="theme-switch-row" aria-label="Thema">
@@ -333,22 +345,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
             type="button"
             className={`theme-btn ${theme === 'dark' ? 'active' : ''}`}
             onClick={() => onSelectTheme('dark')}
+            title="Donker thema"
           >
-            Donker
-          </button>
-          <button
-            type="button"
-            className={`theme-btn ${theme === 'claude' ? 'active' : ''}`}
-            onClick={() => onSelectTheme('claude')}
-          >
-            Claude
+            <Moon size={12} />
+            <span>Donker</span>
           </button>
           <button
             type="button"
             className={`theme-btn ${theme === 'light' ? 'active' : ''}`}
             onClick={() => onSelectTheme('light')}
+            title="Licht thema"
           >
-            Licht
+            <Sun size={12} />
+            <span>Licht</span>
+          </button>
+          <button
+            type="button"
+            className={`theme-btn ${theme === 'auto' ? 'active' : ''}`}
+            onClick={() => onSelectTheme('auto')}
+            title="Volgt Windows systeemthema"
+          >
+            <Monitor size={12} />
+            <span>Auto</span>
           </button>
         </div>
       </div>

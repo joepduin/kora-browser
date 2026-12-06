@@ -13,6 +13,8 @@ export interface DistilledElement {
   label: string;
   value?: string;
   checked?: boolean;
+  selected?: boolean;
+  region?: 'dialog' | 'nav' | 'header' | 'footer' | 'main';
   placeholder?: string;
   options?: string[];
   min?: string;
@@ -67,6 +69,19 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
 
   function getDocWin(el) {
     return (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
+  }
+
+  function findClosestCrossShadow(el, selector) {
+    let cur = el;
+    while (cur) {
+      if (cur.nodeType === 1 && cur.closest) {
+        const hit = cur.closest(selector);
+        if (hit) return hit;
+      }
+      const root = cur.getRootNode ? cur.getRootNode() : null;
+      cur = root && root.host ? root.host : null;
+    }
+    return null;
   }
 
   function isVisible(el) {
@@ -164,6 +179,15 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     return false;
   }
 
+  function resolveRegion(el) {
+    if (findClosestCrossShadow(el, '[role="dialog"], [aria-modal="true"], dialog')) return 'dialog';
+    if (findClosestCrossShadow(el, 'nav, [role="navigation"]')) return 'nav';
+    if (findClosestCrossShadow(el, 'header, [role="banner"]')) return 'header';
+    if (findClosestCrossShadow(el, 'footer, [role="contentinfo"]')) return 'footer';
+    if (findClosestCrossShadow(el, 'main, [role="main"]')) return 'main';
+    return undefined;
+  }
+
   function resolveLabel(el) {
     const doc = el.ownerDocument || document;
     const aria = el.getAttribute('aria-label');
@@ -204,22 +228,60 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     if (el.title) return trunc(el.title, 80);
     const imgAlt = el.querySelector('img[alt]')?.getAttribute('alt');
     if (imgAlt) return trunc(imgAlt, 80);
+    const svgTitle = clean(el.querySelector('svg title')?.textContent || '');
+    if (svgTitle) return trunc(svgTitle, 80);
+    const tip = clean(el.getAttribute('data-tooltip') || el.getAttribute('data-testid') || '');
+    if (tip) return trunc(tip, 80);
     return el.getAttribute('name') || el.tagName.toLowerCase();
   }
 
-  function resolveQuestionContext(el) {
-    const fieldset = el.closest('fieldset');
+  const GENERIC_ACTION_REGEX = /^(start|open|select|selecteer|continue|next|volgende|verder|doorgaan|klik|click|take|go|bekijk|kies|accept|accepteren|close|sluiten|ok|ja|nee|yes|no|submit|verstuur)$/i;
+
+  function resolveQuestionContext(el, label, role, isPointerClickable) {
+    const fieldset = findClosestCrossShadow(el, 'fieldset');
     if (fieldset) {
       const legend = fieldset.querySelector('legend');
       if (legend && clean(legend.innerText)) return trunc(legend.innerText, 120);
     }
-    const qContainer = el.closest('[data-question], .question, .survey-question, [role="group"], [role="radiogroup"]');
+    const qContainer = findClosestCrossShadow(el, '[data-question], .question, .survey-question, [role="group"], [role="radiogroup"]');
     if (qContainer) {
       const aria = qContainer.getAttribute('aria-label');
       if (aria) return trunc(aria, 120);
       const heading = qContainer.querySelector('h1,h2,h3,h4,legend,.question-title,.question-text,label,p');
       if (heading && heading !== el && !el.contains(heading) && clean(heading.innerText)) {
         return trunc(heading.innerText, 120);
+      }
+    }
+
+    const tag = el.tagName.toLowerCase();
+    const isAction =
+      tag === 'button' ||
+      tag === 'a' ||
+      role === 'button' ||
+      role === 'link' ||
+      isPointerClickable ||
+      (tag === 'input' && (el.type === 'submit' || el.type === 'button'));
+
+    if (isAction && GENERIC_ACTION_REGEX.test(clean(label))) {
+      const container = findClosestCrossShadow(
+        el,
+        'article, tr, [role="dialog"], [aria-modal="true"], dialog, [class*="card"], [class*="survey"], [class*="item"], section'
+      );
+      if (container && container !== el) {
+        const titleEls = container.querySelectorAll(
+          'h1, h2, h3, h4, h5, [class*="title"], [class*="heading"], strong, td:first-child, th:first-child, p'
+        );
+        for (const tEl of titleEls) {
+          if (tEl === el || el.contains(tEl) || tEl.contains(el)) continue;
+          const txt = clean(tEl.innerText || '');
+          if (txt && txt.length >= 2 && txt !== clean(label)) {
+            return trunc(txt, 80);
+          }
+        }
+        const aria = clean(container.getAttribute('aria-label') || '');
+        if (aria && aria !== clean(label)) {
+          return trunc(aria, 80);
+        }
       }
     }
     return undefined;
@@ -262,11 +324,26 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     const absBottom = r.bottom + entry.offsetY;
     const inViewport = absBottom >= 0 && absTop <= window.innerHeight;
     const tag = entry.node.tagName.toLowerCase();
-    const isFormOrAction = tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button' || kind.mode === 'hidden-label';
+    const roleAttr = entry.node.getAttribute('role') || '';
+    const region = resolveRegion(entry.node);
+    const isFormOrAction =
+      tag === 'input' ||
+      tag === 'select' ||
+      tag === 'textarea' ||
+      tag === 'button' ||
+      roleAttr === 'button' ||
+      kind.mode === 'hidden-label';
+    const priority =
+      (region === 'dialog' ? 4 : 0) +
+      (isFormOrAction ? 2 : 0) +
+      (inViewport ? 1 : 0) +
+      (region === 'nav' || region === 'footer' ? -1 : 0);
+
     rawCandidates.push({
       ...entry,
       kind,
-      priority: (isFormOrAction ? 2 : 0) + (inViewport ? 1 : 0)
+      region,
+      priority,
     });
   }
 
@@ -274,7 +351,7 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     c.node.removeAttribute('data-kora-candidate');
   }
 
-  // Cap at 160 elements to keep huge pages compact while prioritizing forms & viewport controls
+  // Cap at 160 elements while prioritizing dialogs, forms & viewport controls over nav/footer
   let selectedCandidates = rawCandidates;
   if (rawCandidates.length > 160) {
     const sortedByPrio = [...rawCandidates].sort((a, b) => b.priority - a.priority);
@@ -297,7 +374,12 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     let type = tag === 'input' ? (node.getAttribute('type') || 'text').toLowerCase() : undefined;
     const role = node.getAttribute('role') || (item.kind.mode === 'pointer-clickable' ? 'button' : undefined);
     const label = resolveLabel(node);
-    const questionContext = resolveQuestionContext(node);
+    const questionContext = resolveQuestionContext(
+      node,
+      label,
+      role,
+      item.kind.mode === 'pointer-clickable'
+    );
 
     let value = undefined;
     let checked = undefined;
@@ -329,6 +411,14 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
       }
     }
 
+    const selected =
+      node.getAttribute('aria-selected') === 'true' ||
+      node.getAttribute('aria-pressed') === 'true' ||
+      node.getAttribute('data-selected') === 'true' ||
+      node.getAttribute('aria-current') === 'true' ||
+      node.getAttribute('aria-current') === 'page' ||
+      undefined;
+
     const draggable =
       node.getAttribute('draggable') === 'true' ||
       node.getAttribute('data-draggable') === 'true' ||
@@ -342,6 +432,8 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
       label,
       value,
       checked,
+      selected,
+      region: item.region,
       placeholder: node.getAttribute('placeholder') ? trunc(node.getAttribute('placeholder'), 60) : undefined,
       options,
       min: node.getAttribute('min') || undefined,
@@ -420,25 +512,46 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     }
   }
 
-  // Login form signal for Vault prompting
+  // Tightened Login form signal for Vault prompting (avoids footer newsletter false-positives)
   const hasPasswordInput = elements.some((e) => e.tag === 'input' && e.type === 'password');
-  const hasEmailOrUserInput = elements.some(
-    (e) =>
-      e.tag === 'input' &&
-      (e.type === 'email' ||
-        /e-?mail|user(name)?|gebruikersnaam|inlog/i.test((e.label || '') + ' ' + (e.placeholder || '')))
-  );
-  const hasLoginCue =
-    /log\s*in|sign\s*in|inloggen|aanmelden|wachtwoord/i.test(headings.join(' ')) ||
-    elements.some(
-      (e) =>
-        (e.tag === 'button' || e.role === 'button' || e.type === 'submit') &&
-        /log\s*in|sign\s*in|inloggen|aanmelden/i.test(e.label || '')
-    );
-  const hasLoginForm = hasPasswordInput || (hasEmailOrUserInput && hasLoginCue);
+  const isLoginEmailNode = (node) => {
+    if (!node || node.tagName !== 'INPUT') return false;
+    const t = (node.getAttribute('type') || 'text').toLowerCase();
+    const meta = (
+      (node.getAttribute('aria-label') || '') +
+      ' ' +
+      (node.getAttribute('placeholder') || '') +
+      ' ' +
+      (node.getAttribute('name') || '')
+    ).toLowerCase();
+    return t === 'email' || ((t === 'text' || t === 'tel') && /e-?mail|user(name)?|gebruikersnaam|inlog/.test(meta));
+  };
+  const hasLoginUrl = /login|signin|sign-in|inlog|auth/i.test(location.pathname);
+  let hasScopedEmailAndLoginBtn = false;
+  for (const c of selectedCandidates) {
+    if (!isLoginEmailNode(c.node)) continue;
+    if (hasLoginUrl) {
+      hasScopedEmailAndLoginBtn = true;
+      break;
+    }
+    const scope = findClosestCrossShadow(c.node, 'form, [role="dialog"], [aria-modal="true"], dialog');
+    if (scope) {
+      const btn = Array.from(scope.querySelectorAll('button, input[type="submit"], [role="button"]')).find((b) =>
+        /log\\s*in|sign\\s*in|inloggen|aanmelden|volgende|continue|next/i.test(
+          clean(b.innerText || b.value || b.getAttribute('aria-label') || '')
+        )
+      );
+      if (btn) {
+        hasScopedEmailAndLoginBtn = true;
+        break;
+      }
+    }
+  }
+  const hasLoginForm = hasPasswordInput || hasScopedEmailAndLoginBtn;
 
-  // Blocker heuristics (ignore invisible reCAPTCHA v3 badges!)
+  // Tightened Blocker heuristics (ignore invisible badges & long FAQ/footer mentions)
   const bodyText = (document.body?.innerText || '').toLowerCase();
+  const headingAndTitleText = (document.title + ' ' + headings.join(' ')).toLowerCase();
   const reasons = [];
   let captchaDetected = false;
   let twoFactorDetected = false;
@@ -459,31 +572,63 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     document.querySelectorAll(
       '.g-recaptcha, .h-captcha, .cf-turnstile, iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/api2/anchor"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]'
     )
-  ).filter((el) => isVisible(el) && !isInvisibleRecaptcha(el));
+  ).filter((el) => {
+    if (!isVisible(el) || isInvisibleRecaptcha(el)) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 60 && r.height >= 36;
+  });
 
+  const strictCaptchaRegex = /verify you are human|ik ben geen robot|bevestig dat u een mens bent|solve.*captcha|checking your browser|just a moment|attention required|beveiligingscontrole/i;
   if (captchaCandidates.length > 0) {
     captchaDetected = true;
     reasons.push('Zichtbare CAPTCHA widget gedetecteerd');
-  } else if (/verify you are human|ik ben geen robot|bevestig dat u een mens bent|solve.*captcha|checking your browser|just a moment\\.\\.\\./i.test(bodyText)) {
+  } else if (
+    strictCaptchaRegex.test(headingAndTitleText) ||
+    (bodyText.length < 2200 && strictCaptchaRegex.test(bodyText))
+  ) {
     captchaDetected = true;
     reasons.push('Menselijke verificatie / CAPTCHA tekst gedetecteerd');
   }
 
-  if (/two-factor|2fa|tweestapsverificatie|authenticatiecode|verification code|one-time password|sms-code|otp/i.test(bodyText)) {
-    const hasCodeInput = elements.some((e) => e.tag === 'input' && /code|otp|token|pin/i.test((e.label || '') + (e.placeholder || '')));
-    if (hasCodeInput) {
-      twoFactorDetected = true;
-      reasons.push('2FA / verificatiecode invoer gedetecteerd');
+  const twoFaRegex = /two-factor|2fa|tweestapsverificatie|authenticatiecode|verification code|one-time password|sms-code|otp/i;
+  if (twoFaRegex.test(bodyText)) {
+    const codeElObj = elements.find(
+      (e) => e.tag === 'input' && /code|otp|token|pin/i.test((e.label || '') + (e.placeholder || ''))
+    );
+    if (codeElObj) {
+      const codeNode = selectedCandidates.find((c) => nodeToId.get(c.node) === codeElObj.id)?.node;
+      const localSectionText = clean(
+        findClosestCrossShadow(codeNode, 'form, [role="dialog"], section, main')?.innerText || ''
+      ).toLowerCase();
+      if (
+        twoFaRegex.test(headingAndTitleText) ||
+        bodyText.length < 2500 ||
+        twoFaRegex.test(localSectionText)
+      ) {
+        twoFactorDetected = true;
+        reasons.push('2FA / verificatiecode invoer gedetecteerd');
+      }
     }
   }
 
-  const cardEl = document.querySelector('iframe[src*="stripe"], iframe[src*="adyen"], input[autocomplete="cc-number"]');
-  if (cardEl && isVisible(cardEl)) {
+  const paymentIframes = Array.from(
+    document.querySelectorAll('iframe[src*="stripe"], iframe[src*="adyen"]')
+  ).filter((el) => {
+    if (!isVisible(el)) return false;
+    const src = (el.getAttribute('src') || '').toLowerCase();
+    if (src.includes('m.stripe.network') || src.includes('controller') || src.includes('metrics')) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width >= 100 && r.height >= 24;
+  });
+  const cardInput = document.querySelector('input[autocomplete="cc-number"]');
+  if (paymentIframes.length > 0 || (cardInput && isVisible(cardInput))) {
     paymentFormDetected = true;
     reasons.push('Betaalformulier gedetecteerd');
   }
 
-  // Full-page fingerprint including scroll and ALL elements (prevents false loop triggers!)
+  // Full-page fingerprint including scroll, selection, and ALL elements
   const fingerprintParts = [
     location.href,
     String(Math.round(window.scrollY / 50)),
@@ -491,7 +636,7 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     alerts.join('|'),
     textBlocks.slice(0, 8).join('|'),
     elements
-      .map((e) => e.id + ':' + e.tag + ':' + e.label + ':' + (e.value || '') + ':' + (e.checked ?? '') + ':' + (e.disabled ?? ''))
+      .map((e) => e.id + ':' + e.tag + ':' + e.label + ':' + (e.value || '') + ':' + (e.checked ?? '') + ':' + (e.selected ?? '') + ':' + (e.disabled ?? ''))
       .join(';')
   ];
   const fpStr = fingerprintParts.join('||');
@@ -532,21 +677,57 @@ export const SOM_OVERLAY_SCRIPT = `(() => {
   const root = document.createElement('div');
   root.id = '__kora_som_overlay';
   root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;';
-  document.querySelectorAll('[data-kora-id]').forEach((el) => {
-    const id = el.getAttribute('data-kora-id');
-    const r = el.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2) return;
-    if (r.bottom < 0 || r.top > window.innerHeight) return;
-    const tag = document.createElement('div');
-    tag.textContent = id;
-    tag.style.cssText =
-      'position:fixed;' +
-      'left:' + Math.max(0, Math.round(r.left)) + 'px;' +
-      'top:' + Math.max(0, Math.round(r.top)) + 'px;' +
-      'background:#111827;color:#fff;font:bold 11px/1 monospace;' +
-      'padding:2px 4px;border-radius:3px;border:1px solid #10b981;opacity:0.92;';
-    root.appendChild(tag);
-  });
+
+  function annotateRoot(docOrShadow, ox, oy) {
+    const tagged = docOrShadow.querySelectorAll ? docOrShadow.querySelectorAll('[data-kora-id]') : [];
+    tagged.forEach((el) => {
+      const id = el.getAttribute('data-kora-id');
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return;
+      const left = ox + r.left;
+      const top = oy + r.top;
+      const bottom = oy + r.bottom;
+      if (bottom < 0 || top > window.innerHeight) return;
+
+      const outline = document.createElement('div');
+      outline.style.cssText =
+        'position:fixed;' +
+        'left:' + Math.round(left) + 'px;' +
+        'top:' + Math.round(top) + 'px;' +
+        'width:' + Math.round(r.width) + 'px;' +
+        'height:' + Math.round(r.height) + 'px;' +
+        'border:1px dashed rgba(255,255,255,0.65);' +
+        'box-shadow:0 0 0 1px rgba(0,0,0,0.4);' +
+        'border-radius:4px;';
+      root.appendChild(outline);
+
+      const tag = document.createElement('div');
+      tag.textContent = id;
+      tag.style.cssText =
+        'position:fixed;' +
+        'left:' + Math.max(0, Math.round(left)) + 'px;' +
+        'top:' + Math.max(0, Math.round(top)) + 'px;' +
+        'background:#111113;color:#ffffff;font:700 11px/1 ui-monospace,monospace;' +
+        'padding:2px 5px;border-radius:4px;border:1px solid #ffffff;' +
+        'box-shadow:0 2px 6px rgba(0,0,0,0.55);opacity:0.95;';
+      root.appendChild(tag);
+    });
+
+    const all = docOrShadow.querySelectorAll ? docOrShadow.querySelectorAll('*') : [];
+    for (const node of all) {
+      if (node.shadowRoot) annotateRoot(node.shadowRoot, ox, oy);
+      if (node.tagName === 'IFRAME') {
+        try {
+          if (node.contentDocument) {
+            const ir = node.getBoundingClientRect();
+            annotateRoot(node.contentDocument, ox + ir.left, oy + ir.top);
+          }
+        } catch {}
+      }
+    }
+  }
+
+  annotateRoot(document, 0, 0);
   document.documentElement.appendChild(root);
 })()`;
 
@@ -562,6 +743,12 @@ function formatElementLine(el: DistilledElement): string {
 
   if (typeof el.checked === 'boolean') {
     parts.push(el.checked ? '(checked)' : '(unchecked)');
+  }
+  if (el.selected) {
+    parts.push('(selected)');
+  }
+  if (el.region === 'dialog' || el.region === 'nav' || el.region === 'footer') {
+    parts.push(`(${el.region})`);
   }
   if (el.value !== undefined && el.value !== '') {
     parts.push(`val="${el.value}"`);
@@ -632,7 +819,7 @@ export function computeSnapshotDiff(
   }
 
   const keyOf = (e: DistilledElement) =>
-    `${e.tag}|${e.type ?? ''}|${e.role ?? ''}|${e.label}|${e.questionContext ?? ''}`;
+    `${e.tag}|${e.type ?? ''}|${e.role ?? ''}|${e.label}|${e.questionContext ?? ''}|${e.region ?? ''}`;
 
   const prevMap = new Map<string, DistilledElement>();
   for (const e of prev.elements) {
@@ -656,6 +843,7 @@ export function computeSnapshotDiff(
     } else if (
       old.value !== e.value ||
       old.checked !== e.checked ||
+      old.selected !== e.selected ||
       old.disabled !== e.disabled ||
       old.id !== e.id
     ) {

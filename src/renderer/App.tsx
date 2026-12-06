@@ -160,7 +160,23 @@ export default function App() {
   }, [loadAll]);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', settings.theme);
+    const mql = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const applyTheme = () => {
+      const resolved =
+        settings.theme === 'auto'
+          ? mql?.matches ?? true
+            ? 'dark'
+            : 'light'
+          : settings.theme;
+      document.documentElement.setAttribute('data-theme', resolved);
+      document.documentElement.setAttribute('data-theme-mode', settings.theme);
+    };
+    applyTheme();
+    if (settings.theme === 'auto' && mql) {
+      mql.addEventListener('change', applyTheme);
+      return () => mql.removeEventListener('change', applyTheme);
+    }
+    return undefined;
   }, [settings.theme]);
 
   // Subscribe to live IPC push events

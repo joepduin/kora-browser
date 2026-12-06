@@ -1,4 +1,4 @@
-export type ThemeId = 'dark' | 'claude' | 'light';
+export type ThemeId = 'dark' | 'light' | 'auto';
 
 export type ProviderPresetId =
   | 'openai'

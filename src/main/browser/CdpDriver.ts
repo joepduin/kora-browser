@@ -68,8 +68,9 @@ const CURSOR_OVERLAY_SCRIPT = `(() => {
     <style>
       .kora-box {
         position: fixed;
-        border: 1.5px solid #10A37F;
-        background: rgba(16, 163, 127, 0.08);
+        border: 1.5px solid #ffffff;
+        box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+        background: rgba(255, 255, 255, 0.08);
         border-radius: 6px;
         pointer-events: none;
         opacity: 0;
@@ -89,14 +90,14 @@ const CURSOR_OVERLAY_SCRIPT = `(() => {
       }
       .kora-label {
         margin-top: 14px;
-        background: rgba(18, 19, 22, 0.92);
-        color: #f4f4f5;
-        border: 1px solid rgba(255, 255, 255, 0.16);
+        background: rgba(12, 12, 14, 0.94);
+        color: #f5f5f7;
+        border: 1px solid rgba(255, 255, 255, 0.22);
         font: 500 11px/1.2 system-ui, -apple-system, sans-serif;
-        padding: 3px 7px;
+        padding: 3px 8px;
         border-radius: 999px;
         white-space: nowrap;
-        box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+        box-shadow: 0 4px 12px rgba(0,0,0,0.45);
       }
       .kora-ripple {
         position: fixed;
@@ -105,7 +106,8 @@ const CURSOR_OVERLAY_SCRIPT = `(() => {
         margin-left: -9px;
         margin-top: -9px;
         border-radius: 50%;
-        border: 2px solid #10A37F;
+        border: 2px solid #ffffff;
+        box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
         pointer-events: none;
         opacity: 0;
       }
@@ -118,7 +120,7 @@ const CURSOR_OVERLAY_SCRIPT = `(() => {
     <div class="kora-ripple" id="ripple"></div>
     <div class="kora-cursor" id="cursor">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-        <path d="M4 3L19.5 11.2L12.6 13.5L9.8 20.5L4 3Z" fill="#10A37F" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/>
+        <path d="M4 3L19.5 11.2L12.6 13.5L9.8 20.5L4 3Z" fill="#111113" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
       </svg>
       <div class="kora-label" id="label" style="display:none;"></div>
     </div>
@@ -167,6 +169,70 @@ const CURSOR_OVERLAY_SCRIPT = `(() => {
   };
 })()`;
 
+const HIT_TEST_HELPERS = `
+  function deepElementFromPoint(px, py) {
+    let curDoc = document;
+    let curX = px;
+    let curY = py;
+    let top = curDoc.elementFromPoint(curX, curY);
+    while (top) {
+      if (top.tagName === 'IFRAME') {
+        try {
+          if (!top.contentDocument) break;
+          const ir = top.getBoundingClientRect();
+          curX -= ir.left;
+          curY -= ir.top;
+          curDoc = top.contentDocument;
+          const inside = curDoc.elementFromPoint(curX, curY);
+          if (!inside) break;
+          top = inside;
+          continue;
+        } catch {
+          break;
+        }
+      }
+      if (top.shadowRoot && top.shadowRoot.elementFromPoint) {
+        const shadowHit = top.shadowRoot.elementFromPoint(curX, curY);
+        if (!shadowHit || shadowHit === top) break;
+        top = shadowHit;
+        continue;
+      }
+      break;
+    }
+    return top;
+  }
+
+  function isHitForTarget(topEl, target) {
+    if (!topEl || !target) return false;
+    if (topEl === target || target.contains(topEl) || topEl.contains(target)) return true;
+    if (target.tagName === 'INPUT' && target.id) {
+      const lbl = topEl.closest && topEl.closest('label');
+      if (lbl && lbl.getAttribute('for') === target.id) return true;
+    }
+    if (target.tagName === 'LABEL') {
+      const forId = target.getAttribute('for');
+      const doc = target.ownerDocument || document;
+      const ctrl = (forId ? doc.getElementById(forId) : null) || target.querySelector('input,select,textarea');
+      if (ctrl && (topEl === ctrl || ctrl.contains(topEl) || topEl.contains(ctrl))) return true;
+    }
+    return false;
+  }
+
+  function testInteractiveOcclusion(topEl) {
+    if (!topEl) return { interactive: false, label: '' };
+    const win = (topEl.ownerDocument && topEl.ownerDocument.defaultView) || window;
+    const style = win.getComputedStyle(topEl);
+    const interactiveNode = topEl.closest
+      ? topEl.closest('a,button,input,select,textarea,[role="button"],[role="link"],[role="option"],[role="tab"],[onclick]')
+      : null;
+    const inDialog = topEl.closest ? topEl.closest('[role="dialog"],[aria-modal="true"],dialog') : null;
+    const interactive = Boolean(interactiveNode || style.cursor === 'pointer' || inDialog);
+    const ref = interactiveNode || topEl;
+    const label = ((ref.innerText || ref.getAttribute?.('aria-label') || ref.value || ref.tagName || '') + '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+    return { interactive, label };
+  }
+`;
+
 interface ElementGeometry {
   x: number;
   y: number;
@@ -176,6 +242,9 @@ interface ElementGeometry {
   height: number;
   tag: string;
   type?: string;
+  occluded: boolean;
+  occludedByInteractive: boolean;
+  occludedByLabel: string;
 }
 
 const KEY_CODE_MAP: Record<string, { key: string; code: string; windowsVirtualKeyCode: number }> = {
@@ -333,31 +402,86 @@ export class CdpDriver {
     );
     await sleep(40);
 
-    const geom = await this.evalJs<ElementGeometry | null>(
-      `(() => {
-        ${FIND_KORA_EL_HELPER}
-        const hit = findKoraElement(${elementId});
-        if (!hit) return null;
-        const r = hit.el.getBoundingClientRect();
-        const left = Math.round(hit.ox + r.left);
-        const top = Math.round(hit.oy + r.top);
-        return {
-          x: Math.round(left + r.width / 2),
-          y: Math.round(top + r.height / 2),
-          left,
-          top,
-          width: Math.round(r.width),
-          height: Math.round(r.height),
-          tag: hit.el.tagName.toLowerCase(),
-          type: hit.el.getAttribute('type') || undefined
-        };
-      })()`,
-      'resolveElementGeometry'
-    );
+    const runHitTest = async () =>
+      await this.evalJs<(ElementGeometry & { needsScrollAdjust?: number }) | null>(
+        `(() => {
+          ${FIND_KORA_EL_HELPER}
+          ${HIT_TEST_HELPERS}
+          const hit = findKoraElement(${elementId});
+          if (!hit) return null;
+          const r = hit.el.getBoundingClientRect();
+          const left = Math.round(hit.ox + r.left);
+          const top = Math.round(hit.oy + r.top);
+          const pts = [
+            [0.5, 0.5],
+            [0.25, 0.5],
+            [0.75, 0.5],
+            [0.5, 0.25],
+            [0.5, 0.75],
+          ];
+          let chosenX = Math.round(left + r.width / 2);
+          let chosenY = Math.round(top + r.height / 2);
+          let unoccluded = false;
+          for (const [fx, fy] of pts) {
+            const cx = Math.round(hit.ox + r.left + r.width * fx);
+            const cy = Math.round(hit.oy + r.top + r.height * fy);
+            if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) continue;
+            const topEl = deepElementFromPoint(cx, cy);
+            if (isHitForTarget(topEl, hit.el)) {
+              chosenX = cx;
+              chosenY = cy;
+              unoccluded = true;
+              break;
+            }
+          }
 
+          let occludedByInteractive = false;
+          let occludedByLabel = '';
+          let needsScrollAdjust = 0;
+          if (!unoccluded) {
+            const cTopEl = deepElementFromPoint(
+              Math.max(0, Math.min(window.innerWidth - 1, chosenX)),
+              Math.max(0, Math.min(window.innerHeight - 1, chosenY))
+            );
+            const info = testInteractiveOcclusion(cTopEl);
+            occludedByInteractive = info.interactive;
+            occludedByLabel = info.label;
+            if (top < 140) needsScrollAdjust = -120;
+            else if (top + r.height > window.innerHeight - 120) needsScrollAdjust = 120;
+          }
+
+          return {
+            x: chosenX,
+            y: chosenY,
+            left,
+            top,
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            tag: hit.el.tagName.toLowerCase(),
+            type: hit.el.getAttribute('type') || undefined,
+            occluded: !unoccluded,
+            occludedByInteractive,
+            occludedByLabel,
+            needsScrollAdjust,
+          };
+        })()`,
+        'resolveElementGeometry'
+      );
+
+    let geom = await runHitTest();
     if (!geom) {
       throw new Error(`Element [${elementId}] niet gevonden op de huidige pagina.`);
     }
+
+    if (geom.occluded && geom.needsScrollAdjust) {
+      await this.evalJs(`window.scrollBy(0, ${geom.needsScrollAdjust})`, 'nudgeScroll').catch(
+        () => undefined
+      );
+      await sleep(50);
+      const retried = await runHitTest();
+      if (retried) geom = retried;
+    }
+
     return geom;
   }
 
@@ -367,6 +491,32 @@ export class CdpDriver {
     label = 'Klikken'
   ): Promise<void> {
     const geom = await this.resolveElementGeometry(elementId);
+
+    if (geom.occluded && geom.occludedByInteractive) {
+      throw new Error(
+        `Element [${elementId}] wordt bedekt door een overlay/popup ("${geom.occludedByLabel || 'interactief element'}"). Sluit eerst de popup of klik het zichtbare element.`
+      );
+    }
+
+    if (geom.occluded && !geom.occludedByInteractive) {
+      await this.moveCursorVisualAndCdp(geom.x, geom.y, speedMode, label, geom);
+      await this.evalJs(`window.__koraCursor?.pulse(${geom.x}, ${geom.y})`, 'cursorPulse').catch(
+        () => undefined
+      );
+      await this.evalJs(
+        `(() => {
+          ${FIND_KORA_EL_HELPER}
+          const hit = findKoraElement(${elementId});
+          if (!hit) return;
+          if (typeof hit.el.focus === 'function') hit.el.focus();
+          if (typeof hit.el.click === 'function') hit.el.click();
+        })()`,
+        'occludedDomClick'
+      );
+      await sleep(speedMode === 'fast' ? 35 : 90);
+      return;
+    }
+
     await this.evalJs(
       `(() => {
         ${FIND_KORA_EL_HELPER}
@@ -408,28 +558,79 @@ export class CdpDriver {
     text: string,
     speedMode: AgentSpeedMode = 'fast'
   ): Promise<string> {
-    const match = await this.evalJs<{ id?: number; x: number; y: number; label: string } | null>(
+    const match = await this.evalJs<{
+      id?: number;
+      x: number;
+      y: number;
+      label: string;
+      occluded: boolean;
+      occludedByInteractive: boolean;
+      occludedByLabel: string;
+    } | null>(
       `(() => {
+        ${HIT_TEST_HELPERS}
         const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
         const needle = clean(${JSON.stringify(text)}).toLowerCase();
         if (!needle) return null;
+        const escapedNeedle = needle.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+        const wholeWordRx = new RegExp('(^|\\\\b|\\\\s)' + escapedNeedle + '($|\\\\b|\\\\s)', 'i');
+
+        function isVisibleNode(el) {
+          const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+          const style = win.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) return false;
+          if (el.getAttribute('aria-hidden') === 'true') return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 4 && r.height >= 4;
+        }
 
         function collect(root, ox = 0, oy = 0, out = []) {
           const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
           for (const el of nodes) {
             const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
             const style = win.getComputedStyle(el);
-            if (style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity) !== 0) {
-              const r = el.getBoundingClientRect();
-              if (r.width >= 4 && r.height >= 4) {
-                const isClickable =
-                  el.matches('a,button,label,summary,[role="button"],[role="link"],[role="option"],[role="tab"],[role="radio"],[role="checkbox"],input[type="submit"],input[type="button"]') ||
-                  style.cursor === 'pointer';
-                if (isClickable) {
-                  const lbl = clean(el.innerText || el.getAttribute('aria-label') || el.value || '');
-                  if (lbl && lbl.length <= 160) {
-                    out.push({ el, lbl, ox, oy, r });
+            if (!el.disabled && el.getAttribute('aria-disabled') !== 'true' && isVisibleNode(el)) {
+              const isClickable =
+                el.matches('a,button,label,summary,[role="button"],[role="link"],[role="option"],[role="tab"],[role="radio"],[role="checkbox"],input[type="submit"],input[type="button"]') ||
+                style.cursor === 'pointer';
+              if (isClickable) {
+                const lbl = clean(el.innerText || el.getAttribute('aria-label') || el.value || '');
+                const lower = lbl.toLowerCase();
+                if (lbl && lbl.length <= 160 && (lower === needle || lower.includes(needle))) {
+                  let score = 0;
+                  if (lower === needle) score += 100;
+                  else if (wholeWordRx.test(lbl)) score += 60;
+                  else score += Math.max(-15, 25 - Math.min(40, lbl.length - needle.length));
+
+                  const hasMatchingChild = Array.from(
+                    el.querySelectorAll('a,button,label,summary,[role="button"],[role="link"],[role="option"],[role="tab"],input[type="submit"],input[type="button"],div,span')
+                  ).some((ch) => {
+                    if (ch === el || !isVisibleNode(ch)) return false;
+                    const chWin = (ch.ownerDocument && ch.ownerDocument.defaultView) || window;
+                    const chStyle = chWin.getComputedStyle(ch);
+                    const chClickable =
+                      ch.matches('a,button,label,summary,[role="button"],[role="link"],[role="option"],[role="tab"],input[type="submit"],input[type="button"]') ||
+                      chStyle.cursor === 'pointer';
+                    if (!chClickable) return false;
+                    const chLbl = clean(ch.innerText || ch.getAttribute('aria-label') || ch.value || '').toLowerCase();
+                    return Boolean(chLbl && (chLbl === needle || chLbl.includes(needle)));
+                  });
+                  if (hasMatchingChild) score -= 55;
+
+                  if (el.matches('button,[role="button"],input[type="submit"],input[type="button"],label')) score += 25;
+                  if (el.closest('[role="dialog"],[aria-modal="true"],dialog')) score += 35;
+                  else if (el.closest('main,form,article')) score += 20;
+                  else if (el.closest('nav,header,footer,[role="navigation"]')) score -= 25;
+
+                  const r = el.getBoundingClientRect();
+                  const cx = ox + r.left + r.width / 2;
+                  const cy = oy + r.top + r.height / 2;
+                  if (r.bottom >= 0 && r.top <= window.innerHeight && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight) {
+                    const topEl = deepElementFromPoint(cx, cy);
+                    if (isHitForTarget(topEl, el)) score += 20;
                   }
+
+                  out.push({ el, lbl, ox, oy, score });
                 }
               }
             }
@@ -447,21 +648,34 @@ export class CdpDriver {
         }
 
         const items = collect(document);
-        let best = items.find((i) => i.lbl.toLowerCase() === needle);
-        if (!best) best = items.find((i) => i.lbl.toLowerCase().includes(needle));
-        if (!best) return null;
+        if (items.length === 0) return null;
+        items.sort((a, b) => b.score - a.score);
+        const best = items[0];
 
         best.el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
         const r2 = best.el.getBoundingClientRect();
         const koraId = best.el.getAttribute('data-kora-id');
         if (!koraId) {
+          document.querySelectorAll('[data-kora-tmp-text]').forEach((n) => n.removeAttribute('data-kora-tmp-text'));
           best.el.setAttribute('data-kora-tmp-text', '1');
         }
+        const tx = Math.round(best.ox + r2.left + r2.width / 2);
+        const ty = Math.round(best.oy + r2.top + r2.height / 2);
+        const topEl = deepElementFromPoint(
+          Math.max(0, Math.min(window.innerWidth - 1, tx)),
+          Math.max(0, Math.min(window.innerHeight - 1, ty))
+        );
+        const unoccluded = isHitForTarget(topEl, best.el);
+        const occInfo = unoccluded ? { interactive: false, label: '' } : testInteractiveOcclusion(topEl);
+
         return {
           id: koraId ? Number(koraId) : undefined,
-          x: Math.round(best.ox + r2.left + r2.width / 2),
-          y: Math.round(best.oy + r2.top + r2.height / 2),
-          label: best.lbl.slice(0, 80)
+          x: tx,
+          y: ty,
+          label: best.lbl.slice(0, 80),
+          occluded: !unoccluded,
+          occludedByInteractive: occInfo.interactive,
+          occludedByLabel: occInfo.label,
         };
       })()`,
       'findByText'
@@ -474,28 +688,44 @@ export class CdpDriver {
     if (typeof match.id === 'number') {
       await this.clickElement(match.id, speedMode, `Klik "${match.label.slice(0, 20)}"`);
     } else {
-      await this.evalJs(
-        `(() => {
-          window.__koraTextFired = false;
-          const el = document.querySelector('[data-kora-tmp-text="1"]');
-          if (el) el.addEventListener('click', () => { window.__koraTextFired = true; }, { capture: true, once: true });
-        })()`,
-        'armTextClick'
-      ).catch(() => undefined);
-      await this.clickCoords(match.x, match.y, speedMode, `Klik "${match.label.slice(0, 20)}"`);
-      try {
-        const fired = await this.evalJs<boolean>('window.__koraTextFired === true', 'checkTextClick');
-        if (!fired) {
-          await this.evalJs(
-            `(() => {
-              const el = document.querySelector('[data-kora-tmp-text="1"]');
-              if (el) { el.focus?.(); el.click?.(); el.removeAttribute('data-kora-tmp-text'); }
-            })()`,
-            'fallbackTextClick'
-          );
+      if (match.occluded && match.occludedByInteractive) {
+        throw new Error(
+          `Element "${match.label}" wordt bedekt door een overlay/popup ("${match.occludedByLabel || 'interactief element'}").`
+        );
+      }
+      if (match.occluded) {
+        await this.moveCursorVisualAndCdp(match.x, match.y, speedMode, `Klik "${match.label.slice(0, 20)}"`);
+        await this.evalJs(
+          `(() => {
+            const el = document.querySelector('[data-kora-tmp-text="1"]');
+            if (el) { el.focus?.(); el.click?.(); el.removeAttribute('data-kora-tmp-text'); }
+          })()`,
+          'occludedTextClick'
+        );
+      } else {
+        await this.evalJs(
+          `(() => {
+            window.__koraTextFired = false;
+            const el = document.querySelector('[data-kora-tmp-text="1"]');
+            if (el) el.addEventListener('click', () => { window.__koraTextFired = true; }, { capture: true, once: true });
+          })()`,
+          'armTextClick'
+        ).catch(() => undefined);
+        await this.clickCoords(match.x, match.y, speedMode, `Klik "${match.label.slice(0, 20)}"`);
+        try {
+          const fired = await this.evalJs<boolean>('window.__koraTextFired === true', 'checkTextClick');
+          if (!fired) {
+            await this.evalJs(
+              `(() => {
+                const el = document.querySelector('[data-kora-tmp-text="1"]');
+                if (el) { el.focus?.(); el.click?.(); el.removeAttribute('data-kora-tmp-text'); }
+              })()`,
+              'fallbackTextClick'
+            );
+          }
+        } catch {
+          // navigated
         }
-      } catch {
-        // navigated
       }
     }
     return match.label;
@@ -887,7 +1117,20 @@ export class CdpDriver {
   }> {
     return await this.evalJs<{ usernameId?: number; passwordId?: number; submitId?: number }>(
       `(() => {
-        const els = Array.from(document.querySelectorAll('[data-kora-id]'));
+        function collectTagged(root, out = []) {
+          const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+          for (const el of nodes) {
+            if (el.hasAttribute && el.hasAttribute('data-kora-id')) out.push(el);
+            if (el.shadowRoot) collectTagged(el.shadowRoot, out);
+            if (el.tagName === 'IFRAME') {
+              try {
+                if (el.contentDocument) collectTagged(el.contentDocument, out);
+              } catch {}
+            }
+          }
+          return out;
+        }
+        const els = collectTagged(document);
         let passwordEl = els.find((el) => el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password');
         let usernameEl = els.find((el) => {
           if (el.tagName !== 'INPUT') return false;
@@ -903,22 +1146,36 @@ export class CdpDriver {
           ].join(' ').toLowerCase();
           return /email|e-mail|user|login|inlog|account|naam/.test(meta);
         });
-        // Fallback: first visible text input if password field exists nearby
         if (!usernameEl && passwordEl) {
           usernameEl = els.find((el) => el.tagName === 'INPUT' && (el.type || 'text').toLowerCase() === 'text');
         }
-        let submitEl = els.find((el) => {
-          if (el.tagName === 'BUTTON' && (el.type || '').toLowerCase() === 'submit') return true;
-          if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'submit') return true;
-          return false;
-        });
-        if (!submitEl) {
-          submitEl = els.find((el) => {
-            if (el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button') return false;
-            const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
-            return /log\\s*in|sign\\s*in|inloggen|aanmelden|verder|volgende|continue|next|submit/.test(txt);
+
+        function findSubmitIn(pool) {
+          let btn = pool.find((el) => {
+            if (el.tagName === 'BUTTON' && (el.type || '').toLowerCase() === 'submit') return true;
+            if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'submit') return true;
+            return false;
           });
+          if (!btn) {
+            btn = pool.find((el) => {
+              if (el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button') return false;
+              const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+              return /log\\s*in|sign\\s*in|inloggen|aanmelden|verder|volgende|continue|next|submit/.test(txt);
+            });
+          }
+          return btn;
         }
+
+        let submitEl = null;
+        const anchor = passwordEl || usernameEl;
+        const scope = anchor && anchor.closest ? anchor.closest('form, [role="dialog"], [aria-modal="true"], dialog') : null;
+        if (scope) {
+          submitEl = findSubmitIn(els.filter((el) => scope.contains(el)));
+        }
+        if (!submitEl) {
+          submitEl = findSubmitIn(els);
+        }
+
         return {
           usernameId: usernameEl ? Number(usernameEl.getAttribute('data-kora-id')) : undefined,
           passwordId: passwordEl ? Number(passwordEl.getAttribute('data-kora-id')) : undefined,

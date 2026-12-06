@@ -44,42 +44,44 @@ interface ChatPanelProps {
 
 const AGENT_QUICK_PROMPTS = [
   {
-    title: 'Survey invullen met profiel',
-    sub: 'Vul de vragenlijst in op basis van info.md',
+    label: 'Survey invullen',
     prompt:
       'Open de survey-pagina, lees alle vragen goed en vul ze consequent in op basis van mijn info-bestand. Sla belangrijke nieuwe feiten direct op.',
   },
   {
-    title: 'Inloggen met Password Vault',
-    sub: 'Gebruik opgeslagen inloggegevens veilig lokaal',
+    label: 'Vault inloggen',
     prompt:
       'Log in op deze website met het bijbehorende account uit mijn Password Vault en ga daarna verder.',
   },
   {
-    title: 'Meerdere tabbladen vergelijken',
-    sub: 'Open tabbladen en vat resultaten samen',
+    label: 'Tabbladen vergelijken',
     prompt:
       'Open de gevraagde pagina’s in aparte tabbladen en geef mij een compact overzicht.',
   },
   {
-    title: 'Alleen even chatten',
-    sub: 'Stel een vraag zonder browser-acties',
+    label: 'Over profiel',
     prompt: 'Vat kort samen wat jouw rol en achtergrond volgens je info-bestand is.',
   },
 ];
 
 const GENERAL_QUICK_PROMPTS = [
   {
-    title: 'Snelle tekst of mail',
-    sub: 'Stel direct een heldere reactie op',
+    label: 'Korte e-mail',
     prompt: 'Schrijf een korte, vriendelijke e-mail om een afspraak te verzetten.',
   },
   {
-    title: 'Brainstorm & structuur',
-    sub: 'Zet een plan of checklist op',
+    label: 'Checklist maken',
     prompt: 'Geef me een praktische checklist om betrouwbare online surveys te testen.',
   },
 ];
+
+const KoraHeroMark: React.FC = () => (
+  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <circle cx="12" cy="12" r="9.25" stroke="currentColor" strokeWidth="1.75" />
+    <path d="M8.5 15.5L15.8 8.2" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    <circle cx="15.8" cy="15.8" r="1.4" fill="currentColor" />
+  </svg>
+);
 
 function formatUsd(usd: number): string {
   if (usd <= 0) return '$0,00';
@@ -114,6 +116,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   const isRunning = agentStatus === 'running';
   const isWaiting = agentStatus === 'waiting_for_user' || agentStatus === 'paused';
+  const isEmpty = !chat || chat.messages.length === 0;
 
   const modelOptions: Array<{ key: string; label: string; providerId: string; model: string }> = [];
   for (const p of providers) {
@@ -164,27 +167,112 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const lastMessage = chat?.messages[chat.messages.length - 1];
   const activeHelpRequest = lastMessage?.helpRequest;
 
+  const renderComposer = (hero: boolean) => (
+    <div className={`composer-box ${hero ? 'hero-composer' : ''}`}>
+      <textarea
+        className="composer-input"
+        placeholder={
+          agentProfile
+            ? `Wat kan ${agentProfile.name} voor je doen?`
+            : 'Vraag iets…'
+        }
+        value={input}
+        onChange={(e) => setInput(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            void handleSend();
+          }
+        }}
+      />
+
+      <div className="composer-footer">
+        <div className="composer-left">
+          {agentProfile && chat && (
+            <div className="mode-switch" aria-label="Modus">
+              {(['auto', 'chat', 'browser'] as ChatMode[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`mode-pill ${chat.mode === m ? 'active' : ''}`}
+                  onClick={() => onChangeMode(m)}
+                  title={
+                    m === 'auto'
+                      ? 'Bepaalt zelf of de browser nodig is'
+                      : m === 'chat'
+                        ? 'Alleen chatten (0 browser-tokens)'
+                        : 'Browser-taak forceren'
+                  }
+                >
+                  {m === 'auto' ? 'Auto' : m === 'chat' ? 'Chat' : 'Browser'}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <select
+            className="select-compact"
+            value={selectedModelKey}
+            onChange={(e) => setSelectedModelKey(e.target.value)}
+            title="Model kiezen"
+          >
+            {modelOptions.length === 0 ? (
+              <option value="">Geen provider ingesteld</option>
+            ) : (
+              modelOptions.map((o) => (
+                <option key={o.key} value={o.key}>
+                  {o.label}
+                </option>
+              ))
+            )}
+          </select>
+        </div>
+
+        <div className="composer-right">
+          {isRunning ? (
+            <>
+              {agentProfile && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={onPauseAgent}
+                  title="Pauzeer en neem browser handmatig over"
+                >
+                  <Pause size={13} />
+                  <span>Overnemen</span>
+                </button>
+              )}
+              <button type="button" className="btn-danger" onClick={onStopAgent}>
+                <Square size={12} />
+                <span>Stop</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="send-circle-btn"
+              aria-label="Verstuur"
+              title="Verstuur (Enter)"
+              disabled={!input.trim() || !chat || modelOptions.length === 0}
+              onClick={() => void handleSend()}
+            >
+              <ArrowUp size={16} strokeWidth={2.2} />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <section className="chat-pane">
       <header className="chat-header">
         <div className="chat-header-left">
-          {agentProfile && (
-            <div
-              className="agent-avatar"
-              style={{
-                width: 24,
-                height: 24,
-                background: agentProfile.avatarColor || '#10A37F',
-              }}
-            >
-              {agentProfile.name.slice(0, 1).toUpperCase()}
-            </div>
-          )}
           <span className="chat-title">
-            {agentProfile ? `${agentProfile.name} · ${chat?.title ?? 'Taak'}` : chat?.title ?? 'Algemene Chat'}
+            {agentProfile ? agentProfile.name : chat?.title ?? 'Nieuwe chat'}
           </span>
           {agentProfile && isRunning && (
-            <span className="badge-soft green">{statusDetail || 'Bezig…'}</span>
+            <span className="chat-live-status">· {statusDetail || 'Bezig…'}</span>
           )}
         </div>
 
@@ -203,28 +291,28 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
           {showTokens && (
             <div className="token-popover">
-              <div style={{ fontWeight: 600, marginBottom: 6 }}>Tokenverbruik deze chat</div>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>Tokenverbruik</div>
               <div className="token-popover-row">
-                <span>Input (prompt):</span>
+                <span>Prompt:</span>
                 <strong>{usage.promptTokens.toLocaleString('nl-NL')}</strong>
               </div>
               <div className="token-popover-row">
-                <span>Waarvan gecached:</span>
+                <span>Gecached:</span>
                 <strong>{usage.cachedTokens.toLocaleString('nl-NL')}</strong>
               </div>
               <div className="token-popover-row">
-                <span>Output (antwoord):</span>
+                <span>Output:</span>
                 <strong>{usage.completionTokens.toLocaleString('nl-NL')}</strong>
               </div>
               <div className="token-popover-row">
-                <span>API-aanroepen:</span>
+                <span>Aanroepen:</span>
                 <strong>{usage.llmCalls}</strong>
               </div>
               <div
                 className="token-popover-row"
                 style={{ borderTop: '1px solid var(--border-subtle)', marginTop: 4, paddingTop: 6 }}
               >
-                <span>Geschatte kosten:</span>
+                <span>Geschat:</span>
                 <strong>{formatUsd(usage.estimatedCostUsd)}</strong>
               </div>
             </div>
@@ -236,10 +324,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 type="button"
                 className="header-chip"
                 onClick={onOpenProfileTab}
-                title="Profiel & info-bestand openen"
+                title="Profiel & info.md openen"
               >
                 <UserCog size={13} />
-                <span>Profiel & Info</span>
+                <span>Profiel</span>
               </button>
 
               <button
@@ -256,244 +344,152 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         </div>
       </header>
 
-      <div className="chat-messages" ref={scrollRef}>
-        {!chat || chat.messages.length === 0 ? (
-          <div className="empty-state">
+      {isEmpty ? (
+        <div className="chat-hero-center">
+          <div className="hero-header">
+            <div className="hero-mark">
+              <KoraHeroMark />
+            </div>
             <h1>
               {agentProfile
-                ? `Klaar met ${agentProfile.name}`
-                : 'Algemene Chat (zonder browser)'}
+                ? agentProfile.name
+                : 'Waar kan ik je vandaag mee helpen?'}
             </h1>
             <p>
               {agentProfile
-                ? 'Geef een lange survey- of browseropdracht, of stel gewoon een vraag. De browser toont elke klik, sleepactie en getypte tekst live.'
-                : 'Gebruik deze chat om te sparren, teksten te schrijven of vragen te stellen zonder browser-tokens.'}
+                ? `${agentProfile.role} · Volledig zelfstandig met browser, geheugen en Password Vault`
+                : 'Direct chatten met je eigen lokale of cloud API-modellen'}
             </p>
-            <div className="quick-prompts">
-              {(agentProfile ? AGENT_QUICK_PROMPTS : GENERAL_QUICK_PROMPTS).map((qp) => (
-                <button
-                  key={qp.title}
-                  type="button"
-                  className="quick-prompt-card"
-                  onClick={() => setInput(qp.prompt)}
-                >
-                  <div className="quick-prompt-title">{qp.title}</div>
-                  <div className="quick-prompt-sub">{qp.sub}</div>
-                </button>
-              ))}
-            </div>
           </div>
-        ) : (
-          <div className="chat-container">
-            {chat.messages.map((msg: ChatMessage, idx) => {
-              const isLast = idx === chat.messages.length - 1;
-              if (msg.role === 'user') {
-                return (
-                  <div key={msg.id} className="msg-row user">
-                    <div className="user-bubble">{msg.content}</div>
-                  </div>
-                );
-              }
-              return (
-                <div key={msg.id} className="msg-row">
-                  <div className="assistant-block">
-                    <div
-                      className="agent-avatar"
-                      style={{
-                        width: 26,
-                        height: 26,
-                        background: agentProfile?.avatarColor || '#10A37F',
-                      }}
-                    >
-                      {agentProfile ? agentProfile.name.slice(0, 1).toUpperCase() : 'K'}
-                    </div>
-                    <div className="assistant-body">
-                      {msg.steps && msg.steps.length > 0 && (
-                        <StepTimeline steps={msg.steps} running={isLast && isRunning} />
-                      )}
 
-                      {msg.memoryUpdates &&
-                        msg.memoryUpdates.map((mem) => (
-                          <MemoryCard
-                            key={mem.id}
-                            record={mem}
-                            onEdit={(factId, newFact) =>
-                              onEditFact(msg.id, factId, newFact)
-                            }
-                            onUndo={(factId) => onUndoFact(msg.id, factId)}
-                          />
-                        ))}
+          {renderComposer(true)}
 
-                      {msg.content ? (
-                        <MarkdownView content={msg.content} />
-                      ) : isLast && isRunning ? (
-                        <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-                          {statusDetail || 'Bezig met nadenken…'}
-                        </div>
-                      ) : null}
-
-                      {(msg.modelUsed || (msg.tokenDelta && msg.tokenDelta.totalTokens > 0)) && (
-                        <div className="assistant-meta-line">
-                          {msg.modelUsed && <span>{msg.modelUsed}</span>}
-                          {msg.tokenDelta && msg.tokenDelta.totalTokens > 0 && (
-                            <span>
-                              · {msg.tokenDelta.totalTokens.toLocaleString('nl-NL')} tok
-                              {msg.tokenDelta.cachedTokens > 0
-                                ? ` (${msg.tokenDelta.cachedTokens.toLocaleString('nl-NL')} cached)`
-                                : ''}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-
-            {agentProfile && isWaiting && (
-              <div className="help-banner">
-                <div className="help-banner-title">
-                  <AlertTriangle size={16} color="var(--warning)" />
-                  <span>
-                    {activeHelpRequest?.reason ||
-                      statusDetail ||
-                      'Taak gepauzeerd — jij hebt controle over de browser.'}
-                  </span>
-                </div>
-                <div className="help-banner-actions">
-                  <input
-                    type="text"
-                    placeholder="Optionele instructie of opmerking na overname…"
-                    value={resumeNote}
-                    onChange={(e) => setResumeNote(e.target.value)}
-                    style={{
-                      flex: 1,
-                      padding: '6px 10px',
-                      borderRadius: 8,
-                      border: '1px solid var(--border-strong)',
-                      background: 'var(--bg-app)',
-                      fontSize: 13,
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => {
-                      const n = resumeNote.trim();
-                      setResumeNote('');
-                      onResumeAgent(n || undefined);
-                    }}
-                  >
-                    <Play size={14} />
-                    <span>Hervat taak</span>
-                  </button>
-                  <button type="button" className="btn-danger" onClick={onStopAgent}>
-                    <Square size={13} />
-                    <span>Stop</span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      <div className="composer-wrap">
-        <div className="composer-box">
-          <textarea
-            className="composer-input"
-            placeholder={
-              agentProfile
-                ? `Geef ${agentProfile.name} een opdracht, survey-URL of vraag…`
-                : 'Stel een vraag of typ een bericht…'
-            }
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
-          />
-
-          <div className="composer-footer">
-            <div className="composer-left">
-              {agentProfile && chat && (
-                <div className="mode-switch" aria-label="Modus">
-                  {(['auto', 'chat', 'browser'] as ChatMode[]).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      className={`mode-pill ${chat.mode === m ? 'active' : ''}`}
-                      onClick={() => onChangeMode(m)}
-                      title={
-                        m === 'auto'
-                          ? 'Bepaalt zelf of de browser nodig is'
-                          : m === 'chat'
-                            ? 'Alleen chatten (0 browser-tokens)'
-                            : 'Browser-taak forceren'
-                      }
-                    >
-                      {m === 'auto' ? 'Auto' : m === 'chat' ? 'Chat' : 'Browser'}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <select
-                className="select-compact"
-                value={selectedModelKey}
-                onChange={(e) => setSelectedModelKey(e.target.value)}
-                title="Model kiezen"
+          <div className="quick-pills">
+            {(agentProfile ? AGENT_QUICK_PROMPTS : GENERAL_QUICK_PROMPTS).map((qp) => (
+              <button
+                key={qp.label}
+                type="button"
+                className="quick-pill"
+                onClick={() => setInput(qp.prompt)}
               >
-                {modelOptions.length === 0 ? (
-                  <option value="">Geen provider ingesteld</option>
-                ) : (
-                  modelOptions.map((o) => (
-                    <option key={o.key} value={o.key}>
-                      {o.label}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
-
-            <div className="composer-right">
-              {isRunning ? (
-                <>
-                  {agentProfile && (
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={onPauseAgent}
-                      title="Pauzeer en neem browser handmatig over"
-                    >
-                      <Pause size={13} />
-                      <span>Pauze / Overnemen</span>
-                    </button>
-                  )}
-                  <button type="button" className="btn-danger" onClick={onStopAgent}>
-                    <Square size={12} />
-                    <span>Stop</span>
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!input.trim() || !chat || modelOptions.length === 0}
-                  onClick={() => void handleSend()}
-                >
-                  <ArrowUp size={15} />
-                  <span>Verstuur</span>
-                </button>
-              )}
-            </div>
+                {qp.label}
+              </button>
+            ))}
           </div>
         </div>
-      </div>
+      ) : (
+        <>
+          <div className="chat-messages" ref={scrollRef}>
+            <div className="chat-container">
+              {chat.messages.map((msg: ChatMessage, idx) => {
+                const isLast = idx === chat.messages.length - 1;
+                if (msg.role === 'user') {
+                  return (
+                    <div key={msg.id} className="msg-row user">
+                      <div className="user-bubble">{msg.content}</div>
+                    </div>
+                  );
+                }
+                return (
+                  <div key={msg.id} className="msg-row">
+                    <div className="assistant-block">
+                      <div className="assistant-speaker">
+                        <span className="assistant-dot" />
+                        <strong>{agentProfile ? agentProfile.name : 'Kora'}</strong>
+                        {(msg.modelUsed || (msg.tokenDelta && msg.tokenDelta.totalTokens > 0)) && (
+                          <span className="assistant-speaker-meta">
+                            {msg.modelUsed || ''}
+                            {msg.tokenDelta && msg.tokenDelta.totalTokens > 0
+                              ? ` · ${msg.tokenDelta.totalTokens.toLocaleString('nl-NL')} tok${
+                                  msg.tokenDelta.cachedTokens > 0
+                                    ? ` (${msg.tokenDelta.cachedTokens.toLocaleString('nl-NL')} cached)`
+                                    : ''
+                                }`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="assistant-body">
+                        {msg.steps && msg.steps.length > 0 && (
+                          <StepTimeline steps={msg.steps} running={isLast && isRunning} />
+                        )}
+
+                        {msg.memoryUpdates &&
+                          msg.memoryUpdates.map((mem) => (
+                            <MemoryCard
+                              key={mem.id}
+                              record={mem}
+                              onEdit={(factId, newFact) =>
+                                onEditFact(msg.id, factId, newFact)
+                              }
+                              onUndo={(factId) => onUndoFact(msg.id, factId)}
+                            />
+                          ))}
+
+                        {msg.content ? (
+                          <MarkdownView content={msg.content} />
+                        ) : isLast && isRunning ? (
+                          <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                            {statusDetail || 'Bezig…'}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {agentProfile && isWaiting && (
+                <div className="help-banner">
+                  <div className="help-banner-title">
+                    <AlertTriangle size={15} color="var(--warning)" />
+                    <span>
+                      {activeHelpRequest?.reason ||
+                        statusDetail ||
+                        'Taak gepauzeerd — jij hebt controle over de browser.'}
+                    </span>
+                  </div>
+                  <div className="help-banner-actions">
+                    <input
+                      type="text"
+                      placeholder="Optionele aanwijzing na overname…"
+                      value={resumeNote}
+                      onChange={(e) => setResumeNote(e.target.value)}
+                      style={{
+                        flex: 1,
+                        padding: '6px 12px',
+                        borderRadius: 999,
+                        border: '1px solid var(--border-strong)',
+                        background: 'var(--bg-app)',
+                        fontSize: 13,
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => {
+                        const n = resumeNote.trim();
+                        setResumeNote('');
+                        onResumeAgent(n || undefined);
+                      }}
+                    >
+                      <Play size={13} />
+                      <span>Hervat</span>
+                    </button>
+                    <button type="button" className="btn-danger" onClick={onStopAgent}>
+                      <Square size={12} />
+                      <span>Stop</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="composer-wrap">{renderComposer(false)}</div>
+        </>
+      )}
     </section>
   );
 };

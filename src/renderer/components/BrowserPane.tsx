@@ -123,7 +123,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
             onClick={() => onChangeRightTab('profile')}
           >
             <UserCog size={13} />
-            <span>Profiel & Info</span>
+            <span>Profiel</span>
           </button>
         </div>
 

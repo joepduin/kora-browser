@@ -157,8 +157,11 @@ export class DataStore {
 
   getSettings(): AppSettings {
     const current = safeReadJson<AppSettings>(this.settingsPath);
+    const rawTheme = current?.theme as string | undefined;
+    const theme: AppSettings['theme'] =
+      rawTheme === 'light' || rawTheme === 'auto' || rawTheme === 'dark' ? rawTheme : 'dark';
     return {
-      theme: current?.theme ?? 'dark',
+      theme,
       activeProviderId: current?.activeProviderId ?? 'provider-openai',
       defaultModel: current?.defaultModel ?? 'gpt-4.1-mini',
       defaultStrongModel: current?.defaultStrongModel ?? 'gpt-4.1',

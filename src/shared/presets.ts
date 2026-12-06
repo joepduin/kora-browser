@@ -100,12 +100,12 @@ export const DEFAULT_MODEL_PRICING: Record<string, ModelPricing> = {
 };
 
 export const AVATAR_COLORS = [
-  '#10A37F',
-  '#3B82F6',
-  '#D97706',
-  '#E11D48',
-  '#0EA5E9',
-  '#64748B',
+  '#27272a',
+  '#3f3f46',
+  '#18181b',
+  '#52525b',
+  '#334155',
+  '#44403c',
 ];
 
 export const DEFAULT_AGENT_INFO_TEMPLATE = `# Persoonsdossier

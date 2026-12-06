@@ -71,13 +71,21 @@ async function startSurveyServer() {
     }
 
     if (url.pathname === '/survey') {
-      const navLinks = Array.from({ length: 35 }, (_, i) => `<a href="#nav-${i}">Menu ${i}</a>`).join(' ');
+      const navLinks =
+        '<a id="nav-start-link" href="#nav-start">Start</a> ' +
+        Array.from({ length: 35 }, (_, i) => `<a href="#nav-${i}">Menu ${i}</a>`).join(' ');
       res.end(`<!doctype html>
       <html><body>
         <nav aria-label="Hoofdmenu" style="font-size:12px;margin-bottom:8px;">${navLinks}</nav>
         <div class="grecaptcha-badge" data-size="invisible" style="width:1px;height:1px;opacity:0;">reCAPTCHA v3</div>
+        <main>
         <h1>Klanttevredenheidsonderzoek</h1>
         <p id="logged-user"></p>
+
+        <article style="margin-bottom:10px;">
+          <h3>Snel onderzoek · 150 pts</h3>
+          <button id="main-start-btn" type="button">Start</button>
+        </article>
 
         <div>
           <p>Kies uw voorkeursplan:</p>
@@ -136,10 +144,20 @@ async function startSurveyServer() {
 
         <a href="/extra" target="_blank">Open extra voorwaarden</a>
         <button id="submit-survey" type="button">Verstuur antwoorden</button>
+        </main>
 
         <script>
           document.getElementById('logged-user').textContent =
             'Ingelogd als: ' + (localStorage.getItem('session_user') || 'gast');
+          let mainStartClicked = false;
+          let navStartClicked = false;
+          document.getElementById('nav-start-link').addEventListener('click', (e) => {
+            e.preventDefault();
+            navStartClicked = true;
+          });
+          document.getElementById('main-start-btn').addEventListener('click', () => {
+            mainStartClicked = true;
+          });
           let planSelected = false;
           document.getElementById('plan-card').addEventListener('click', () => {
             planSelected = true;
@@ -164,6 +182,8 @@ async function startSurveyServer() {
             const payload = {
               user: localStorage.getItem('session_user'),
               cookie: document.cookie,
+              mainStartClicked,
+              navStartClicked,
               planSelected,
               tier: document.querySelector('input[name="tier"]:checked')?.value || '',
               freq: document.querySelector('input[name="freq"]:checked')?.value || '',
@@ -288,7 +308,12 @@ async function startMockOpenAIServer(surveyBaseUrl) {
             ],
           };
         } else if (step === 2) {
-          // On /survey (below 35 nav links + invisible grecaptcha badge): test click_text on React cursor:pointer div + save_persona_fact
+          // On /survey (below 35 nav links + invisible grecaptcha badge): verify region/context disambiguation and test click_text('Start') + React cursor:pointer div
+          assert.ok(pageText.includes('(nav)'), 'Expected (nav) region marker in distilled DOM');
+          assert.ok(
+            pageText.includes('Snel onderzoek · 150 pts -> Start'),
+            'Expected card heading context disambiguation on generic Start button'
+          );
           message = {
             role: 'assistant',
             content: '',
@@ -310,8 +335,11 @@ async function startMockOpenAIServer(surveyBaseUrl) {
                 function: {
                   name: 'batch_actions',
                   arguments: JSON.stringify({
-                    note: 'Klik op React voorkeursplan kaart',
-                    actions: [{ type: 'click_text', text: 'Kies Pro Plan' }],
+                    note: 'Klik op main Start-knop en React voorkeursplan kaart',
+                    actions: [
+                      { type: 'click_text', text: 'Start' },
+                      { type: 'click_text', text: 'Kies Pro Plan' },
+                    ],
                   }),
                 },
               },
@@ -737,6 +765,8 @@ async function run() {
     assert.equal(survey.submissions.length, 1, 'Expected 1 survey submission from Agent 1');
     const sub = survey.submissions[0];
     assert.equal(sub.user, 'agent1@test.nl');
+    assert.equal(sub.mainStartClicked, true, 'Expected click_text("Start") to prefer main button over nav link');
+    assert.equal(sub.navStartClicked, false, 'Nav Start link must not be clicked');
     assert.equal(sub.planSelected, true, 'Expected React cursor:pointer div card to be clicked via click_text');
     assert.equal(sub.tier, 'plus', 'Expected sr-only hidden radio inside <label> to be selected');
     assert.equal(sub.freq, 'wekelijks');
@@ -746,15 +776,30 @@ async function run() {
     assert.equal(sub.dragged, true, 'Expected drag-and-drop ranking to succeed');
     assert.ok(sub.notes.includes('Bo'));
 
-    // Verify info.md learned fact & multi-tab state & isolated WebContents partitions
+    // Verify info.md learned fact & live Donker/Licht/Auto Grok theme switching
     const postCheck = await cdp.eval(`(async () => {
       const a1 = await window.kora.agents.get(${JSON.stringify(setup.a1Id)});
-      // Switch theme cleanly to verify UI theme switching
-      await window.kora.settings.update({ theme: 'claude' });
-      const themeAttr = document.documentElement.getAttribute('data-theme');
+      const waitFrame = () => new Promise((r) => setTimeout(r, 120));
+
+      document.querySelector('button[title="Licht thema"]')?.click();
+      await waitFrame();
+      const lightAttr = document.documentElement.getAttribute('data-theme');
+
+      document.querySelector('button[title="Volgt Windows systeemthema"]')?.click();
+      await waitFrame();
+      const autoModeAttr = document.documentElement.getAttribute('data-theme-mode');
+      const autoResolvedAttr = document.documentElement.getAttribute('data-theme');
+
+      document.querySelector('button[title="Donker thema"]')?.click();
+      await waitFrame();
+      const darkAttr = document.documentElement.getAttribute('data-theme');
+
       return {
         infoMarkdown: a1?.infoMarkdown || '',
-        themeAttr
+        lightAttr,
+        autoModeAttr,
+        autoResolvedAttr,
+        darkAttr,
       };
     })()`);
 
@@ -762,6 +807,13 @@ async function run() {
       postCheck.infoMarkdown.includes('Heeft een Border Collie genaamd Bo'),
       'Expected learned fact in info.md'
     );
+    assert.equal(postCheck.lightAttr, 'light', 'Expected Light theme button to set data-theme=light');
+    assert.equal(postCheck.autoModeAttr, 'auto', 'Expected Auto theme button to set data-theme-mode=auto');
+    assert.ok(
+      postCheck.autoResolvedAttr === 'dark' || postCheck.autoResolvedAttr === 'light',
+      'Expected Auto theme to resolve to dark or light'
+    );
+    assert.equal(postCheck.darkAttr, 'dark', 'Expected Dark theme button to set data-theme=dark');
 
     // Check Electron WebContents targets to confirm Agent 1 & Agent 2 have separate isolated sessions & multi-tab
     const targetsRes = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);

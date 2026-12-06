@@ -44,7 +44,7 @@ function createWindow(dataDir: string): void {
     height: 920,
     minWidth: 1040,
     minHeight: 680,
-    backgroundColor: '#0E0E10',
+    backgroundColor: '#0a0a0a',
     title: 'Kora — AI Browser Agent',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     show: true,
