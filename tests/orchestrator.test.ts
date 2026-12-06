@@ -1247,4 +1247,193 @@ describe('AgentOrchestrator', () => {
     expect(JSON.stringify(capturedPayloads[1])).toContain('vraag ging automatisch door na antwoord, Volgende overgeslagen');
     expect(doneEvents[0]).toBe('Auto-advance survey netjes afgehandeld!');
   });
+
+  it('prevents premature mid-survey stops on text-only or early finish_task until completion page, unless user explicitly requests stopping early', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const mockBrowser = makeMockBrowser();
+    mockBrowser.setPage('https://survey.local/q3', 0);
+    const drv = mockBrowser.backend.getCdpDriver('a');
+    let surveyDone = false;
+    drv.captureSnapshot = async (): Promise<DomSnapshot> => ({
+      url: surveyDone ? 'https://survey.local/done' : 'https://survey.local/q3',
+      title: surveyDone ? 'Enquête voltooid' : 'Vraag 3',
+      viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 900 },
+      headings: surveyDone ? ['Bedankt voor het invullen!'] : [],
+      alerts: [],
+      textBlocks: surveyDone ? ['Uw punten zijn bijgeschreven.'] : ['Welke kleur heeft uw voorkeur?'],
+      matrixGroups: [],
+      elements: surveyDone
+        ? []
+        : [
+            { id: 1, tag: 'input', type: 'radio', label: 'Blauw', checked: false, rect: { x: 100, y: 120, w: 16, h: 16 } },
+            { id: 3, tag: 'button', label: 'Volgende', rect: { x: 100, y: 180, w: 100, h: 34 } },
+          ],
+      blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+      hasLoginForm: false,
+      fingerprint: surveyDone ? 'fp-done' : 'fp-q3',
+      capturedAt: Date.now(),
+    });
+    drv.clickElement = async (id) => {
+      mockBrowser.batchLogs.push(`click:${id}`);
+      if (id === 3) surveyDone = true;
+    };
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      // Turn 0: LLM mistakenly returns plain text without tool calls mid-survey
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: 'Ik ben bezig met vraag 3.',
+              },
+            },
+          ],
+        };
+      }
+      // Turn 1: LLM calls finish_task prematurely mid-survey
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'premature_finish',
+                    type: 'function',
+                    function: {
+                      name: 'finish_task',
+                      arguments: JSON.stringify({ summary: 'Halverwege gestopt' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      // Turn 2: Forced to continue -> completes question & lands on /done
+      if (idx === 2) {
+        return {
+          model,
+          usage: { prompt_tokens: 240, completion_tokens: 30 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'complete_q3',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Blauw kiezen en afronden',
+                        actions: [
+                          { type: 'click', element_id: 1 },
+                          { type: 'click', element_id: 3 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      // Turn 3: Now on /done -> finish_task allowed immediately; also used for Turn 4 (early-stop explicit test)
+      return {
+        model,
+        usage: { prompt_tokens: 200, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: `real_finish_${idx}`,
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Volledige enquête afgerond!' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock OpenAI',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'mock-key',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+
+    const { profile } = dataStore.createAgent({
+      name: 'Bram Doorzetter',
+      providerId: prov.id,
+      workerModel: 'worker-mini',
+      dualModelEnabled: false,
+      autoSaveFacts: true,
+    });
+
+    const chats = dataStore.listChats(profile.id);
+    const doneEvents: string[] = [];
+
+    const orchestrator = new AgentOrchestrator(dataStore, vaultStore, mockBrowser.backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done') doneEvents.push(ev.message?.content || '');
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chats[0].id,
+      content: 'Vul de volledige enquête in.',
+      mode: 'browser',
+    });
+
+    // Guard A nudged after plain-text turn; Guard B rejected premature finish_task; full completion reached
+    expect(JSON.stringify(capturedPayloads[1])).toContain('[NIET STOPPEN — ENQUÊTE LOOPT NOG!]');
+    expect(JSON.stringify(capturedPayloads[2])).toContain('STOPPEN GEWEIGERD');
+    expect(mockBrowser.batchLogs).toEqual(['click:1', 'click:3']);
+    expect(doneEvents[0]).toBe('Volledige enquête afgerond!');
+
+    // Part 2: When user explicitly instructs stopping after 1 question on an active page, allow finish_task immediately
+    surveyDone = false;
+    const chat2 = dataStore.createChat(profile.id, 'Stop vroeg test', 'browser');
+    const callsBefore = capturedPayloads.length;
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chat2.id,
+      content: 'Vul alleen de eerste 1 vraag in en stop daarna.',
+      mode: 'browser',
+    });
+
+    expect(capturedPayloads.length - callsBefore).toBe(1);
+    expect(doneEvents[1]).toBe('Volledige enquête afgerond!');
+  });
 });

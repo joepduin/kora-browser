@@ -116,7 +116,7 @@ interface HistoryTurn {
 }
 
 const MAX_RECENT_TURNS = 6;
-const MAX_AGENT_ITERATIONS = 120;
+const MAX_AGENT_ITERATIONS = 300;
 
 const BROWSER_TOOLS: OpenAIToolDefinition[] = [
   {
@@ -297,7 +297,8 @@ const BROWSER_TOOLS: OpenAIToolDefinition[] = [
     type: 'function',
     function: {
       name: 'finish_task',
-      description: 'Rond de browsertaak af en geef een duidelijke Nederlandse samenvatting aan de gebruiker.',
+      description:
+        'Rond de browsertaak UITSLUITEND af nadat de GEHELE enquête of opdracht aantoonbaar is voltooid (bedank-/eindpagina, punten bijgeschreven, terug op portaal of officiële screenout), tenzij de gebruiker expliciet vroeg eerder te stoppen. Roep dit NOOIT halverwege een lopende enquête aan!',
       parameters: {
         type: 'object',
         properties: {
@@ -402,6 +403,73 @@ function extractPromptSnippet(
   }
 
   return '';
+}
+
+function userRequestedEarlyStop(userPrompt: string): boolean {
+  return /\b(stop\s+(bij|na|op|als|zodra)|alleen\s+(de\s+)?(eerste|inlog|open|kijk|check)|tot\s+(aan|bij)|pauzeer\s+(bij|na)|niet\s+verder|vul\s+alleen\s+\d+|beantwoord\s+alleen\s+\d+)\b/i.test(
+    userPrompt
+  );
+}
+
+function isSurveyCompletionPage(snap: DomSnapshot | null): boolean {
+  if (!snap) return false;
+  if (
+    /\/(done|complete|completed|thank[-_]?you|bedankt|finish|finished|screenout|terminate|terminated|disqualif|quota|reward|payout)(\/|\?|#|$)/i.test(
+      snap.url
+    )
+  ) {
+    return true;
+  }
+  const combinedText = `${snap.title} ${snap.headings.join(' ')} ${snap.textBlocks.join(' ')}`;
+  return /\b(bedankt\s+voor|dank\s*u\s*wel|hartelijk\s*dank|thank\s*you\s*for|thanks\s*for\s*(participating|completing|your\s*time)|enqu[eê]te\s*(is\s*)?(klaar|voltooid|afgerond|be[eë]indigd)|survey\s*(is\s*)?(complete|completed|finished|ended)|vragenlijst\s*(is\s*)?(klaar|voltooid|afgerond)|punten\s*(zijn\s*)?(toegekend|bijgeschreven|verdiend)|points\s*(have\s*been\s*)?(earned|credited|awarded)|u\s*kunt\s*dit\s*venster\s*sluiten|je\s*kunt\s*dit\s*venster\s*sluiten|you\s*(may|can)\s*(now\s*)?close\s*this\s*(window|tab)|helaas\s*(voldoet|komt|past|hebt|bent)|niet\s*(geschikt|in\s*de\s*doelgroep)|screened?\s*out|disqualified|not\s*a\s*match|quota\s*(vol|full|bereikt|reached)|already\s*completed|al\s*ingevuld)\b/i.test(
+    combinedText
+  );
+}
+
+function isPageActiveSurveyQuestion(snap: DomSnapshot | null): boolean {
+  if (!snap || snap.url === 'about:blank' || snap.hasLoginForm || isSurveyCompletionPage(snap)) {
+    return false;
+  }
+  if (snap.matrixGroups.length > 0) return true;
+  if (
+    snap.elements.some(
+      (e) =>
+        !e.disabled &&
+        (e.type === 'radio' ||
+          e.type === 'checkbox' ||
+          e.type === 'range' ||
+          e.tag === 'select' ||
+          e.tag === 'textarea')
+    )
+  ) {
+    return true;
+  }
+  if (
+    snap.elements.some(
+      (e) =>
+        !e.disabled &&
+        e.region !== 'nav' &&
+        e.region !== 'footer' &&
+        isNextOrSubmitAction({ type: 'click', element_id: e.id }, snap)
+    )
+  ) {
+    return true;
+  }
+  const hasQuestionPrompt =
+    snap.headings.some((h) => h.includes('?')) || snap.textBlocks.some((t) => t.includes('?'));
+  if (hasQuestionPrompt) {
+    const choiceBtns = snap.elements.filter(
+      (e) =>
+        !e.disabled &&
+        e.region !== 'nav' &&
+        e.region !== 'header' &&
+        e.region !== 'footer' &&
+        (e.tag === 'div' || e.tag === 'li' || e.tag === 'td' || e.tag === 'label') &&
+        (e.role === 'button' || e.role === 'radio' || e.role === 'option')
+    );
+    if (choiceBtns.length >= 2) return true;
+  }
+  return false;
 }
 
 export class AgentOrchestrator {
@@ -578,7 +646,7 @@ export class AgentOrchestrator {
         '12. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
         '13. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan zodra [VAULT LOGIN BESCHIKBAAR] of inlogvelden verschijnen.',
         '14. Roep request_user_help UITSLUITEND aan bij een echte zichtbare CAPTCHA, 2FA-code, betaalmuur, ontbrekend Vault-wachtwoord of pas nadat je 5 serieuze eigen pogingen hebt gedaan.',
-        '15. Als je klaar bent, roep finish_task aan met een beknopte Nederlandse samenvatting.'
+        '15. MAAK DE GEHELE ENQUÊTE AF — STOP NOOIT HALVERWEGE: Ga altijd zelfstandig door met elke volgende vraag/pagina totdat de gehele enquête aantoonbaar volledig is afgerond (bedank-/eindpagina, punten/beloning bijgeschreven, terug op het portaal, of duidelijke screenout/quotum vol), tenzij de gebruiker expliciet vroeg eerder te stoppen. Stuur tussendoor nooit alleen tekst zonder tool-aanroep en roep finish_task pas aan als de gehele enquête écht klaar is.'
       );
 
       if (creds.length > 0) {
@@ -1236,9 +1304,12 @@ export class AgentOrchestrator {
         (t) => !/^(powered by|copyright|©|all rights reserved)/i.test(t.trim())
       );
     };
+    const allowEarlyStop = userRequestedEarlyStop(opts.userContent);
     let pendingScreenshot: { base64: string; detail: 'low' | 'high'; note: string } | null = null;
     let escalateNextTurn = false;
     let stuckAttempts = 0;
+    let prematureStopNudges = 0;
+    let prematureFinishRejects = 0;
     let lastFingerprint = prevSnapshot?.fingerprint ?? '';
     let lastUrl = prevSnapshot?.url ?? '';
     let stepCounter = 0;
@@ -1334,8 +1405,18 @@ export class AgentOrchestrator {
 
       this.recordUsage(opts.chat, opts.assistantMsg, resp.usage);
 
-      // No tool calls -> final answer
+      // No tool calls -> guard against premature mid-survey stops
       if (resp.toolCalls.length === 0) {
+        if (!allowEarlyStop && isPageActiveSurveyQuestion(prevSnapshot) && prematureStopNudges < 4) {
+          prematureStopNudges++;
+          escalateNextTurn = true;
+          compressedDigest.push(
+            `Tekst zonder tool-aanroep genegeerd op actieve enquêtepagina (poging ${prematureStopNudges}/4)`
+          );
+          recoveryHint =
+            '[NIET STOPPEN — ENQUÊTE LOOPT NOG!] Je stuurde alleen tekst zonder browser-actie terwijl er nog actieve enquêtevragen of een Volgende-knop op de pagina staan. Ga ZELFSTANDIG DOOR met batch_actions totdat de gehele enquête volledig is afgerond (bedank-/eindpagina of officiële screenout). Roep finish_task pas aan als alles écht klaar is.';
+          continue;
+        }
         if (resp.content) {
           opts.assistantMsg.content = resp.content;
         } else if (!opts.assistantMsg.content) {
@@ -1562,6 +1643,8 @@ export class AgentOrchestrator {
             const cap = await this.captureAndCheckBlockers(agentId, driver);
             prevSnapshot = cap.snapshot;
             lastDiffNote = '';
+            prematureStopNudges = 0;
+            prematureFinishRejects = 0;
             stepSummary = `Open ${landed}`;
             toolOutput = `Genavigeerd naar ${landed}.`;
 
@@ -1791,11 +1874,20 @@ export class AgentOrchestrator {
               toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]`;
             }
           } else if (name === 'finish_task') {
-            const summary = String(args.summary ?? 'Taak voltooid.');
-            opts.assistantMsg.content = summary;
-            stepSummary = 'Taak afgerond';
-            toolOutput = JSON.stringify({ ok: true });
-            finishedByTool = true;
+            if (!allowEarlyStop && isPageActiveSurveyQuestion(prevSnapshot) && prematureFinishRejects < 2) {
+              prematureFinishRejects++;
+              stepOk = false;
+              escalateNextTurn = true;
+              stepSummary = 'Enquête loopt nog — ga door';
+              toolOutput =
+                'STOPPEN GEWEIGERD: de huidige pagina bevat nog actieve enquêtevragen en/of een Volgende-knop zonder afrondings- of bedankmelding. Je mag NIET halverwege een enquête stoppen (tenzij de gebruiker dat vroeg). Ga direct verder met batch_actions totdat de gehele enquête volledig is afgerond!';
+            } else {
+              const summary = String(args.summary ?? 'Taak voltooid.');
+              opts.assistantMsg.content = summary;
+              stepSummary = 'Taak afgerond';
+              toolOutput = JSON.stringify({ ok: true });
+              finishedByTool = true;
+            }
           } else {
             stepOk = false;
             stepSummary = `Onbekende tool: ${name}`;
@@ -1867,6 +1959,8 @@ export class AgentOrchestrator {
 
         if (progressed) {
           stuckAttempts = 0;
+          prematureStopNudges = 0;
+          prematureFinishRejects = 0;
           lastFingerprint = currentFp;
           lastUrl = currentPageUrl;
         } else {
