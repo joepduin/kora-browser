@@ -28,6 +28,7 @@ function getFreePort() {
 async function startSurveyServer() {
   const submissions = [];
   const blauwSubmissions = [];
+  const autoAdvanceSubmissions = [];
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
 
@@ -49,6 +50,18 @@ async function startSurveyServer() {
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         blauwSubmissions.push(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/auto-advance') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        autoAdvanceSubmissions.push(body);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
       });
@@ -278,6 +291,68 @@ async function startSurveyServer() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(payload),
             });
+            location.href = '/auto-advance';
+          });
+        </script>
+      </body></html>`);
+      return;
+    }
+
+    if (url.pathname === '/auto-advance') {
+      res.end(`<!doctype html>
+      <html><body>
+        <div id="aa-shell" style="font-family:sans-serif;max-width:680px;margin:24px auto;">
+          <div id="aa-q1">
+            <div>Wat is uw favoriete vervoermiddel?</div>
+            <div class="aa-opt-1" data-val="Auto" style="cursor:pointer;padding:10px;margin:6px 0;background:#eee;"><input type="radio" name="aa_q1" value="Auto" style="display:none;" /><span>Auto</span></div>
+            <div class="aa-opt-1" data-val="Fiets" style="cursor:pointer;padding:10px;margin:6px 0;background:#eee;"><input type="radio" name="aa_q1" value="Fiets" style="display:none;" /><span>Fiets</span></div>
+            <div class="aa-opt-1" data-val="Trein" style="cursor:pointer;padding:10px;margin:6px 0;background:#eee;"><input type="radio" name="aa_q1" value="Trein" style="display:none;" /><span>Trein</span></div>
+            <div class="aa-opt-1" data-val="Bus" style="cursor:pointer;padding:10px;margin:6px 0;background:#eee;"><input type="radio" name="aa_q1" value="Bus" style="display:none;" /><span>Bus</span></div>
+          </div>
+          <div id="aa-q2" style="display:none;">
+            <div>Hoe vaak reist u per week?</div>
+            <div class="aa-opt-2" data-val="Dagelijks" style="cursor:pointer;padding:10px;margin:6px 0;background:#eee;"><input type="radio" name="aa_q2" value="Dagelijks" style="display:none;" /><span>Dagelijks</span></div>
+            <div class="aa-opt-2" data-val="Wekelijks" style="cursor:pointer;padding:10px;margin:6px 0;background:#eee;"><input type="radio" name="aa_q2" value="Wekelijks" style="display:none;" /><span>Wekelijks</span></div>
+            <div class="aa-opt-2" data-val="Maandelijks" style="cursor:pointer;padding:10px;margin:6px 0;background:#eee;"><input type="radio" name="aa_q2" value="Maandelijks" style="display:none;" /><span>Maandelijks</span></div>
+          </div>
+          <div style="margin-top:16px;">
+            <button type="button" id="aa-next">Volgende</button>
+          </div>
+        </div>
+        <script>
+          let aaStage = 1;
+          let q1Choice = '';
+          let q2Choice = '';
+          let prematureNextClicks = 0;
+          document.querySelectorAll('.aa-opt-1').forEach((el) => {
+            el.addEventListener('click', () => {
+              q1Choice = el.getAttribute('data-val') || '';
+              const r = el.querySelector('input[type="radio"]');
+              if (r) r.checked = true;
+              setTimeout(() => {
+                aaStage = 2;
+                document.getElementById('aa-q1').style.display = 'none';
+                document.getElementById('aa-q2').style.display = 'block';
+              }, 200);
+            });
+          });
+          document.querySelectorAll('.aa-opt-2').forEach((el) => {
+            el.addEventListener('click', () => {
+              q2Choice = el.getAttribute('data-val') || '';
+              const r = el.querySelector('input[type="radio"]');
+              if (r) r.checked = true;
+            });
+          });
+          document.getElementById('aa-next').addEventListener('click', async () => {
+            if (aaStage === 1 || (aaStage === 2 && !q2Choice)) {
+              prematureNextClicks++;
+              return;
+            }
+            await fetch('/api/auto-advance', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ q1: q1Choice, q2: q2Choice, prematureNextClicks }),
+            });
             location.href = '/done';
           });
         </script>
@@ -303,7 +378,7 @@ async function startSurveyServer() {
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
-  return { server, baseUrl: `http://127.0.0.1:${port}`, submissions, blauwSubmissions };
+  return { server, baseUrl: `http://127.0.0.1:${port}`, submissions, blauwSubmissions, autoAdvanceSubmissions };
 }
 
 async function startMockOpenAIServer(surveyBaseUrl) {
@@ -501,6 +576,66 @@ async function startMockOpenAIServer(surveyBaseUrl) {
             ],
           };
         } else if (step === 5) {
+          // On /auto-advance Q1: intentionally batch [click(Auto), click(Volgende)] -> Kora MUST detect 200ms SPA transition & skip Volgende!
+          assert.ok(
+            pageText.includes('Wat is uw favoriete vervoermiddel?'),
+            `Expected /auto-advance Q1 prompt, got:\n${pageText}`
+          );
+          const autoId = findId(/div\[radio\] "Auto"/);
+          const nextId = findId(/button "Volgende"/);
+          message = {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'a1_aa_q1',
+                type: 'function',
+                function: {
+                  name: 'batch_actions',
+                  arguments: JSON.stringify({
+                    note: 'Auto kiezen (test auto-advance vangnet)',
+                    actions: [
+                      { type: 'click', element_id: autoId },
+                      { type: 'click', element_id: nextId },
+                    ],
+                  }),
+                },
+              },
+            ],
+          };
+        } else if (step === 6) {
+          // Now on /auto-advance Q2: verify auto-advance skip feedback and complete Q2 with Volgende
+          assert.ok(
+            allText.includes('Volgende overgeslagen'),
+            'Expected orchestrator tool feedback reporting skipped Volgende on auto-advance'
+          );
+          assert.ok(
+            pageText.includes('Hoe vaak reist u per week?'),
+            `Expected /auto-advance Q2 prompt, got:\n${pageText}`
+          );
+          const wekelijksId = findId(/div\[radio\] "Wekelijks"/);
+          const nextId = findId(/button "Volgende"/);
+          message = {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'a1_aa_q2',
+                type: 'function',
+                function: {
+                  name: 'batch_actions',
+                  arguments: JSON.stringify({
+                    note: 'Vraag 2 invullen en Volgende klikken',
+                    actions: [
+                      { type: 'click', element_id: wekelijksId },
+                      { type: 'click', element_id: nextId },
+                    ],
+                  }),
+                },
+              },
+            ],
+          };
+        } else if (step === 7) {
           message = {
             role: 'assistant',
             content: '',
@@ -899,6 +1034,11 @@ async function run() {
     assert.equal(survey.blauwSubmissions[0].ctrl, '20', 'Expected control question to select 20 ("twintig")');
     assert.equal(survey.blauwSubmissions[0].offLeft, 'alpha', 'Expected off-left hidden radio label click');
     assert.equal(survey.blauwSubmissions[0].bare, 'b', 'Expected sibling-labeled bare radio click');
+
+    assert.equal(survey.autoAdvanceSubmissions.length, 1, 'Expected 1 auto-advance SPA submission');
+    assert.equal(survey.autoAdvanceSubmissions[0].q1, 'Auto', 'Expected Q1 auto-advance choice to be Auto');
+    assert.equal(survey.autoAdvanceSubmissions[0].q2, 'Wekelijks', 'Expected Q2 choice to be Wekelijks');
+    assert.equal(survey.autoAdvanceSubmissions[0].prematureNextClicks, 0, 'Expected Volgende to be skipped after Q1 auto-advance');
 
     // Verify info.md learned fact & live Donker/Licht/Auto Grok theme switching
     const postCheck = await cdp.eval(`(async () => {

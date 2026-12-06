@@ -1085,4 +1085,160 @@ describe('AgentOrchestrator', () => {
     expect(mockBrowser.batchLogs).toContain('click:5');
     expect(doneEvents[0]).toBe('Controlevraag met screenshot beantwoord!');
   });
+
+  it('skips redundant Volgende click when survey auto-advances in SPA mode and includes human-like survey rules in prompt', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const mockBrowser = makeMockBrowser();
+    mockBrowser.setPage('https://survey.local/auto-advance', 0);
+    const aaDriver = mockBrowser.backend.getCdpDriver('a');
+    let q1Answered = false;
+    aaDriver.captureSnapshot = async (): Promise<DomSnapshot> => ({
+      url: 'https://survey.local/auto-advance',
+      title: 'Auto Advance Survey',
+      viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 900 },
+      headings: [],
+      alerts: [],
+      textBlocks: q1Answered
+        ? ['Hoe vaak reist u met het openbaar vervoer?']
+        : ['Wat is uw favoriete vervoermiddel naar werk?'],
+      matrixGroups: [],
+      elements: q1Answered
+        ? [
+            { id: 1, tag: 'input', type: 'radio', label: 'Wekelijks', checked: false, rect: { x: 100, y: 120, w: 16, h: 16 } },
+            { id: 3, tag: 'button', label: 'Volgende', rect: { x: 100, y: 200, w: 100, h: 36 } },
+          ]
+        : [
+            {
+              id: 1,
+              tag: 'input',
+              type: 'radio',
+              label: 'Auto',
+              questionContext: 'Wat is uw favoriete vervoermiddel naar werk?',
+              checked: false,
+              rect: { x: 100, y: 120, w: 16, h: 16 },
+            },
+            { id: 2, tag: 'input', type: 'radio', label: 'Fiets', checked: false, rect: { x: 100, y: 150, w: 16, h: 16 } },
+            { id: 3, tag: 'button', label: 'Volgende', rect: { x: 100, y: 200, w: 100, h: 36 } },
+          ],
+      blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+      hasLoginForm: false,
+      fingerprint: q1Answered ? 'fp-aa-2' : 'fp-aa-1',
+      capturedAt: Date.now(),
+    });
+    aaDriver.clickElement = async (id) => {
+      mockBrowser.batchLogs.push(`click:${id}`);
+      if (id === 1 && !q1Answered) {
+        q1Answered = true;
+      }
+    };
+    aaDriver.hasPageTransitioned = async () => q1Answered;
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 30 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'aa_batch_1',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Antwoord Auto kiezen en Volgende proberen',
+                        actions: [
+                          { type: 'click', element_id: 1 },
+                          { type: 'click', element_id: 3 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 200, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'aa_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Auto-advance survey netjes afgehandeld!' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock OpenAI',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'mock-key',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+
+    const { profile } = dataStore.createAgent({
+      name: 'Bram Natural',
+      providerId: prov.id,
+      workerModel: 'worker-mini',
+      dualModelEnabled: false,
+      autoSaveFacts: true,
+    });
+
+    const chats = dataStore.listChats(profile.id);
+    const doneEvents: string[] = [];
+
+    const orchestrator = new AgentOrchestrator(dataStore, vaultStore, mockBrowser.backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done') doneEvents.push(ev.message?.content || '');
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chats[0].id,
+      content: 'Vul deze enquête in.',
+      mode: 'browser',
+    });
+
+    const firstPayloadStr = JSON.stringify(capturedPayloads[0]);
+    expect(firstPayloadStr).toContain('Weet ik niet');
+    expect(firstPayloadStr).toContain('Anders');
+    expect(firstPayloadStr).toContain('2 tot 4');
+    expect(firstPayloadStr).toContain('korte, natuurlijke zin');
+    expect(firstPayloadStr).toContain('AUTO-DOORGAAN');
+
+    // Element 1 ("Auto") was clicked; element 3 ("Volgende") MUST be skipped once SPA transitioned
+    expect(mockBrowser.batchLogs).toEqual(['click:1']);
+    expect(JSON.stringify(capturedPayloads[1])).toContain('vraag ging automatisch door na antwoord, Volgende overgeslagen');
+    expect(doneEvents[0]).toBe('Auto-advance survey netjes afgehandeld!');
+  });
 });

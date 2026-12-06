@@ -389,6 +389,77 @@ export class CdpDriver {
     throw lastErr;
   }
 
+  async hasPageTransitioned(opts: {
+    previousElementId?: number;
+    nextElementId?: number;
+    prevPromptSnippet?: string;
+  }): Promise<boolean> {
+    if (this.webContents.isDestroyed() || this.webContents.isLoading()) {
+      return true;
+    }
+    try {
+      return await this.evalJs<boolean>(
+        `(() => {
+          if (document.readyState !== 'complete') return true;
+          ${FIND_KORA_EL_HELPER}
+          const isElAlive = (id) => {
+            if (typeof id !== 'number' || id < 0) return true;
+            const hit = findKoraElement(id);
+            if (!hit || !hit.el || !hit.el.isConnected) return false;
+            const win = (hit.el.ownerDocument && hit.el.ownerDocument.defaultView) || window;
+            const st = win.getComputedStyle(hit.el);
+            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) {
+              return false;
+            }
+            const r = hit.el.getBoundingClientRect();
+            return r.width >= 2 && r.height >= 2;
+          };
+          if (${typeof opts.nextElementId === 'number'} && !isElAlive(${opts.nextElementId ?? -1})) {
+            return true;
+          }
+          if (${typeof opts.previousElementId === 'number'} && !isElAlive(${opts.previousElementId ?? -1})) {
+            return true;
+          }
+          const snippet = ${JSON.stringify(opts.prevPromptSnippet ?? '')};
+          if (snippet && snippet.length >= 12) {
+            const chunks = [];
+            const gatherText = (docOrRoot) => {
+              try {
+                const body = docOrRoot.body || docOrRoot;
+                if (body && typeof body.innerText === 'string') {
+                  chunks.push(body.innerText);
+                } else if (docOrRoot.textContent) {
+                  chunks.push(docOrRoot.textContent);
+                }
+                const nodes = docOrRoot.querySelectorAll ? docOrRoot.querySelectorAll('*') : [];
+                for (const n of nodes) {
+                  if (n.shadowRoot) gatherText(n.shadowRoot);
+                  if (n.tagName === 'IFRAME') {
+                    try {
+                      const ir = n.getBoundingClientRect();
+                      if (ir.width >= 2 && ir.height >= 2 && n.contentDocument && n.contentDocument.body) {
+                        gatherText(n.contentDocument.body);
+                      }
+                    } catch {}
+                  }
+                }
+              } catch {}
+            };
+            gatherText(document);
+            const norm = chunks.join(' ').replace(/\\s+/g, ' ').trim();
+            if (norm.length > 0 && !norm.includes(snippet)) {
+              return true;
+            }
+          }
+          return false;
+        })()`,
+        'hasPageTransitioned'
+      );
+    } catch {
+      return true;
+    }
+  }
+
   private async resolveElementGeometry(elementId: number): Promise<ElementGeometry> {
     await this.evalJs(
       `(() => {

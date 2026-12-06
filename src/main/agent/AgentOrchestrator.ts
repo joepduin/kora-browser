@@ -69,6 +69,11 @@ export interface CdpDriverLike {
   }): Promise<{ filledUsername: boolean; filledPassword: boolean; submitted: boolean }>;
   captureScreenshot(withSom?: boolean, quality?: number): Promise<string>;
   hideCursorOverlay(): Promise<void>;
+  hasPageTransitioned?(opts: {
+    previousElementId?: number;
+    nextElementId?: number;
+    prevPromptSnippet?: string;
+  }): Promise<boolean>;
 }
 
 export interface BrowserBackend {
@@ -333,6 +338,72 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function isNextOrSubmitAction(
+  act: Record<string, unknown>,
+  snap: DomSnapshot | null
+): boolean {
+  const actType = String(act.type ?? '');
+  let label = '';
+  if (actType === 'click' && typeof act.element_id === 'number') {
+    const el = snap?.elements.find((e) => e.id === act.element_id);
+    if (!el) return false;
+    const isAnswerField =
+      el.type === 'radio' ||
+      el.type === 'checkbox' ||
+      el.tag === 'select' ||
+      el.tag === 'textarea' ||
+      (el.tag === 'input' && el.type !== 'submit' && el.type !== 'button' && el.type !== 'reset');
+    if (isAnswerField) return false;
+    label = (el.label || '').trim();
+  } else if (actType === 'click_text') {
+    label = String(act.text ?? act.value ?? '').trim();
+  } else {
+    return false;
+  }
+  if (!label) return false;
+  if (/\b(vorige|previous|terug|back|annuleer|cancel)\b/i.test(label)) return false;
+  return (
+    /\b(volgende|next|verder|doorgaan|continue|verstuur|submit|verzenden|bevestig|ga door|proceed)\b/i.test(
+      label
+    ) || /^[›»→>]+$/.test(label)
+  );
+}
+
+function extractPromptSnippet(
+  snap: DomSnapshot | null,
+  clickedElId?: number
+): string {
+  if (!snap) return '';
+  const cleanSnippet = (s: string): string =>
+    s.replace(/\s+/g, ' ').replace(/…+$/, '').trim().slice(0, 40).trim();
+
+  if (typeof clickedElId === 'number') {
+    const clickedEl = snap.elements.find((e) => e.id === clickedElId);
+    if (clickedEl?.questionContext && clickedEl.questionContext.length >= 12) {
+      return cleanSnippet(clickedEl.questionContext);
+    }
+  }
+
+  for (const t of snap.textBlocks) {
+    const cleaned = cleanSnippet(t);
+    if (
+      cleaned.length >= 16 &&
+      !/^(powered by|copyright|©|all rights reserved)/i.test(cleaned) &&
+      !/^\d+\s*%$/.test(cleaned) &&
+      !/^(vraag|question|stap|step)\s+\d+$/i.test(cleaned)
+    ) {
+      return cleaned;
+    }
+  }
+
+  for (let i = snap.headings.length - 1; i >= 0; i--) {
+    const cleaned = cleanSnippet(snap.headings[i]);
+    if (cleaned.length >= 12) return cleaned;
+  }
+
+  return '';
+}
+
 export class AgentOrchestrator {
   private readonly dataStore: DataStore;
   private readonly vaultStore: VaultStore;
@@ -495,15 +566,18 @@ export class AgentOrchestrator {
         '=== BROWSER & SURVEY REGELS (ZELFSTANDIG, NAUWKEURIG EN TOKEN-ZUINIG) ===',
         '1. Los ALLES zelfstandig op en val de gebruiker NIET onnodig lastig.',
         '2. Lees ALTIJD eerst ALLE tekst in [HEADINGS] en [TEXT] volledig voordat je een antwoord aanklikt! Let extra scherp op controle-/aandachtsvragen (bijv. "controle vraag", "klik het cijfer twintig aan", uitgeschreven getallen zoals "twintig"=20, "selecteer Neutraal", of omgekeerde schalen) en voer die instructie LETTERLIJK uit. Controleer altijd dat het gekozen element_id exact bij dat label hoort — klik NOOIT zomaar de eerste optie aan. Ontbreekt de vraagtekst of staat de vraag in een afbeelding? Gebruik dan direct inspect_page(mode="screenshot").',
-        '3. Vul waar mogelijk alle velden op de huidige pagina én klik de knop Volgende/Verstuur in ÉÉN batch_actions-aanroep (nadat je eerst de hele vraag en alle opties zorgvuldig hebt gecontroleerd).',
-        '4. Let bij klikken scherp op regio en kaarttitel: geef voorkeur aan (dialog) en hoofdinhoud boven (nav)/(footer), en kies exact de juiste context (bijv. "Titel -> Start") zodat je nooit op de verkeerde knop klikt.',
-        '5. Gebruik voor echte survey-vragen eerst info.md. Ontbreekt een detail? Verzin dan ZELF een consistent, realistisch antwoord dat past bij je persona en sla blijvende feiten direct op met save_persona_fact (vraag de gebruiker hier NOOIT om hulp).',
-        '6. Werkt een actie niet of blijft de pagina gelijk? Probeer ZELF minimaal 5 verschillende aanpakken (bekijk [ALERTS], bekijk de genummerde SoM-screenshot, sluit popups/cookiebanners met Escape of klik op accepteren/sluiten, scroll omlaag/omhoog, gebruik click_text of click_coords).',
-        '7. Gebruik inspect_page(mode="screenshot") als je visueel wilt controleren welke vraag, knop of popup er staat.',
-        '8. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
-        '9. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan zodra [VAULT LOGIN BESCHIKBAAR] of inlogvelden verschijnen.',
-        '10. Roep request_user_help UITSLUITEND aan bij een echte zichtbare CAPTCHA, 2FA-code, betaalmuur, ontbrekend Vault-wachtwoord of pas nadat je 5 serieuze eigen pogingen hebt gedaan.',
-        '11. Als je klaar bent, roep finish_task aan met een beknopte Nederlandse samenvatting.'
+        '3. AUTO-DOORGAAN: Sommige enquêtes gaan automatisch door naar de volgende vraag zodra je een antwoord aanklikt (er staat dan geen Volgende-knop of de pagina springt vanzelf door). Staat er geen Volgende-knop, of merk je dat losse enkelvoudige vragen automatisch doorgaan? Klik dan ALLEEN het antwoord aan zonder op Volgende te klikken. Alleen wanneer er meerdere velden op één pagina staan of een Volgende/Verstuur-knop nodig is, batch je antwoorden + Volgende.',
+        '4. VERBODEN ONTWIJK-OPTIES: Klik NOOIT op "Weet ik niet", "Anders", "Anders, namelijk...", "Overig", "Geen van bovenstaande", "Geen van deze", "Niet van toepassing", "N.v.t.", "Zeg ik liever niet", "Geen mening", "Don\'t know", "Other", "None of the above" of "Prefer not to say" — kies altijd echte inhoudelijke opties (behalve als een controle-/aandachtsvraag die optie letterlijk verplicht stelt).',
+        '5. REALISTISCH AANTAL BIJ MEERKEUZE: Klik bij vragen met meerdere selectievakjes (checkboxes) NOOIT alles aan, maar kies een realistisch aantal van ongeveer 2 tot 4 opties (meestal ca. 3) die logisch bij je persona passen (tenzij de vraag een exact aantal voorschrijft). Vul bij meerdere optionele tekstvakken op dezelfde manier ook ca. 2-3 korte antwoorden in in plaats van alles in te vullen.',
+        '6. KORTE MENSELIJKE OPEN ANTWOORDEN: Typ bij open vragen NOOIT een heel verhaal of formeel AI-tekstje, maar gewoon 1 korte, natuurlijke zin of een paar woorden (ca. 4-15 woorden) die een echt persoon vlot zou typen (bijv. "Prima prijs-kwaliteit en snelle bezorging." of "Werkt makkelijk en overzichtelijk."), tenzij de vraag expliciet een langere uitleg vereist.',
+        '7. Let bij klikken scherp op regio en kaarttitel: geef voorkeur aan (dialog) en hoofdinhoud boven (nav)/(footer), en kies exact de juiste context (bijv. "Titel -> Start") zodat je nooit op de verkeerde knop klikt.',
+        '8. Gebruik voor echte survey-vragen eerst info.md. Ontbreekt een detail? Verzin dan ZELF een consistent, realistisch antwoord dat past bij je persona en sla blijvende feiten direct op met save_persona_fact (vraag de gebruiker hier NOOIT om hulp).',
+        '9. Werkt een actie niet of blijft de pagina gelijk? Probeer ZELF minimaal 5 verschillende aanpakken (bekijk [ALERTS], bekijk de genummerde SoM-screenshot, sluit popups/cookiebanners met Escape of klik op accepteren/sluiten, scroll omlaag/omhoog, gebruik click_text of click_coords).',
+        '10. Gebruik inspect_page(mode="screenshot") als je visueel wilt controleren welke vraag, knop of popup er staat.',
+        '11. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
+        '12. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan zodra [VAULT LOGIN BESCHIKBAAR] of inlogvelden verschijnen.',
+        '13. Roep request_user_help UITSLUITEND aan bij een echte zichtbare CAPTCHA, 2FA-code, betaalmuur, ontbrekend Vault-wachtwoord of pas nadat je 5 serieuze eigen pogingen hebt gedaan.',
+        '14. Als je klaar bent, roep finish_task aan met een beknopte Nederlandse samenvatting.'
       );
 
       if (creds.length > 0) {
@@ -1311,12 +1385,35 @@ export class AgentOrchestrator {
             const urlBefore = this.browser.getCurrentUrl(agentId);
             const results: string[] = [];
             let batchHadError = false;
+            let hadAnswerInteraction = false;
+            let lastAnswerElId: number | undefined;
 
             for (let aIdx = 0; aIdx < actions.length; aIdx++) {
               if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
               const act = actions[aIdx];
               const actType = String(act.type ?? '');
               const elId = typeof act.element_id === 'number' ? act.element_id : undefined;
+              const actionIsNext = isNextOrSubmitAction(act, prevSnapshot);
+
+              if (aIdx > 0 && hadAnswerInteraction && actionIsNext) {
+                await sleep(350);
+                const urlMid = this.browser.getCurrentUrl(agentId);
+                let transitioned = urlMid !== urlBefore;
+                if (!transitioned && driver.hasPageTransitioned) {
+                  transitioned = await driver.hasPageTransitioned({
+                    previousElementId: lastAnswerElId,
+                    nextElementId: elId,
+                    prevPromptSnippet: extractPromptSnippet(prevSnapshot, lastAnswerElId),
+                  });
+                }
+                if (transitioned) {
+                  await this.browser.waitForLoad(agentId, undefined, 5000);
+                  results.push(
+                    '(vraag ging automatisch door na antwoord, Volgende overgeslagen — klik bij losse enkelvoudige vragen in deze enquête alleen het antwoord aan)'
+                  );
+                  break;
+                }
+              }
 
               try {
                 if (actType === 'click' && elId !== undefined) {
@@ -1400,6 +1497,26 @@ export class AgentOrchestrator {
                 break;
               }
 
+              if (
+                !actionIsNext &&
+                (actType === 'click' ||
+                  actType === 'click_text' ||
+                  actType === 'click_coords' ||
+                  actType === 'check' ||
+                  actType === 'type' ||
+                  actType === 'select' ||
+                  actType === 'slider' ||
+                  actType === 'drag')
+              ) {
+                hadAnswerInteraction = true;
+                if ((actType === 'click' || actType === 'check') && elId !== undefined) {
+                  const meta = prevSnapshot?.elements.find((e) => e.id === elId);
+                  if (meta?.role !== 'option' && meta?.role !== 'menuitem') {
+                    lastAnswerElId = elId;
+                  }
+                }
+              }
+
               await sleep(70);
               const urlNow = this.browser.getCurrentUrl(agentId);
               if (urlNow !== urlBefore) {
@@ -1409,9 +1526,9 @@ export class AgentOrchestrator {
               }
             }
 
-            await sleep(200);
+            await sleep(350);
             await this.browser.waitForLoad(agentId, undefined, 4000);
-            await sleep(100);
+            await sleep(150);
             const cap = await this.captureAndCheckBlockers(agentId, driver);
             const diff = computeSnapshotDiff(prevSnapshot, cap.snapshot);
             prevSnapshot = cap.snapshot;
