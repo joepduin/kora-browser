@@ -1235,6 +1235,12 @@ describe('AgentOrchestrator', () => {
     expect(firstPayloadStr).toContain('2 tot 4');
     expect(firstPayloadStr).toContain('korte, natuurlijke zin');
     expect(firstPayloadStr).toContain('AUTO-DOORGAAN');
+    expect(firstPayloadStr).toContain('nepwoorden');
+    expect(firstPayloadStr).toContain('onzin-opties');
+    expect(firstPayloadStr).toContain('schoenen');
+    expect(firstPayloadStr).toContain('geloofwaardig');
+    expect(firstPayloadStr).toContain('marktonderzoeksbureau');
+    expect(firstPayloadStr).toContain('(mede)beslisser');
 
     // Element 1 ("Auto") was clicked; element 3 ("Volgende") MUST be skipped once SPA transitioned
     expect(mockBrowser.batchLogs).toEqual(['click:1']);
