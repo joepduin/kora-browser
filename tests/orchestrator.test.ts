@@ -1,0 +1,367 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  AgentOrchestrator,
+  type BrowserBackend,
+  type CdpDriverLike,
+} from '../src/main/agent/AgentOrchestrator';
+import type { DomSnapshot } from '../src/main/browser/DomDistiller';
+import { DataStore } from '../src/main/storage/DataStore';
+import { SecretBox } from '../src/main/storage/SecretBox';
+import { VaultStore } from '../src/main/storage/VaultStore';
+
+const tempDirs: string[] = [];
+const servers: http.Server[] = [];
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kora-orch-test-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+  while (servers.length > 0) {
+    const s = servers.pop()!;
+    await new Promise<void>((resolve) => s.close(() => resolve()));
+  }
+});
+
+async function startMockOpenAIServer(
+  handler: (body: Record<string, unknown>, callIndex: number) => Record<string, unknown>
+): Promise<{ url: string; capturedPayloads: Array<Record<string, unknown>> }> {
+  const capturedPayloads: Array<Record<string, unknown>> = [];
+  let idx = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      capturedPayloads.push(body);
+      const reply = handler(body, idx++);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(reply));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  servers.push(server);
+  const addr = server.address() as { port: number };
+  return { url: `http://127.0.0.1:${addr.port}/v1`, capturedPayloads };
+}
+
+function makeMockBrowser(): {
+  backend: BrowserBackend;
+  injectedSecrets: Array<{ username: string; password: string }>;
+  batchLogs: string[];
+  setPage: (url: string, stepIndex: number) => void;
+} {
+  let currentUrl = 'https://survey.local/login';
+  let pageStep = 0;
+  const injectedSecrets: Array<{ username: string; password: string }> = [];
+  const batchLogs: string[] = [];
+
+  const driver: CdpDriverLike = {
+    async captureSnapshot(): Promise<DomSnapshot> {
+      return {
+        url: currentUrl,
+        title: `Survey Step ${pageStep}`,
+        viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 900 },
+        headings: [`Stap ${pageStep}`],
+        alerts: [],
+        textBlocks: [`Vraagblok stap ${pageStep}`],
+        matrixGroups: [],
+        elements: [
+          { id: 1, tag: 'input', type: 'text', label: 'Gebruikersnaam', rect: { x: 50, y: 50, w: 200, h: 30 } },
+          { id: 2, tag: 'input', type: 'password', label: 'Wachtwoord', rect: { x: 50, y: 100, w: 200, h: 30 } },
+          { id: 3, tag: 'button', label: 'Volgende', rect: { x: 50, y: 150, w: 120, h: 34 } },
+        ],
+        blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+        fingerprint: `fp-${currentUrl}-${pageStep}`,
+        capturedAt: Date.now(),
+      };
+    },
+    async clickElement(id) {
+      batchLogs.push(`click:${id}`);
+      pageStep++;
+    },
+    async typeElement(id, text) {
+      batchLogs.push(`type:${id}:${text}`);
+    },
+    async selectOption(id, opt) {
+      batchLogs.push(`select:${id}:${opt}`);
+      return opt;
+    },
+    async setChecked(id, desired) {
+      batchLogs.push(`check:${id}:${desired}`);
+    },
+    async setSliderValue(id, val) {
+      batchLogs.push(`slider:${id}:${val}`);
+    },
+    async dragAndDrop(fromId) {
+      batchLogs.push(`drag:${fromId}`);
+    },
+    async hoverElement() {},
+    async pressKey() {},
+    async scroll() {},
+    async fillCredentialLocally(opts) {
+      injectedSecrets.push({ username: opts.username, password: opts.password });
+      currentUrl = 'https://survey.local/questions';
+      pageStep = 1;
+      return { filledUsername: true, filledPassword: true, submitted: true };
+    },
+    async captureScreenshot() {
+      return Buffer.from('fakejpeg').toString('base64');
+    },
+    async hideCursorOverlay() {},
+  };
+
+  const backend: BrowserBackend = {
+    ensureSession() {},
+    getCurrentUrl: () => currentUrl,
+    listTabs: () => [{ id: 'tab-1', title: 'Survey', url: currentUrl, loading: false, canGoBack: false, canGoForward: false }],
+    openTab: async (_a, url) => {
+      if (url) currentUrl = url;
+      return { tabs: backend.listTabs('a'), activeTabId: 'tab-1' };
+    },
+    switchTab: () => ({ tabs: backend.listTabs('a'), activeTabId: 'tab-1' }),
+    closeTab: () => ({ tabs: backend.listTabs('a'), activeTabId: 'tab-1' }),
+    navigate: async (_a, url) => {
+      currentUrl = url;
+      pageStep++;
+      return url;
+    },
+    waitForLoad: async () => {},
+    hideAllCursors: async () => {},
+    getCdpDriver: () => driver,
+  };
+
+  return {
+    backend,
+    injectedSecrets,
+    batchLogs,
+    setPage: (url, step) => {
+      currentUrl = url;
+      pageStep = step;
+    },
+  };
+}
+
+describe('AgentOrchestrator', () => {
+  it('executes zero-leak vault login, batch_actions, save_persona_fact, context pruning, and dual-model escalation', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const vaultPassword = 'UltraSecretVaultPassword!987';
+    const cred = vaultStore.saveCredential({
+      title: 'Survey Portal',
+      domains: ['survey.local'],
+      username: 'bram@survey.local',
+      password: vaultPassword,
+      scope: 'all',
+      allowedAgentIds: [],
+    });
+
+    const mockBrowser = makeMockBrowser();
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 400, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 200 } },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'tc_1',
+                    type: 'function',
+                    function: {
+                      name: 'fill_credential',
+                      arguments: JSON.stringify({
+                        vault_id: cred.id,
+                        username_element_id: 1,
+                        password_element_id: 2,
+                        submit_element_id: 3,
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 450, completion_tokens: 55 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'tc_2',
+                    type: 'function',
+                    function: {
+                      name: 'save_persona_fact',
+                      arguments: JSON.stringify({
+                        category: 'Huisdieren',
+                        fact: 'Heeft een labrador genaamd Rocco',
+                      }),
+                    },
+                  },
+                  {
+                    id: 'tc_3',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Vragen invullen en doorgaan',
+                        actions: [
+                          { type: 'type', element_id: 1, text: 'Rocco' },
+                          { type: 'click', element_id: 3 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      // Run enough turns (>6) to verify rolling context pruning
+      if (idx >= 2 && idx <= 8) {
+        return {
+          model,
+          usage: { prompt_tokens: 300, completion_tokens: 25 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: `tc_step_${idx}`,
+                    type: 'function',
+                    function: {
+                      name: idx === 5 ? 'inspect_page' : 'batch_actions',
+                      arguments: JSON.stringify(
+                        idx === 5
+                          ? { mode: 'screenshot', detail: 'low' }
+                          : { note: `Stap ${idx}`, actions: [{ type: 'click', element_id: 3 }] }
+                      ),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+
+      return {
+        model,
+        usage: { prompt_tokens: 310, completion_tokens: 30 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'tc_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Survey succesvol ingevuld!' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock OpenAI',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'mock-key',
+      models: ['worker-mini', 'strong-vision'],
+      enabled: true,
+    });
+
+    const { profile } = dataStore.createAgent({
+      name: 'Bram Mock',
+      providerId: prov.id,
+      workerModel: 'worker-mini',
+      dualModelEnabled: true,
+      strongProviderId: prov.id,
+      strongModel: 'strong-vision',
+      autoSaveFacts: true,
+    });
+
+    const chats = dataStore.listChats(profile.id);
+    const doneEvents: string[] = [];
+
+    const orchestrator = new AgentOrchestrator(dataStore, vaultStore, mockBrowser.backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done') doneEvents.push(ev.message?.content || '');
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chats[0].id,
+      content: 'Log in en vul de survey in.',
+      mode: 'browser',
+    });
+
+    // 1. Password injected locally, NEVER sent to LLM API
+    expect(mockBrowser.injectedSecrets).toEqual([
+      { username: 'bram@survey.local', password: vaultPassword },
+    ]);
+    for (const reqPayload of capturedPayloads) {
+      expect(JSON.stringify(reqPayload)).not.toContain(vaultPassword);
+    }
+
+    // 2. batch_actions executed
+    expect(mockBrowser.batchLogs).toContain('type:1:Rocco');
+    expect(mockBrowser.batchLogs).toContain('click:3');
+
+    // 3. save_persona_fact persisted in info.md
+    const updatedInfo = dataStore.getAgentInfoMarkdown(profile.id);
+    expect(updatedInfo).toContain('Heeft een labrador genaamd Rocco');
+
+    // 4. Rolling context pruning verified on later calls
+    const lastPayload = capturedPayloads[capturedPayloads.length - 1];
+    const lastSerialized = JSON.stringify(lastPayload);
+    expect(lastSerialized).toContain('oude pagina-observatie opgeschoond');
+
+    // 5. Dual-model escalated to strong-vision when screenshot was attached (idx 6 after idx 5 inspect_page screenshot)
+    expect(capturedPayloads[0].model).toBe('worker-mini');
+    expect(capturedPayloads[6].model).toBe('strong-vision');
+
+    // 6. Final summary recorded
+    expect(doneEvents[0]).toBe('Survey succesvol ingevuld!');
+  });
+});

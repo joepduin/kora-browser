@@ -1,0 +1,94 @@
+name: Build & Release Windows App
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci --foreground-scripts
+
+      - name: Typecheck and unit tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Compute release version and build
+        shell: bash
+        env:
+          KORA_BUILD_COMMIT: ${{ github.sha }}
+          KORA_REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          VERSION="1.0.${{ github.run_number }}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "REPO_NAME=$REPO_NAME" >> "$GITHUB_ENV"
+          npm version "$VERSION" --no-git-tag-version
+          KORA_BUILD_VERSION="$VERSION" KORA_REPO_NAME="$REPO_NAME" npm run build
+
+      - name: Package Windows NSIS & Portable executables
+        run: npx electron-builder --win nsis portable --publish never
+
+      - name: Generate update-manifest.json
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const crypto = require("crypto");
+            const { execSync } = require("child_process");
+
+            const version = process.env.VERSION;
+            const installerFile = `Kora-${version}-win-x64-nsis.exe`;
+            const installerPath = path.join("release", installerFile);
+            const buf = fs.readFileSync(installerPath);
+            const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+            const commitSha = process.env.GITHUB_SHA;
+            const commitMessage = execSync("git log -1 --pretty=%s", { encoding: "utf8" }).trim();
+
+            const manifest = {
+              version,
+              commitSha,
+              shortSha: commitSha.slice(0, 7),
+              commitMessage,
+              publishedAt: new Date().toISOString(),
+              installerFile,
+              sha256,
+              size: buf.length,
+            };
+            fs.writeFileSync(path.join("release", "update-manifest.json"), JSON.stringify(manifest, null, 2));
+            console.log("Generated update-manifest.json:", manifest);
+          '
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${VERSION}"
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          gh release create "$TAG" \
+            "release/Kora-${VERSION}-win-x64-nsis.exe" \
+            "release/Kora-${VERSION}-win-x64-portable.exe" \
+            "release/update-manifest.json" \
+            --latest \
+            --title "Kora v${VERSION} (${GITHUB_SHA:0:7})" \
+            --notes "Automatische Windows build voor commit \`${GITHUB_SHA:0:7}\`: ${COMMIT_MSG}"

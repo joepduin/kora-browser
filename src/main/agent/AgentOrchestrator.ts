@@ -1,0 +1,1506 @@
+import crypto from 'node:crypto';
+import type {
+  AgentProfile,
+  AgentSpeedMode,
+  AgentStatus,
+  AgentStatusEvent,
+  AppSettings,
+  ChatMessage,
+  ChatMode,
+  ChatSession,
+  ChatStreamEvent,
+  HelpRequestInfo,
+  MemoryUpdateRecord,
+  MemoryUpdatedEvent,
+  ProviderConfig,
+  TabInfo,
+  TaskPlanState,
+  TokenUsageEvent,
+  TokenUsageStats,
+} from '../../shared/types';
+import {
+  computeSnapshotDiff,
+  formatDomSnapshot,
+  type DomSnapshot,
+} from '../browser/DomDistiller';
+import {
+  requestChatCompletion,
+  type OpenAIMessage,
+  type OpenAIToolCall,
+  type OpenAIToolDefinition,
+} from '../llm/OpenAIClient';
+import { mergeTokenUsage } from '../llm/TokenBudgeter';
+import { DataStore, emptyTokenUsage } from '../storage/DataStore';
+import { VaultStore } from '../storage/VaultStore';
+
+export interface CdpDriverLike {
+  captureSnapshot(): Promise<DomSnapshot>;
+  clickElement(elementId: number, speedMode?: AgentSpeedMode, label?: string): Promise<void>;
+  typeElement(
+    elementId: number,
+    text: string,
+    opts?: { clear?: boolean; pressEnter?: boolean; speedMode?: AgentSpeedMode; visualLabel?: string }
+  ): Promise<void>;
+  selectOption(elementId: number, optionTextOrValue: string, speedMode?: AgentSpeedMode): Promise<string>;
+  setChecked(elementId: number, desired: boolean, speedMode?: AgentSpeedMode): Promise<void>;
+  setSliderValue(elementId: number, value: number, speedMode?: AgentSpeedMode): Promise<void>;
+  dragAndDrop(
+    fromElementId: number,
+    target: { toElementId?: number; offsetX?: number; offsetY?: number },
+    speedMode?: AgentSpeedMode
+  ): Promise<void>;
+  hoverElement(elementId: number, speedMode?: AgentSpeedMode): Promise<void>;
+  pressKey(key: string): Promise<void>;
+  scroll(direction: 'up' | 'down' | 'top' | 'bottom', amount?: number): Promise<void>;
+  fillCredentialLocally(opts: {
+    usernameElementId?: number;
+    passwordElementId?: number;
+    submitElementId?: number;
+    username: string;
+    password: string;
+    speedMode?: AgentSpeedMode;
+  }): Promise<{ filledUsername: boolean; filledPassword: boolean; submitted: boolean }>;
+  captureScreenshot(withSom?: boolean, quality?: number): Promise<string>;
+  hideCursorOverlay(): Promise<void>;
+}
+
+export interface BrowserBackend {
+  ensureSession(agentId: string, startupUrl?: string): unknown;
+  getCurrentUrl(agentId: string): string;
+  listTabs(agentId: string): TabInfo[];
+  openTab(agentId: string, url?: string): Promise<{ tabs: TabInfo[]; activeTabId: string | null }>;
+  switchTab(agentId: string, tabId: string): { tabs: TabInfo[]; activeTabId: string | null };
+  closeTab(agentId: string, tabId: string): { tabs: TabInfo[]; activeTabId: string | null };
+  navigate(agentId: string, url: string): Promise<string>;
+  waitForLoad(agentId: string, tabId?: string, timeoutMs?: number): Promise<void>;
+  hideAllCursors(agentId: string): Promise<void>;
+  getCdpDriver(agentId: string): CdpDriverLike;
+}
+
+export interface OrchestratorCallbacks {
+  onChatStream: (ev: ChatStreamEvent) => void;
+  onAgentStatus: (ev: AgentStatusEvent) => void;
+  onMemoryUpdated: (ev: MemoryUpdatedEvent) => void;
+  onTokenUsage: (ev: TokenUsageEvent) => void;
+}
+
+interface ActiveRunControl {
+  agentId: string | null;
+  chatId: string;
+  abortController: AbortController;
+  status: AgentStatus;
+  pauseRequested: boolean;
+  stopRequested: boolean;
+  resumeResolver?: {
+    resolve: (userNote?: string) => void;
+    reject: (err: Error) => void;
+  };
+}
+
+interface HistoryTurn {
+  assistantMsg: OpenAIMessage;
+  toolMsgs: OpenAIMessage[];
+  summary: string;
+}
+
+const MAX_RECENT_TURNS = 6;
+const MAX_AGENT_ITERATIONS = 120;
+
+const BROWSER_TOOLS: OpenAIToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'batch_actions',
+      description:
+        'Voer meerdere browser-acties in één beurt uit (bijv. alle survey-vragen op de pagina invullen + op Volgende klikken). Stopt automatisch zodra de URL verandert of een actie faalt.',
+      parameters: {
+        type: 'object',
+        properties: {
+          note: { type: 'string', description: 'Korte toelichting van deze batch in het Nederlands.' },
+          actions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                type: {
+                  type: 'string',
+                  enum: [
+                    'click',
+                    'type',
+                    'select',
+                    'check',
+                    'slider',
+                    'drag',
+                    'hover',
+                    'press_key',
+                    'scroll',
+                    'wait',
+                  ],
+                },
+                element_id: { type: 'integer' },
+                text: { type: 'string' },
+                value: { type: ['string', 'number'] },
+                checked: { type: 'boolean' },
+                clear: { type: 'boolean' },
+                press_enter: { type: 'boolean' },
+                to_element_id: { type: 'integer' },
+                offset_x: { type: 'number' },
+                offset_y: { type: 'number' },
+                key: { type: 'string' },
+                direction: { type: 'string', enum: ['up', 'down', 'top', 'bottom'] },
+                amount: { type: 'number' },
+                ms: { type: 'number' },
+              },
+              required: ['type'],
+            },
+          },
+        },
+        required: ['actions'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'navigate',
+      description: 'Open een URL in het huidige tabblad.',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string' },
+        },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'tab_manage',
+      description: 'Beheer tabbladen van deze agent (open, switch, close, list).',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['open', 'switch', 'close', 'list'] },
+          url: { type: 'string' },
+          tab_id: { type: 'string' },
+        },
+        required: ['action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_page',
+      description:
+        'Haal de volledige pagina opnieuw op of maak een screenshot (alleen gebruiken als DOM onduidelijk is of bij afbeeldingen/visuele widgets).',
+      parameters: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['compact', 'full_text', 'screenshot'] },
+          detail: { type: 'string', enum: ['low', 'high'] },
+          with_som: { type: 'boolean' },
+        },
+        required: ['mode'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fill_credential',
+      description:
+        'Vul veilig gebruikersnaam en wachtwoord uit de Password Vault lokaal in de browser in, zonder dat wachtwoorden naar de API gaan.',
+      parameters: {
+        type: 'object',
+        properties: {
+          vault_id: { type: 'string' },
+          username_element_id: { type: 'integer' },
+          password_element_id: { type: 'integer' },
+          submit_element_id: { type: 'integer' },
+        },
+        required: ['vault_id'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'save_persona_fact',
+      description:
+        'Sla een nieuw bedacht maar blijvend belangrijk feit over deze persona op in het info-bestand (bijv. merk auto, huisdier, opleiding, favoriete merk) voor toekomstige consistentie.',
+      parameters: {
+        type: 'object',
+        properties: {
+          category: { type: 'string' },
+          fact: { type: 'string' },
+        },
+        required: ['category', 'fact'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_task_plan',
+      description:
+        'Werk het beknopte takenplan bij zodat bij lange opdrachten (50+ stappen) de voortgang behouden blijft.',
+      parameters: {
+        type: 'object',
+        properties: {
+          goal: { type: 'string' },
+          current_step: { type: 'string' },
+          completed_steps: { type: 'array', items: { type: 'string' } },
+          notes: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['goal', 'current_step'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'request_user_help',
+      description:
+        'Pauzeer de taak en vraag de gebruiker om in te grijpen (bijv. bij CAPTCHA, 2FA, handmatige login of betaling).',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string' },
+          blocker_type: {
+            type: 'string',
+            enum: ['captcha', '2fa', 'login', 'payment', 'clarification', 'loop'],
+          },
+        },
+        required: ['reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'finish_task',
+      description: 'Rond de browsertaak af en geef een duidelijke Nederlandse samenvatting aan de gebruiker.',
+      parameters: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string' },
+        },
+        required: ['summary'],
+      },
+    },
+  },
+];
+
+const CHAT_PERSONA_TOOLS: OpenAIToolDefinition[] = [
+  BROWSER_TOOLS.find((t) => t.function.name === 'save_persona_fact')!,
+];
+
+function looksLikeBrowserTask(content: string, currentUrl: string): boolean {
+  const hasRealPage = Boolean(currentUrl && currentUrl !== 'about:blank');
+  const urlMatch = /https?:\/\/|www\.|\.(nl|com|org|net|io|be|eu)\b/i.test(content);
+  if (urlMatch) return true;
+  const actionCue =
+    /\b(open|bezoek|ga naar|surf|klik|vul.*in|invullen|survey|enqu[eê]te|vragenlijst|login|inloggen|tab|tabblad|pagina|website|browser|formulier|versleep|sleep|volgende|verder|doorgaan|score|beoordeel)\b/i.test(
+      content
+    );
+  if (hasRealPage && actionCue) return true;
+  return /\b(open|bezoek|ga naar|surf|survey|enqu[eê]te|website|browser|tabblad)\b/i.test(content);
+}
+
+function safeJsonParse(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export class AgentOrchestrator {
+  private readonly dataStore: DataStore;
+  private readonly vaultStore: VaultStore;
+  private readonly browser: BrowserBackend;
+  private readonly callbacks: OrchestratorCallbacks;
+  private readonly activeRuns = new Map<string, ActiveRunControl>();
+
+  constructor(
+    dataStore: DataStore,
+    vaultStore: VaultStore,
+    browser: BrowserBackend,
+    callbacks: OrchestratorCallbacks
+  ) {
+    this.dataStore = dataStore;
+    this.vaultStore = vaultStore;
+    this.browser = browser;
+    this.callbacks = callbacks;
+  }
+
+  getAgentStatus(agentId: string): AgentStatus {
+    return this.activeRuns.get(agentId)?.status ?? 'idle';
+  }
+
+  private setRunStatus(
+    ctrl: ActiveRunControl,
+    status: AgentStatus,
+    detail?: string,
+    helpRequest?: HelpRequestInfo
+  ): void {
+    ctrl.status = status;
+    if (ctrl.agentId) {
+      this.callbacks.onAgentStatus({
+        agentId: ctrl.agentId,
+        chatId: ctrl.chatId,
+        status,
+        detail,
+        helpRequest,
+      });
+    }
+  }
+
+  async pauseAgent(agentId: string): Promise<void> {
+    const ctrl = this.activeRuns.get(agentId);
+    if (!ctrl || ctrl.status !== 'running') return;
+    ctrl.pauseRequested = true;
+    ctrl.abortController.abort();
+    await this.browser.hideAllCursors(agentId).catch(() => undefined);
+    this.setRunStatus(ctrl, 'paused', 'Gepauzeerd — jij hebt nu controle over de browser');
+  }
+
+  async resumeAgent(agentId: string, userNote?: string): Promise<void> {
+    const ctrl = this.activeRuns.get(agentId);
+    if (!ctrl) return;
+    if (ctrl.resumeResolver) {
+      ctrl.pauseRequested = false;
+      ctrl.abortController = new AbortController();
+      this.setRunStatus(ctrl, 'running', 'Taak hervat…');
+      const resolver = ctrl.resumeResolver;
+      ctrl.resumeResolver = undefined;
+      resolver.resolve(userNote);
+    }
+  }
+
+  async stopAgent(agentId: string | null, chatId?: string): Promise<void> {
+    const key = agentId ?? (chatId ? `general:${chatId}` : '');
+    const ctrl = key ? this.activeRuns.get(key) : undefined;
+    if (!ctrl) return;
+    ctrl.stopRequested = true;
+    ctrl.pauseRequested = false;
+    ctrl.abortController.abort();
+    if (ctrl.resumeResolver) {
+      const r = ctrl.resumeResolver;
+      ctrl.resumeResolver = undefined;
+      r.reject(new Error('Taak gestopt door gebruiker.'));
+    }
+    if (agentId) {
+      await this.browser.hideAllCursors(agentId).catch(() => undefined);
+    }
+    this.setRunStatus(ctrl, 'idle');
+    this.activeRuns.delete(key);
+  }
+
+  private resolveEndpoint(
+    profile: AgentProfile | null,
+    settings: AppSettings,
+    tier: 'worker' | 'strong',
+    providerIdOverride?: string,
+    modelOverride?: string
+  ): { provider: ProviderConfig; apiKey: string; model: string } {
+    let targetProviderId =
+      providerIdOverride ??
+      (tier === 'strong' && profile?.dualModelEnabled
+        ? profile.strongProviderId ?? profile.providerId
+        : profile?.providerId) ??
+      settings.activeProviderId;
+
+    const providers = this.dataStore.listProviders().filter((p) => p.enabled);
+    if (!targetProviderId || !providers.some((p) => p.id === targetProviderId)) {
+      targetProviderId = providers[0]?.id ?? null;
+    }
+
+    if (!targetProviderId) {
+      throw new Error(
+        'Geen AI-provider geconfigureerd. Open "API & Modellen" om je API key in te stellen.'
+      );
+    }
+
+    const resolved = this.dataStore.getProviderCredentials(targetProviderId);
+    if (!resolved) {
+      throw new Error('Geselecteerde API-provider niet gevonden.');
+    }
+
+    if (!resolved.apiKey && !/localhost|127\.0\.0\.1|11434|1234/i.test(resolved.config.baseUrl)) {
+      throw new Error(
+        `API key ontbreekt voor ${resolved.config.name}. Vul je API key in bij "API & Modellen".`
+      );
+    }
+
+    const model =
+      modelOverride ??
+      (tier === 'strong' && profile?.dualModelEnabled
+        ? profile.strongModel || settings.defaultStrongModel || profile.workerModel || settings.defaultModel
+        : profile?.workerModel || settings.defaultModel) ??
+      resolved.config.models[0] ??
+      'gpt-4o-mini';
+
+    return {
+      provider: resolved.config,
+      apiKey: resolved.apiKey,
+      model,
+    };
+  }
+
+  private buildStaticSystemPrefix(
+    profile: AgentProfile | null,
+    infoMarkdown: string,
+    useBrowser: boolean,
+    currentHostname?: string
+  ): string {
+    if (!profile) {
+      return [
+        'Je bent Kora, een behulpzame, nauwkeurige en snelle AI-assistent.',
+        'Antwoord helder en beknopt in de taal van de gebruiker (meestal Nederlands).',
+      ].join('\n');
+    }
+
+    const lines: string[] = [
+      `Je bent ${profile.name} (${profile.role}).`,
+      `Instructies: ${profile.instructions}`,
+      '',
+      '=== PERSOONSDOSSIER (info.md) ===',
+      infoMarkdown.trim() || '(Leeg info-bestand)',
+      '=== EINDE DOSSIER ===',
+    ];
+
+    if (useBrowser) {
+      const creds = this.vaultStore.listMetadataForAgent(profile.id, currentHostname);
+      lines.push(
+        '',
+        '=== BROWSER & SURVEY REGELS (TOKEN-ZUINIG EN SNEL) ===',
+        '1. Vul waar mogelijk alle velden op de huidige pagina én klik de knop Volgende/Verstuur in ÉÉN batch_actions-aanroep.',
+        '2. Gebruik voor vragen/surveys altijd eerst de gegevens uit je info-bestand. Staat een detail er niet in, bedenk dan een realistisch en logisch antwoord dat past bij je profiel.',
+        '3. Is het nieuwe bedachte feit blijvend belangrijk voor toekomstige vragen (zoals automerk, huisdier, opleiding, favoriete winkel, gezinssamenstelling)? Sla het direct op met save_persona_fact (zonder toestemming te vragen).',
+        '4. Gebruik inspect_page(mode="screenshot") ALLEEN als de DOM onduidelijk is, bij afbeeldingen/visuele puzzels of als acties mislukken.',
+        '5. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
+        '6. Probeer NOOIT een CAPTCHA, 2FA-code of betaalmuur zelf te omzeilen; roep direct request_user_help aan.',
+        '7. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan om veilig lokaal in te vullen.',
+        '8. Als je klaar bent, roep finish_task aan met een beknopte Nederlandse samenvatting.'
+      );
+
+      if (creds.length > 0) {
+        lines.push('', 'Beschikbare Password Vault logins (alleen metadata — vul in met fill_credential):');
+        for (const c of creds) {
+          lines.push(
+            `- vault_id="${c.id}" | titel="${c.title}" | domeinen=[${c.domains.join(', ')}] | gebruiker="${c.username}"`
+          );
+        }
+      } else {
+        lines.push('', 'Geen Password Vault logins gedeeld met deze agent.');
+      }
+    } else {
+      lines.push(
+        '',
+        'Je bevindt je in chatmodus (zonder browser-acties). Blijf trouw aan je profiel en info-bestand. Als de gebruiker nieuwe blijvende feiten over jou bespreekt of vastlegt, mag je save_persona_fact gebruiken.'
+      );
+    }
+
+    return lines.join('\n');
+  }
+
+  private buildPriorChatMessages(chat: ChatSession, maxPriorMessages = 8): OpenAIMessage[] {
+    const sliced = chat.messages.slice(-maxPriorMessages);
+    return sliced
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => ({
+        role: m.role as 'user' | 'assistant',
+        content: m.content,
+      }));
+  }
+
+  private buildWindowedAgentMessages(opts: {
+    staticSystem: string;
+    priorChatMessages: OpenAIMessage[];
+    userPrompt: string;
+    initialObservation: string;
+    turns: HistoryTurn[];
+    compressedDigest: string[];
+    taskPlan?: TaskPlanState;
+    pendingScreenshot?: { base64: string; detail: 'low' | 'high'; note: string } | null;
+  }): OpenAIMessage[] {
+    const messages: OpenAIMessage[] = [{ role: 'system', content: opts.staticSystem }];
+
+    for (const m of opts.priorChatMessages) {
+      messages.push(m);
+    }
+
+    messages.push({
+      role: 'user',
+      content:
+        opts.turns.length === 0
+          ? `${opts.userPrompt}\n\n[HUIDIGE PAGINA]\n${opts.initialObservation}`
+          : opts.userPrompt,
+    });
+
+    if (opts.taskPlan || opts.compressedDigest.length > 0) {
+      const memParts: string[] = [];
+      if (opts.taskPlan) {
+        memParts.push(
+          `[TAKENPLAN] Doel: ${opts.taskPlan.goal} | Nu: ${opts.taskPlan.currentStep}` +
+            (opts.taskPlan.completedSteps.length
+              ? ` | Klaar: ${opts.taskPlan.completedSteps.slice(-6).join('; ')}`
+              : '')
+        );
+      }
+      if (opts.compressedDigest.length > 0) {
+        memParts.push(`[EERDERE STAPPEN]\n${opts.compressedDigest.slice(-14).join('\n')}`);
+      }
+      messages.push({ role: 'system', content: memParts.join('\n') });
+    }
+
+    const recent = opts.turns.slice(-MAX_RECENT_TURNS);
+    recent.forEach((turn, idx) => {
+      const isLatestTurn = idx === recent.length - 1;
+      messages.push(turn.assistantMsg);
+      for (const tm of turn.toolMsgs) {
+        if (isLatestTurn) {
+          messages.push(tm);
+        } else {
+          // Prune stale DOM snapshots from older turns to minimize token usage
+          const txt = typeof tm.content === 'string' ? tm.content : '';
+          const pruned = txt.replace(
+            /(\[PAGE(?: DIFF)?\][\s\S]*)$/,
+            '[oude pagina-observatie opgeschoond om tokens te besparen]'
+          );
+          messages.push({ ...tm, content: pruned });
+        }
+      }
+    });
+
+    if (opts.pendingScreenshot) {
+      messages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: opts.pendingScreenshot.note },
+          {
+            type: 'image_url',
+            image_url: {
+              url: `data:image/jpeg;base64,${opts.pendingScreenshot.base64}`,
+              detail: opts.pendingScreenshot.detail,
+            },
+          },
+        ],
+      });
+    }
+
+    return messages;
+  }
+
+  async sendMessage(params: {
+    agentId: string | null;
+    chatId: string;
+    content: string;
+    mode?: ChatMode;
+    providerIdOverride?: string;
+    modelOverride?: string;
+  }): Promise<void> {
+    const runKey = params.agentId ?? `general:${params.chatId}`;
+    if (this.activeRuns.has(runKey)) {
+      throw new Error('Er loopt al een taak voor deze agent. Pauzeer of stop deze eerst.');
+    }
+
+    const chat = this.dataStore.getChat(params.agentId, params.chatId);
+    if (!chat) {
+      throw new Error('Chat niet gevonden.');
+    }
+
+    const settings = this.dataStore.getSettings();
+    const profile = params.agentId ? this.dataStore.getAgentProfile(params.agentId) : null;
+    if (params.agentId && !profile) {
+      throw new Error('Agent-profiel niet gevonden.');
+    }
+
+    const requestedMode: ChatMode = params.agentId
+      ? params.mode ?? chat.mode ?? 'auto'
+      : 'chat';
+
+    const userMsg: ChatMessage = {
+      id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+      role: 'user',
+      content: params.content,
+      mode: requestedMode,
+      createdAt: Date.now(),
+    };
+
+    // Update chat title automatically on first message
+    if (chat.messages.length === 0) {
+      const trimmed = params.content.trim().replace(/\s+/g, ' ');
+      chat.title = trimmed.length > 46 ? `${trimmed.slice(0, 45)}…` : trimmed || chat.title;
+    }
+
+    const priorChatMessages = this.buildPriorChatMessages(chat);
+    chat.messages.push(userMsg);
+    this.dataStore.saveChat(chat);
+
+    const assistantMsg: ChatMessage = {
+      id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      content: '',
+      mode: requestedMode,
+      steps: [],
+      memoryUpdates: [],
+      tokenDelta: emptyTokenUsage(),
+      createdAt: Date.now(),
+    };
+    chat.messages.push(assistantMsg);
+    this.dataStore.saveChat(chat);
+
+    const ctrl: ActiveRunControl = {
+      agentId: params.agentId,
+      chatId: params.chatId,
+      abortController: new AbortController(),
+      status: 'running',
+      pauseRequested: false,
+      stopRequested: false,
+    };
+    this.activeRuns.set(runKey, ctrl);
+    this.setRunStatus(ctrl, 'running', 'Taak gestart…');
+
+    this.callbacks.onChatStream({
+      chatId: chat.id,
+      agentId: params.agentId,
+      messageId: assistantMsg.id,
+      type: 'start',
+      message: assistantMsg,
+    });
+
+    try {
+      let currentUrl = 'about:blank';
+      if (params.agentId && requestedMode !== 'chat') {
+        this.browser.ensureSession(params.agentId, profile?.startupUrl);
+        currentUrl = this.browser.getCurrentUrl(params.agentId);
+      }
+
+      const useBrowser = Boolean(
+        params.agentId &&
+          (requestedMode === 'browser' ||
+            (requestedMode === 'auto' && looksLikeBrowserTask(params.content, currentUrl)))
+      );
+
+      if (!useBrowser) {
+        await this.runChatTurn({
+          ctrl,
+          chat,
+          assistantMsg,
+          profile,
+          settings,
+          priorChatMessages,
+          userContent: params.content,
+          providerIdOverride: params.providerIdOverride,
+          modelOverride: params.modelOverride,
+        });
+      } else {
+        await this.runBrowserAgentLoop({
+          ctrl,
+          chat,
+          assistantMsg,
+          profile: profile!,
+          settings,
+          priorChatMessages,
+          userContent: params.content,
+          providerIdOverride: params.providerIdOverride,
+          modelOverride: params.modelOverride,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!ctrl.stopRequested) {
+        assistantMsg.content =
+          assistantMsg.content || `Er is een fout opgetreden: ${msg}`;
+        this.dataStore.saveChat(chat);
+        this.setRunStatus(ctrl, 'error', msg);
+        this.callbacks.onChatStream({
+          chatId: chat.id,
+          agentId: params.agentId,
+          messageId: assistantMsg.id,
+          type: 'error',
+          error: msg,
+          message: assistantMsg,
+        });
+      }
+    } finally {
+      if (params.agentId) {
+        await this.browser.hideAllCursors(params.agentId).catch(() => undefined);
+      }
+      if (this.activeRuns.get(runKey) === ctrl) {
+        this.activeRuns.delete(runKey);
+        if (ctrl.status !== 'error') {
+          this.setRunStatus(ctrl, 'idle');
+        }
+      }
+    }
+  }
+
+  private recordUsage(
+    chat: ChatSession,
+    assistantMsg: ChatMessage,
+    delta: TokenUsageStats
+  ): void {
+    chat.tokenUsage = mergeTokenUsage(chat.tokenUsage ?? emptyTokenUsage(), delta);
+    assistantMsg.tokenDelta = mergeTokenUsage(
+      assistantMsg.tokenDelta ?? emptyTokenUsage(),
+      delta
+    );
+    this.dataStore.saveChat(chat);
+    this.callbacks.onTokenUsage({
+      chatId: chat.id,
+      agentId: chat.agentId,
+      tokenUsage: chat.tokenUsage,
+    });
+  }
+
+  private async runChatTurn(opts: {
+    ctrl: ActiveRunControl;
+    chat: ChatSession;
+    assistantMsg: ChatMessage;
+    profile: AgentProfile | null;
+    settings: AppSettings;
+    priorChatMessages: OpenAIMessage[];
+    userContent: string;
+    providerIdOverride?: string;
+    modelOverride?: string;
+  }): Promise<void> {
+    const endpoint = this.resolveEndpoint(
+      opts.profile,
+      opts.settings,
+      'worker',
+      opts.providerIdOverride,
+      opts.modelOverride
+    );
+    opts.assistantMsg.modelUsed = endpoint.model;
+
+    const infoMarkdown = opts.profile
+      ? this.dataStore.getAgentInfoMarkdown(opts.profile.id)
+      : '';
+    const systemPrompt = this.buildStaticSystemPrefix(opts.profile, infoMarkdown, false);
+
+    const messages: OpenAIMessage[] = [
+      { role: 'system', content: systemPrompt },
+      ...opts.priorChatMessages,
+      { role: 'user', content: opts.userContent },
+    ];
+
+    const tools = opts.profile ? CHAT_PERSONA_TOOLS : undefined;
+
+    for (let iter = 0; iter < 4; iter++) {
+      const resp = await requestChatCompletion({
+        baseUrl: endpoint.provider.baseUrl,
+        apiKey: endpoint.apiKey,
+        model: endpoint.model,
+        messages,
+        tools,
+        stream: true,
+        customPricing: endpoint.provider.pricing,
+        signal: opts.ctrl.abortController.signal,
+        onDelta: (delta) => {
+          opts.assistantMsg.content += delta;
+          this.callbacks.onChatStream({
+            chatId: opts.chat.id,
+            agentId: opts.chat.agentId,
+            messageId: opts.assistantMsg.id,
+            type: 'delta',
+            delta,
+          });
+        },
+      });
+
+      this.recordUsage(opts.chat, opts.assistantMsg, resp.usage);
+
+      if (resp.toolCalls.length === 0) {
+        if (!opts.assistantMsg.content && resp.content) {
+          opts.assistantMsg.content = resp.content;
+        }
+        break;
+      }
+
+      messages.push({
+        role: 'assistant',
+        content: resp.content || null,
+        tool_calls: resp.toolCalls,
+      });
+
+      for (const tc of resp.toolCalls) {
+        if (tc.function.name === 'save_persona_fact' && opts.profile) {
+          const args = safeJsonParse(tc.function.arguments);
+          const category = String(args.category ?? 'Overig');
+          const fact = String(args.fact ?? '');
+          const saved = this.saveFactAndNotify(
+            opts.profile.id,
+            opts.chat,
+            opts.assistantMsg,
+            category,
+            fact
+          );
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: JSON.stringify({ ok: true, factId: saved.factId }),
+          });
+        } else {
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: JSON.stringify({ ok: false, error: 'Tool niet beschikbaar in chatmodus.' }),
+          });
+        }
+      }
+    }
+
+    this.dataStore.saveChat(opts.chat);
+    this.callbacks.onChatStream({
+      chatId: opts.chat.id,
+      agentId: opts.chat.agentId,
+      messageId: opts.assistantMsg.id,
+      type: 'done',
+      message: opts.assistantMsg,
+    });
+  }
+
+  private saveFactAndNotify(
+    agentId: string,
+    chat: ChatSession,
+    assistantMsg: ChatMessage,
+    category: string,
+    fact: string
+  ): MemoryUpdateRecord {
+    const res = this.dataStore.appendLearnedFact(agentId, category, fact);
+    const record: MemoryUpdateRecord = {
+      id: `mem-${crypto.randomUUID().slice(0, 8)}`,
+      factId: res.factId,
+      category,
+      fact,
+      status: 'saved',
+      timestamp: Date.now(),
+    };
+    assistantMsg.memoryUpdates = assistantMsg.memoryUpdates ?? [];
+    assistantMsg.memoryUpdates.push(record);
+    this.dataStore.saveChat(chat);
+
+    this.callbacks.onChatStream({
+      chatId: chat.id,
+      agentId,
+      messageId: assistantMsg.id,
+      type: 'memory',
+      memoryUpdate: record,
+    });
+    this.callbacks.onMemoryUpdated({
+      agentId,
+      infoMarkdown: res.infoMarkdown,
+      update: record,
+    });
+    return record;
+  }
+
+  private async waitWhilePaused(ctrl: ActiveRunControl): Promise<string | undefined> {
+    return await new Promise<string | undefined>((resolve, reject) => {
+      ctrl.resumeResolver = { resolve, reject };
+    });
+  }
+
+  private async captureAndCheckBlockers(
+    agentId: string,
+    driver: CdpDriverLike
+  ): Promise<{ snapshot: DomSnapshot; blocker?: HelpRequestInfo }> {
+    const snapshot = await driver.captureSnapshot();
+    if (snapshot.blockers.captchaDetected) {
+      return {
+        snapshot,
+        blocker: {
+          blockerType: 'captcha',
+          reason:
+            'Er is een CAPTCHA of menselijke verificatie gedetecteerd. Los deze zelf op in de browser en klik daarna op Hervat.',
+        },
+      };
+    }
+    if (snapshot.blockers.twoFactorDetected) {
+      return {
+        snapshot,
+        blocker: {
+          blockerType: '2fa',
+          reason:
+            'Tweestapsverificatie (2FA / code) gedetecteerd. Vul de verificatiecode in via de browser en klik daarna op Hervat.',
+        },
+      };
+    }
+    if (snapshot.blockers.paymentFormDetected) {
+      return {
+        snapshot,
+        blocker: {
+          blockerType: 'payment',
+          reason:
+            'Betaalformulier gedetecteerd. Rond eventuele betaalgegevens zelf af en klik daarna op Hervat.',
+        },
+      };
+    }
+    return { snapshot };
+  }
+
+  private async pauseForUserHelp(
+    ctrl: ActiveRunControl,
+    chat: ChatSession,
+    assistantMsg: ChatMessage,
+    helpRequest: HelpRequestInfo
+  ): Promise<string | undefined> {
+    assistantMsg.helpRequest = helpRequest;
+    this.dataStore.saveChat(chat);
+
+    if (ctrl.agentId) {
+      await this.browser.hideAllCursors(ctrl.agentId).catch(() => undefined);
+    }
+    this.setRunStatus(ctrl, 'waiting_for_user', helpRequest.reason, helpRequest);
+    this.callbacks.onChatStream({
+      chatId: chat.id,
+      agentId: ctrl.agentId,
+      messageId: assistantMsg.id,
+      type: 'help',
+      helpRequest,
+    });
+
+    const userNote = await this.waitWhilePaused(ctrl);
+    assistantMsg.helpRequest = undefined;
+    this.dataStore.saveChat(chat);
+    return userNote;
+  }
+
+  private async runBrowserAgentLoop(opts: {
+    ctrl: ActiveRunControl;
+    chat: ChatSession;
+    assistantMsg: ChatMessage;
+    profile: AgentProfile;
+    settings: AppSettings;
+    priorChatMessages: OpenAIMessage[];
+    userContent: string;
+    providerIdOverride?: string;
+    modelOverride?: string;
+  }): Promise<void> {
+    const agentId = opts.profile.id;
+    this.browser.ensureSession(agentId, opts.profile.startupUrl);
+
+    let driver = this.browser.getCdpDriver(agentId);
+    let currentUrl = this.browser.getCurrentUrl(agentId);
+    let currentHostname: string | undefined;
+    try {
+      if (currentUrl && currentUrl !== 'about:blank') {
+        currentHostname = new URL(currentUrl).hostname;
+      }
+    } catch {
+      currentHostname = undefined;
+    }
+
+    const infoMarkdown = this.dataStore.getAgentInfoMarkdown(agentId);
+    const staticSystem = this.buildStaticSystemPrefix(
+      opts.profile,
+      infoMarkdown,
+      true,
+      currentHostname
+    );
+
+    let prevSnapshot: DomSnapshot | null = null;
+    let initialObsText = '(Leeg tabblad about:blank — gebruik navigate om een website te openen.)';
+    if (currentUrl !== 'about:blank') {
+      const cap = await this.captureAndCheckBlockers(agentId, driver);
+      prevSnapshot = cap.snapshot;
+      initialObsText = formatDomSnapshot(cap.snapshot, 'compact');
+      if (cap.blocker) {
+        const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, cap.blocker);
+        driver = this.browser.getCdpDriver(agentId);
+        const afterCap = await driver.captureSnapshot();
+        prevSnapshot = afterCap;
+        initialObsText =
+          (note ? `[Opmerking gebruiker: ${note}]\n` : '') + formatDomSnapshot(afterCap, 'compact');
+      }
+    }
+
+    const turns: HistoryTurn[] = [];
+    const compressedDigest: string[] = [];
+    let pendingScreenshot: { base64: string; detail: 'low' | 'high'; note: string } | null = null;
+    let escalateNextTurn = false;
+    let sameFingerprintCount = 0;
+    let lastFingerprint = prevSnapshot?.fingerprint ?? '';
+    let stepCounter = 0;
+
+    for (let iter = 0; iter < MAX_AGENT_ITERATIONS; iter++) {
+      if (opts.ctrl.stopRequested) break;
+
+      const useStrong =
+        opts.profile.dualModelEnabled && (Boolean(pendingScreenshot) || escalateNextTurn);
+      const endpoint = this.resolveEndpoint(
+        opts.profile,
+        opts.settings,
+        useStrong ? 'strong' : 'worker',
+        opts.providerIdOverride,
+        opts.modelOverride
+      );
+      opts.assistantMsg.modelUsed = endpoint.model;
+
+      const messages = this.buildWindowedAgentMessages({
+        staticSystem,
+        priorChatMessages: opts.priorChatMessages,
+        userPrompt: opts.userContent,
+        initialObservation: initialObsText,
+        turns,
+        compressedDigest,
+        taskPlan: opts.chat.taskPlan,
+        pendingScreenshot,
+      });
+
+      // Consume one-shot screenshot right away
+      const hadScreenshot = Boolean(pendingScreenshot);
+      pendingScreenshot = null;
+      escalateNextTurn = false;
+
+      let resp;
+      try {
+        resp = await requestChatCompletion({
+          baseUrl: endpoint.provider.baseUrl,
+          apiKey: endpoint.apiKey,
+          model: endpoint.model,
+          messages,
+          tools: BROWSER_TOOLS,
+          stream: false,
+          customPricing: endpoint.provider.pricing,
+          signal: opts.ctrl.abortController.signal,
+        });
+      } catch (err) {
+        if (opts.ctrl.pauseRequested && !opts.ctrl.stopRequested) {
+          const note = await this.waitWhilePaused(opts.ctrl);
+          driver = this.browser.getCdpDriver(agentId);
+          const resumedSnap = await driver.captureSnapshot().catch(() => null);
+          if (resumedSnap) {
+            const diff = computeSnapshotDiff(prevSnapshot, resumedSnap);
+            prevSnapshot = resumedSnap;
+            compressedDigest.push(
+              `Gebruiker nam pauze en hervatte taak${note ? `: ${note}` : ''}`
+            );
+            initialObsText =
+              (note ? `[Gebruiker na pauze: ${note}]\n` : '[Taak hervat door gebruiker]\n') +
+              diff.text;
+          }
+          continue;
+        }
+        throw err;
+      }
+
+      this.recordUsage(opts.chat, opts.assistantMsg, resp.usage);
+
+      // No tool calls -> final answer
+      if (resp.toolCalls.length === 0) {
+        if (resp.content) {
+          opts.assistantMsg.content = resp.content;
+        } else if (!opts.assistantMsg.content) {
+          opts.assistantMsg.content = 'Taak afgerond.';
+        }
+        break;
+      }
+
+      const assistantTurnMsg: OpenAIMessage = {
+        role: 'assistant',
+        content: resp.content || null,
+        tool_calls: resp.toolCalls,
+      };
+      const toolResponseMsgs: OpenAIMessage[] = [];
+      const turnSummaries: string[] = [];
+      let finishedByTool = false;
+
+      for (const tc of resp.toolCalls) {
+        if (opts.ctrl.stopRequested) break;
+        if (opts.ctrl.pauseRequested) {
+          const note = await this.waitWhilePaused(opts.ctrl);
+          if (note) compressedDigest.push(`Gebruiker hervatte: ${note}`);
+        }
+
+        const toolStarted = Date.now();
+        const args = safeJsonParse(tc.function.arguments);
+        const name = tc.function.name;
+        let stepSummary = '';
+        let stepOk = true;
+        let toolOutput = '';
+        let isScreenshotStep = hadScreenshot;
+
+        try {
+          if (name === 'batch_actions') {
+            const actions = Array.isArray(args.actions)
+              ? (args.actions as Array<Record<string, unknown>>)
+              : [];
+            const note = typeof args.note === 'string' ? args.note : '';
+            this.setRunStatus(opts.ctrl, 'running', note || `${actions.length} browser-acties uitvoeren…`);
+            driver = this.browser.getCdpDriver(agentId);
+            const urlBefore = this.browser.getCurrentUrl(agentId);
+            const results: string[] = [];
+
+            for (let aIdx = 0; aIdx < actions.length; aIdx++) {
+              if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
+              const act = actions[aIdx];
+              const actType = String(act.type ?? '');
+              const elId = typeof act.element_id === 'number' ? act.element_id : undefined;
+
+              if (actType === 'click' && elId !== undefined) {
+                await driver.clickElement(elId, opts.profile.speedMode);
+                results.push(`click[${elId}] ok`);
+              } else if (actType === 'type' && elId !== undefined) {
+                await driver.typeElement(elId, String(act.text ?? act.value ?? ''), {
+                  clear: act.clear !== false,
+                  pressEnter: Boolean(act.press_enter),
+                  speedMode: opts.profile.speedMode,
+                });
+                results.push(`type[${elId}] ok`);
+              } else if (actType === 'select' && elId !== undefined) {
+                const chosen = await driver.selectOption(
+                  elId,
+                  String(act.value ?? act.text ?? ''),
+                  opts.profile.speedMode
+                );
+                results.push(`select[${elId}]="${chosen}"`);
+              } else if (actType === 'check' && elId !== undefined) {
+                await driver.setChecked(elId, act.checked !== false, opts.profile.speedMode);
+                results.push(`check[${elId}]=${act.checked !== false}`);
+              } else if (actType === 'slider' && elId !== undefined) {
+                const num = Number(act.value ?? 0);
+                await driver.setSliderValue(elId, num, opts.profile.speedMode);
+                results.push(`slider[${elId}]=${num}`);
+              } else if (actType === 'drag' && elId !== undefined) {
+                await driver.dragAndDrop(
+                  elId,
+                  {
+                    toElementId:
+                      typeof act.to_element_id === 'number' ? act.to_element_id : undefined,
+                    offsetX: typeof act.offset_x === 'number' ? act.offset_x : undefined,
+                    offsetY: typeof act.offset_y === 'number' ? act.offset_y : undefined,
+                  },
+                  opts.profile.speedMode
+                );
+                results.push(`drag[${elId}] ok`);
+              } else if (actType === 'hover' && elId !== undefined) {
+                await driver.hoverElement(elId, opts.profile.speedMode);
+                results.push(`hover[${elId}] ok`);
+              } else if (actType === 'press_key') {
+                await driver.pressKey(String(act.key ?? 'Enter'));
+                results.push(`key(${act.key ?? 'Enter'}) ok`);
+              } else if (actType === 'scroll') {
+                await driver.scroll(
+                  (act.direction as 'up' | 'down' | 'top' | 'bottom') ?? 'down',
+                  typeof act.amount === 'number' ? act.amount : 450
+                );
+                results.push(`scroll(${act.direction ?? 'down'}) ok`);
+              } else if (actType === 'wait') {
+                await sleep(Math.min(3000, Number(act.ms ?? 350)));
+                results.push(`wait ok`);
+              } else {
+                results.push(`onbekende actie ${actType}`);
+              }
+
+              // Check if URL navigated mid-batch -> wait and stop remaining actions so agent observes new page
+              await sleep(70);
+              const urlNow = this.browser.getCurrentUrl(agentId);
+              if (urlNow !== urlBefore) {
+                await this.browser.waitForLoad(agentId, undefined, 5000);
+                results.push('(pagina genavigeerd, resterende acties overgeslagen)');
+                break;
+              }
+            }
+
+            await sleep(200);
+            await this.browser.waitForLoad(agentId, undefined, 4000);
+            await sleep(100);
+            const cap = await this.captureAndCheckBlockers(agentId, driver);
+            const diff = computeSnapshotDiff(prevSnapshot, cap.snapshot);
+            prevSnapshot = cap.snapshot;
+            stepSummary = note || `${results.length} acties (${results.slice(0, 3).join(', ')})`;
+            toolOutput = `Acties: ${results.join('; ')}\n\n${diff.text}`;
+
+            if (cap.blocker) {
+              const userNote = await this.pauseForUserHelp(
+                opts.ctrl,
+                opts.chat,
+                opts.assistantMsg,
+                cap.blocker
+              );
+              driver = this.browser.getCdpDriver(agentId);
+              const after = await driver.captureSnapshot();
+              const afterDiff = computeSnapshotDiff(prevSnapshot, after);
+              prevSnapshot = after;
+              toolOutput += `\n\n[Gebruiker hervat${userNote ? `: ${userNote}` : ''}]\n${afterDiff.text}`;
+            }
+          } else if (name === 'navigate') {
+            const url = String(args.url ?? 'about:blank');
+            this.setRunStatus(opts.ctrl, 'running', `Navigeren naar ${url}`);
+            const landed = await this.browser.navigate(agentId, url);
+            driver = this.browser.getCdpDriver(agentId);
+            const cap = await this.captureAndCheckBlockers(agentId, driver);
+            prevSnapshot = cap.snapshot;
+            stepSummary = `Open ${landed}`;
+            toolOutput = formatDomSnapshot(cap.snapshot, 'compact');
+
+            if (cap.blocker) {
+              const userNote = await this.pauseForUserHelp(
+                opts.ctrl,
+                opts.chat,
+                opts.assistantMsg,
+                cap.blocker
+              );
+              const after = await driver.captureSnapshot();
+              prevSnapshot = after;
+              toolOutput =
+                `[Gebruiker hervat${userNote ? `: ${userNote}` : ''}]\n` +
+                formatDomSnapshot(after, 'compact');
+            }
+          } else if (name === 'tab_manage') {
+            const action = String(args.action ?? 'list');
+            if (action === 'open') {
+              const opened = await this.browser.openTab(
+                agentId,
+                typeof args.url === 'string' ? args.url : 'about:blank'
+              );
+              driver = this.browser.getCdpDriver(agentId);
+              const snap = await driver.captureSnapshot();
+              prevSnapshot = snap;
+              stepSummary = `Nieuw tabblad geopend`;
+              toolOutput = `Tabs: ${JSON.stringify(opened.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url })))}\n\n${formatDomSnapshot(snap, 'compact')}`;
+            } else if (action === 'switch') {
+              const sw = this.browser.switchTab(agentId, String(args.tab_id ?? ''));
+              driver = this.browser.getCdpDriver(agentId);
+              const snap = await driver.captureSnapshot();
+              prevSnapshot = snap;
+              stepSummary = `Gewisseld naar tab ${sw.activeTabId}`;
+              toolOutput = `Actieve tab: ${sw.activeTabId}\n\n${formatDomSnapshot(snap, 'compact')}`;
+            } else if (action === 'close') {
+              const cl = this.browser.closeTab(agentId, String(args.tab_id ?? ''));
+              driver = this.browser.getCdpDriver(agentId);
+              const snap = await driver.captureSnapshot();
+              prevSnapshot = snap;
+              stepSummary = `Tabblad gesloten`;
+              toolOutput = `Resterende tabs: ${cl.tabs.length}\n\n${formatDomSnapshot(snap, 'compact')}`;
+            } else {
+              const tabs = this.browser.listTabs(agentId);
+              stepSummary = `${tabs.length} tabbladen opgevraagd`;
+              toolOutput = JSON.stringify(
+                tabs.map((t) => ({ id: t.id, title: t.title, url: t.url }))
+              );
+            }
+          } else if (name === 'inspect_page') {
+            const mode = String(args.mode ?? 'compact');
+            driver = this.browser.getCdpDriver(agentId);
+            const snap = await driver.captureSnapshot();
+            prevSnapshot = snap;
+            if (mode === 'screenshot') {
+              const detail = args.detail === 'high' ? 'high' : 'low';
+              const withSom = args.with_som !== false;
+              const b64 = await driver.captureScreenshot(withSom, detail === 'high' ? 80 : 50);
+              pendingScreenshot = {
+                base64: b64,
+                detail,
+                note: 'Screenshot van de huidige pagina (met genummerde element-tags).',
+              };
+              isScreenshotStep = true;
+              stepSummary = `Screenshot vastgelegd (${detail})`;
+              toolOutput = formatDomSnapshot(snap, 'compact');
+            } else {
+              stepSummary = `Pagina geïnspecteerd (${mode})`;
+              toolOutput = formatDomSnapshot(snap, mode === 'full_text' ? 'full_text' : 'compact');
+            }
+          } else if (name === 'fill_credential') {
+            const vaultId = String(args.vault_id ?? '');
+            const secret = this.vaultStore.getSecretForInjection(vaultId, agentId);
+            this.setRunStatus(opts.ctrl, 'running', `Lokaal inloggen met Vault (${secret.title})`);
+            driver = this.browser.getCdpDriver(agentId);
+            const res = await driver.fillCredentialLocally({
+              usernameElementId:
+                typeof args.username_element_id === 'number' ? args.username_element_id : undefined,
+              passwordElementId:
+                typeof args.password_element_id === 'number' ? args.password_element_id : undefined,
+              submitElementId:
+                typeof args.submit_element_id === 'number' ? args.submit_element_id : undefined,
+              username: secret.username,
+              password: secret.password,
+              speedMode: opts.profile.speedMode,
+            });
+            if (res.submitted) {
+              await sleep(180);
+            }
+            await this.browser.waitForLoad(agentId, undefined, 5000);
+            if (res.submitted) {
+              await sleep(100);
+            }
+            const snap = await driver.captureSnapshot();
+            const diff = computeSnapshotDiff(prevSnapshot, snap);
+            prevSnapshot = snap;
+            stepSummary = `Vault login ingevuld (${secret.title})`;
+            toolOutput = `Ingevuld via Password Vault (${secret.title}): username=${res.filledUsername}, password=${res.filledPassword}, submitted=${res.submitted}.\n\n${diff.text}`;
+          } else if (name === 'save_persona_fact') {
+            const category = String(args.category ?? 'Overig');
+            const fact = String(args.fact ?? '');
+            if (opts.profile.autoSaveFacts) {
+              const saved = this.saveFactAndNotify(
+                agentId,
+                opts.chat,
+                opts.assistantMsg,
+                category,
+                fact
+              );
+              stepSummary = `Feit opgeslagen: [${category}] ${fact}`;
+              toolOutput = JSON.stringify({ ok: true, saved: true, factId: saved.factId });
+            } else {
+              stepSummary = `Feit genoteerd (auto-save uit): ${fact}`;
+              toolOutput = JSON.stringify({
+                ok: true,
+                saved: false,
+                note: 'Auto-save staat uit; gebruik dit feit consistent tijdens deze sessie.',
+              });
+            }
+          } else if (name === 'update_task_plan') {
+            opts.chat.taskPlan = {
+              goal: String(args.goal ?? opts.chat.taskPlan?.goal ?? ''),
+              currentStep: String(args.current_step ?? ''),
+              completedSteps: Array.isArray(args.completed_steps)
+                ? args.completed_steps.map(String)
+                : opts.chat.taskPlan?.completedSteps ?? [],
+              notes: Array.isArray(args.notes)
+                ? args.notes.map(String)
+                : opts.chat.taskPlan?.notes ?? [],
+            };
+            this.dataStore.saveChat(opts.chat);
+            stepSummary = `Plan: ${opts.chat.taskPlan.currentStep}`;
+            toolOutput = JSON.stringify({ ok: true });
+          } else if (name === 'request_user_help') {
+            const reason = String(args.reason ?? 'Hulp van gebruiker nodig.');
+            const blockerType = (args.blocker_type as HelpRequestInfo['blockerType']) ?? 'clarification';
+            stepSummary = `Wacht op gebruiker: ${reason}`;
+            const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
+              reason,
+              blockerType,
+            });
+            driver = this.browser.getCdpDriver(agentId);
+            const snap = await driver.captureSnapshot();
+            prevSnapshot = snap;
+            toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]\n${formatDomSnapshot(snap, 'compact')}`;
+          } else if (name === 'finish_task') {
+            const summary = String(args.summary ?? 'Taak voltooid.');
+            opts.assistantMsg.content = summary;
+            stepSummary = 'Taak afgerond';
+            toolOutput = JSON.stringify({ ok: true });
+            finishedByTool = true;
+          } else {
+            stepOk = false;
+            stepSummary = `Onbekende tool: ${name}`;
+            toolOutput = `Onbekende tool "${name}".`;
+          }
+        } catch (err) {
+          stepOk = false;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          stepSummary = `Fout bij ${name}: ${errMsg}`;
+          toolOutput = `FOUT bij ${name}: ${errMsg}`;
+          escalateNextTurn = true;
+        }
+
+        stepCounter++;
+        const stepRecord = {
+          id: `step-${crypto.randomUUID().slice(0, 8)}`,
+          index: stepCounter,
+          toolName: name,
+          summary: stepSummary,
+          ok: stepOk,
+          durationMs: Date.now() - toolStarted,
+          tokensUsed: resp.usage.totalTokens,
+          screenshotPreview: isScreenshotStep,
+          timestamp: Date.now(),
+        };
+        opts.assistantMsg.steps = opts.assistantMsg.steps ?? [];
+        opts.assistantMsg.steps.push(stepRecord);
+        this.dataStore.saveChat(opts.chat);
+
+        this.callbacks.onChatStream({
+          chatId: opts.chat.id,
+          agentId,
+          messageId: opts.assistantMsg.id,
+          type: 'step',
+          step: stepRecord,
+        });
+
+        turnSummaries.push(`${name}: ${stepSummary}`);
+        toolResponseMsgs.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: toolOutput,
+        });
+      }
+
+      turns.push({
+        assistantMsg: assistantTurnMsg,
+        toolMsgs: toolResponseMsgs,
+        summary: turnSummaries.join(' | '),
+      });
+
+      while (turns.length > MAX_RECENT_TURNS) {
+        const dropped = turns.shift()!;
+        compressedDigest.push(dropped.summary);
+      }
+
+      if (finishedByTool) {
+        break;
+      }
+
+      // Loop detection on unchanged fingerprint
+      const currentFp = prevSnapshot?.fingerprint ?? '';
+      if (currentFp && currentFp === lastFingerprint) {
+        sameFingerprintCount++;
+        if (sameFingerprintCount === 2 && !pendingScreenshot) {
+          escalateNextTurn = true;
+          try {
+            const b64 = await driver.captureScreenshot(true, 50);
+            pendingScreenshot = {
+              base64: b64,
+              detail: 'low',
+              note: 'Let op: pagina lijkt ongewijzigd na 2 stappen. Bekijk deze screenshot en kies een andere aanpak of vraag de gebruiker om hulp.',
+            };
+          } catch {
+            // ignore screenshot error
+          }
+        } else if (sameFingerprintCount >= 3) {
+          const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
+            blockerType: 'loop',
+            reason:
+              'De agent komt op deze pagina al 3 stappen niet verder. Neem de browser even over of geef een hint en klik op Hervat.',
+          });
+          sameFingerprintCount = 0;
+          if (note) {
+            compressedDigest.push(`Gebruiker hint na loop: ${note}`);
+          }
+          driver = this.browser.getCdpDriver(agentId);
+          const snap = await driver.captureSnapshot();
+          prevSnapshot = snap;
+          initialObsText =
+            (note ? `[Gebruiker hint: ${note}]\n` : '') + formatDomSnapshot(snap, 'compact');
+        }
+      } else {
+        sameFingerprintCount = 0;
+        lastFingerprint = currentFp;
+      }
+    }
+
+    if (!opts.assistantMsg.content) {
+      opts.assistantMsg.content = 'Browser-taak afgerond.';
+    }
+    this.dataStore.saveChat(opts.chat);
+    this.callbacks.onChatStream({
+      chatId: opts.chat.id,
+      agentId,
+      messageId: opts.assistantMsg.id,
+      type: 'done',
+      message: opts.assistantMsg,
+    });
+  }
+}
