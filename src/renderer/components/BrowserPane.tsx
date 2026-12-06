@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Brain,
   Gauge,
   Globe,
   Pause,
@@ -12,20 +13,24 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AgentBrainData,
   AgentProfile,
   AgentStatus,
   BrowserBounds,
+  LearnedLessonCategory,
   ProviderConfig,
   TabInfo,
 } from '../../shared/types';
+import { AgentBrainPanel } from './AgentBrainPanel';
 import { AgentProfileEditor } from './AgentProfileEditor';
 
 interface BrowserPaneProps {
   widthPx: number;
-  rightTab: 'browser' | 'profile';
-  onChangeRightTab: (tab: 'browser' | 'profile') => void;
+  rightTab: 'browser' | 'profile' | 'brain';
+  onChangeRightTab: (tab: 'browser' | 'profile' | 'brain') => void;
   profile: AgentProfile;
   infoMarkdown: string;
+  brain: AgentBrainData;
   providers: ProviderConfig[];
   canDeleteAgent: boolean;
   agentStatus: AgentStatus;
@@ -45,6 +50,8 @@ interface BrowserPaneProps {
   onSaveProfile: (patch: Partial<AgentProfile>) => Promise<void>;
   onSaveInfo: (markdown: string) => Promise<void>;
   onDeleteAgent: () => Promise<void>;
+  onAddLesson: (input: { domain: string; category: LearnedLessonCategory; lesson: string }) => Promise<void>;
+  onDeleteLesson: (lessonId: string) => Promise<void>;
 }
 
 export const BrowserPane: React.FC<BrowserPaneProps> = ({
@@ -53,6 +60,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
   onChangeRightTab,
   profile,
   infoMarkdown,
+  brain,
   providers,
   canDeleteAgent,
   agentStatus,
@@ -72,6 +80,8 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
   onSaveProfile,
   onSaveInfo,
   onDeleteAgent,
+  onAddLesson,
+  onDeleteLesson,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
@@ -124,6 +134,19 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           >
             <UserCog size={13} />
             <span>Profiel</span>
+          </button>
+          <button
+            type="button"
+            className={`pane-tab ${rightTab === 'brain' ? 'active' : ''}`}
+            onClick={() => onChangeRightTab('brain')}
+          >
+            <Brain size={13} />
+            <span>Brein</span>
+            {brain.lessons.length > 0 && (
+              <span className="pill-badge tabular-nums" style={{ marginLeft: 2 }}>
+                {brain.lessons.length}
+              </span>
+            )}
           </button>
         </div>
 
@@ -253,7 +276,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
             className="browser-viewport-host"
           />
         </>
-      ) : (
+      ) : rightTab === 'profile' ? (
         <AgentProfileEditor
           profile={profile}
           infoMarkdown={infoMarkdown}
@@ -262,6 +285,13 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           onSaveProfile={onSaveProfile}
           onSaveInfo={onSaveInfo}
           onDeleteAgent={onDeleteAgent}
+        />
+      ) : (
+        <AgentBrainPanel
+          agentName={profile.name}
+          brain={brain}
+          onAddLesson={onAddLesson}
+          onDeleteLesson={onDeleteLesson}
         />
       )}
     </aside>

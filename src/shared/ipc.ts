@@ -14,6 +14,9 @@ export const IPC = {
   AGENTS_UPDATE_INFO: 'agents:updateInfo',
   AGENTS_EDIT_FACT: 'agents:editFact',
   AGENTS_UNDO_FACT: 'agents:undoFact',
+  AGENTS_GET_BRAIN: 'agents:getBrain',
+  AGENTS_ADD_LESSON: 'agents:addLesson',
+  AGENTS_DELETE_LESSON: 'agents:deleteLesson',
   AGENTS_DELETE: 'agents:delete',
 
   CHATS_LIST: 'chats:list',
@@ -61,6 +64,7 @@ export const IPC = {
   EVENT_AGENT_STATUS: 'event:agent-status',
   EVENT_TABS_CHANGED: 'event:tabs-changed',
   EVENT_MEMORY_UPDATED: 'event:memory-updated',
+  EVENT_BRAIN_UPDATED: 'event:brain-updated',
   EVENT_TOKEN_USAGE: 'event:token-usage',
   EVENT_UPDATE_PROGRESS: 'event:update-progress',
 } as const;

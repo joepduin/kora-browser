@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import { IPC } from '../shared/ipc';
 import type {
   AgentStatusEvent,
+  BrainUpdatedEvent,
   ChatStreamEvent,
   KoraApi,
   MemoryUpdatedEvent,
@@ -41,6 +42,10 @@ const api: KoraApi = {
       ipcRenderer.invoke(IPC.AGENTS_EDIT_FACT, agentId, chatId, messageId, factId, newFact),
     undoLearnedFact: (agentId, chatId, messageId, factId) =>
       ipcRenderer.invoke(IPC.AGENTS_UNDO_FACT, agentId, chatId, messageId, factId),
+    getBrain: (agentId) => ipcRenderer.invoke(IPC.AGENTS_GET_BRAIN, agentId),
+    addLesson: (agentId, input) => ipcRenderer.invoke(IPC.AGENTS_ADD_LESSON, agentId, input),
+    deleteLesson: (agentId, lessonId) =>
+      ipcRenderer.invoke(IPC.AGENTS_DELETE_LESSON, agentId, lessonId),
     delete: (agentId) => ipcRenderer.invoke(IPC.AGENTS_DELETE, agentId),
   },
   chats: {
@@ -100,6 +105,7 @@ const api: KoraApi = {
     agentStatus: (cb) => subscribe<AgentStatusEvent>(IPC.EVENT_AGENT_STATUS, cb),
     tabsChanged: (cb) => subscribe<TabsChangedEvent>(IPC.EVENT_TABS_CHANGED, cb),
     memoryUpdated: (cb) => subscribe<MemoryUpdatedEvent>(IPC.EVENT_MEMORY_UPDATED, cb),
+    brainUpdated: (cb) => subscribe<BrainUpdatedEvent>(IPC.EVENT_BRAIN_UPDATED, cb),
     tokenUsage: (cb) => subscribe<TokenUsageEvent>(IPC.EVENT_TOKEN_USAGE, cb),
     updateProgress: (cb) => subscribe<UpdateProgressEvent>(IPC.EVENT_UPDATE_PROGRESS, cb),
   },

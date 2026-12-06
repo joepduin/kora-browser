@@ -1436,4 +1436,384 @@ describe('AgentOrchestrator', () => {
     expect(capturedPayloads.length - callsBefore).toBe(1);
     expect(doneEvents[1]).toBe('Volledige enquête afgerond!');
   });
+
+  it('auto-switches CdpDriver mid-batch on popup tab, persists self-learned lessons, keeps sessionAnswers ledger across pruning, and records survey outcomes', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    let activeTabId = 'tab-1';
+    let tab1Url = 'https://panel.survey.local/start';
+    let tab2Url = 'https://survey-popup.local/q1';
+    let popupStep = 1;
+    let triggerAutoAdvanceNext = false;
+    const tab2Logs: string[] = [];
+
+    const drv1: CdpDriverLike = {
+      async captureSnapshot(): Promise<DomSnapshot> {
+        return {
+          url: tab1Url,
+          title: 'Panel Start',
+          viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 900 },
+          headings: ['Profielvragen vooraf'],
+          alerts: [],
+          textBlocks: ['Beantwoord deze profielvraag en start de externe enquête.'],
+          matrixGroups: [],
+          elements: [
+            {
+              id: 1,
+              tag: 'input',
+              type: 'radio',
+              label: '34 jaar',
+              questionContext: 'Wat is uw leeftijd?',
+              checked: false,
+              rect: { x: 80, y: 120, w: 16, h: 16 },
+            },
+            {
+              id: 99,
+              tag: 'button',
+              label: 'Start externe enquête',
+              rect: { x: 80, y: 200, w: 180, h: 36 },
+            },
+          ],
+          blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+          hasLoginForm: false,
+          fingerprint: 'panel-fp-1',
+          capturedAt: Date.now(),
+        };
+      },
+      async clickElement(id) {
+        if (id === 99) {
+          // Simulate window.open / AgentBrowserManager auto-switching active tab mid-batch!
+          activeTabId = 'tab-2';
+        }
+      },
+      async typeElement() {},
+      async selectOption(_id, opt) {
+        return opt;
+      },
+      async setChecked() {},
+      async setSliderValue() {},
+      async dragAndDrop() {},
+      async hoverElement() {},
+      async pressKey() {},
+      async scroll() {},
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async captureScreenshot() {
+        return Buffer.from('fake').toString('base64');
+      },
+      async hideCursorOverlay() {},
+    };
+
+    const drv2: CdpDriverLike = {
+      async captureSnapshot(): Promise<DomSnapshot> {
+        const isDone = popupStep > 8;
+        const url = isDone ? 'https://survey-popup.local/done' : `https://survey-popup.local/q${popupStep}`;
+        tab2Url = url;
+        return {
+          url,
+          title: isDone ? 'Afgerond' : `Popup Vraag ${popupStep}`,
+          viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 900 },
+          progress: isDone ? '100%' : `${popupStep * 10}%`,
+          headings: isDone ? ['Bedankt voor het invullen!'] : [`Vraag ${popupStep}`],
+          alerts: [],
+          textBlocks: isDone
+            ? ['Uw antwoorden zijn verwerkt en de enquête is afgerond.']
+            : [`Vraagtekst nummer ${popupStep}`],
+          matrixGroups: [],
+          elements: isDone
+            ? []
+            : [
+                {
+                  id: 1,
+                  tag: 'input',
+                  type: 'radio',
+                  label: `Keuze ${popupStep}`,
+                  questionContext: `Onderdeel ${popupStep}`,
+                  checked: false,
+                  rect: { x: 80, y: 120, w: 16, h: 16 },
+                },
+                {
+                  id: 3,
+                  tag: 'button',
+                  label: 'Volgende',
+                  rect: { x: 80, y: 200, w: 110, h: 34 },
+                },
+              ],
+          blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+          hasLoginForm: false,
+          fingerprint: `popup-fp-${popupStep}`,
+          capturedAt: Date.now(),
+        };
+      },
+      async clickElement(id) {
+        tab2Logs.push(`q${popupStep}:click:${id}`);
+        if (id === 1 && popupStep === 2) {
+          // Popup question 2 auto-advances immediately!
+          popupStep = 3;
+          triggerAutoAdvanceNext = true;
+        } else if (id === 3) {
+          popupStep++;
+        }
+      },
+      async hasPageTransitioned() {
+        if (triggerAutoAdvanceNext) {
+          triggerAutoAdvanceNext = false;
+          return true;
+        }
+        return false;
+      },
+      async typeElement() {},
+      async selectOption(_id, opt) {
+        return opt;
+      },
+      async setChecked() {},
+      async setSliderValue() {},
+      async dragAndDrop() {},
+      async hoverElement() {},
+      async pressKey() {},
+      async scroll() {},
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async captureScreenshot() {
+        return Buffer.from('fake').toString('base64');
+      },
+      async hideCursorOverlay() {},
+    };
+
+    const backend: BrowserBackend = {
+      ensureSession() {},
+      getActiveTabId: () => activeTabId,
+      getCurrentUrl: () => (activeTabId === 'tab-2' ? tab2Url : tab1Url),
+      listTabs: () =>
+        activeTabId === 'tab-2'
+          ? [
+              { id: 'tab-1', title: 'Panel Start', url: tab1Url, loading: false, canGoBack: false, canGoForward: false },
+              { id: 'tab-2', title: 'Popup Survey', url: tab2Url, loading: false, canGoBack: false, canGoForward: false },
+            ]
+          : [{ id: 'tab-1', title: 'Panel Start', url: tab1Url, loading: false, canGoBack: false, canGoForward: false }],
+      openTab: async (_a, url) => {
+        if (url) tab1Url = url;
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      switchTab: (_a, tid) => {
+        activeTabId = tid;
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      closeTab: () => ({ tabs: backend.listTabs('a'), activeTabId: 'tab-1' }),
+      navigate: async (_a, url) => {
+        tab1Url = url;
+        return url;
+      },
+      waitForLoad: async () => {},
+      hideAllCursors: async () => {},
+      getCdpDriver: () => (activeTabId === 'tab-2' ? drv2 : drv1),
+    };
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      const msgsText = JSON.stringify(body.messages ?? []);
+
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 30 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  { id: 'c0', type: 'function', function: { name: 'navigate', arguments: JSON.stringify({ url: 'https://panel.survey.local/start' }) } },
+                ],
+              },
+            },
+          ],
+        };
+      }
+
+      if (idx === 1) {
+        // Choose age on panel tab & click Start -> triggers auto-switch to tab-2 mid-batch
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 35 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'c1',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Leeftijd invullen en externe enquête openen',
+                        actions: [
+                          { type: 'click', element_id: 1 },
+                          { type: 'click', element_id: 99 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+
+      if (idx === 2) {
+        expect(msgsText).toContain('[NIEUW TABBLAD GEOPEND]');
+        expect(msgsText).toContain('survey-popup.local/q1');
+        // Save a self-learned lesson via tool while starting popup q1
+        return {
+          model,
+          usage: { prompt_tokens: 240, completion_tokens: 45 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'c2_learn',
+                    type: 'function',
+                    function: {
+                      name: 'save_survey_learning',
+                      arguments: JSON.stringify({
+                        domain: 'survey-popup.local',
+                        category: 'screener',
+                        lesson: 'Antwoord consequent vanuit profiel als hoofdbeslisser',
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+
+      if (popupStep <= 8) {
+        return {
+          model,
+          usage: { prompt_tokens: 250, completion_tokens: 35 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: `c_step_${idx}`,
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: `Popup vraag ${popupStep}`,
+                        actions: [
+                          { type: 'click', element_id: 1 },
+                          { type: 'click', element_id: 3 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+
+      return {
+        model,
+        usage: { prompt_tokens: 220, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: `c_done_${idx}`,
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Popup survey compleet afgerond en opgeslagen.' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock OpenAI',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'mock-key',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+
+    const { profile } = dataStore.createAgent({
+      name: 'Brein & Consistentie Agent',
+      providerId: prov.id,
+      workerModel: 'worker-mini',
+      dualModelEnabled: false,
+      autoSaveFacts: true,
+    });
+
+    const chats = dataStore.listChats(profile.id);
+    const doneEvents: string[] = [];
+    const brainUpdateCount: number[] = [];
+
+    const orchestrator = new AgentOrchestrator(dataStore, vaultStore, backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done') doneEvents.push(ev.message?.content || '');
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+      onBrainUpdated: (ev) => {
+        brainUpdateCount.push(ev.brain.lessons.length);
+      },
+    });
+
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chats[0].id,
+      content: 'Open de panel-survey en maak de hele popup-enquête af.',
+      mode: 'browser',
+    });
+
+    // Verify long-running consistency ledger survived >6 pruned turns all the way to the final payload
+    const lastPayloadText = JSON.stringify(capturedPayloads[capturedPayloads.length - 1]);
+    expect(capturedPayloads.length).toBeGreaterThan(8);
+    expect(lastPayloadText).toContain('[EERDERE ANTWOORDEN IN DEZE ENQUÊTE — BLIJF 100% CONSISTENT]');
+    expect(lastPayloadText).toContain('Wat is uw leeftijd? => 34 jaar');
+    expect(lastPayloadText).toContain('[GELEERDE LESSEN VOOR DIT DOMEIN]');
+    expect(lastPayloadText).toContain('Antwoord consequent vanuit profiel als hoofdbeslisser');
+    expect(lastPayloadText).toContain('auto_advance');
+
+    // Verify q2 skipped Volgende on auto-advance & never called Volgende on q2
+    expect(tab2Logs).toContain('q2:click:1');
+    expect(tab2Logs).not.toContain('q2:click:3');
+
+    // Verify Brain persistence (screener lesson + auto-learned auto_advance + completed stats)
+    const brain = dataStore.getAgentBrain(profile.id);
+    expect(brain.stats.completed).toBeGreaterThanOrEqual(1);
+    expect(brain.lessons.some((l) => l.domain === 'survey-popup.local' && l.category === 'screener')).toBe(true);
+    expect(brain.lessons.some((l) => l.domain === 'survey-popup.local' && l.category === 'auto_advance')).toBe(true);
+    expect(brainUpdateCount.length).toBeGreaterThanOrEqual(3);
+    expect(doneEvents[0]).toBe('Popup survey compleet afgerond en opgeslagen.');
+  });
 });

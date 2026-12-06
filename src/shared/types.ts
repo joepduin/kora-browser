@@ -77,11 +77,61 @@ export interface AgentProfile {
   updatedAt: number;
 }
 
+export type SurveyOutcome = 'completed' | 'screenout' | 'quota_full' | 'abandoned';
+
+export type LearnedLessonCategory =
+  | 'auto_advance'
+  | 'navigation'
+  | 'screener'
+  | 'widget'
+  | 'consistency'
+  | 'trap'
+  | 'general';
+
+export interface LearnedLesson {
+  id: string;
+  domain: string;
+  category: LearnedLessonCategory;
+  lesson: string;
+  confidence: number;
+  source: 'auto' | 'agent' | 'user';
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SurveyRunRecord {
+  id: string;
+  domain: string;
+  title: string;
+  outcome: SurveyOutcome;
+  stepsCount: number;
+  durationMs: number;
+  note?: string;
+  timestamp: number;
+}
+
+export interface AgentBrainData {
+  lessons: LearnedLesson[];
+  history: SurveyRunRecord[];
+  stats: {
+    completed: number;
+    screenouts: number;
+    quotaFull: number;
+    totalRuns: number;
+  };
+}
+
+export interface BrainUpdatedEvent {
+  agentId: string;
+  brain: AgentBrainData;
+}
+
 export interface AgentWithInfo {
   profile: AgentProfile;
   infoMarkdown: string;
   status: AgentStatus;
   statusDetail?: string;
+  brain?: AgentBrainData;
 }
 
 export type ChatMode = 'auto' | 'chat' | 'browser';
@@ -227,6 +277,8 @@ export interface AgentStatusEvent {
   chatId?: string;
   status: AgentStatus;
   detail?: string;
+  progress?: string;
+  startedAt?: number;
   helpRequest?: HelpRequestInfo;
 }
 
@@ -360,6 +412,9 @@ export interface KoraApi {
     updateInfo(agentId: string, infoMarkdown: string): Promise<string>;
     editLearnedFact(agentId: string, chatId: string, messageId: string, factId: string, newFact: string): Promise<{ infoMarkdown: string; chat: ChatSession }>;
     undoLearnedFact(agentId: string, chatId: string, messageId: string, factId: string): Promise<{ infoMarkdown: string; chat: ChatSession }>;
+    getBrain(agentId: string): Promise<AgentBrainData>;
+    addLesson(agentId: string, input: { domain: string; category: LearnedLessonCategory; lesson: string }): Promise<AgentBrainData>;
+    deleteLesson(agentId: string, lessonId: string): Promise<AgentBrainData>;
     delete(agentId: string): Promise<void>;
   };
   chats: {
@@ -425,6 +480,7 @@ export interface KoraApi {
     agentStatus(cb: (ev: AgentStatusEvent) => void): () => void;
     tabsChanged(cb: (ev: TabsChangedEvent) => void): () => void;
     memoryUpdated(cb: (ev: MemoryUpdatedEvent) => void): () => void;
+    brainUpdated(cb: (ev: BrainUpdatedEvent) => void): () => void;
     tokenUsage(cb: (ev: TokenUsageEvent) => void): () => void;
     updateProgress(cb: (ev: UpdateProgressEvent) => void): () => void;
   };

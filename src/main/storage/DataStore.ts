@@ -8,15 +8,19 @@ import {
   PROVIDER_PRESETS,
 } from '../../shared/presets';
 import type {
+  AgentBrainData,
   AgentProfile,
   AppSettings,
   ChatMessage,
   ChatMode,
   ChatSession,
   ChatSummary,
+  LearnedLesson,
+  LearnedLessonCategory,
   MemoryUpdateRecord,
   ProviderConfig,
   ProviderConfigInput,
+  SurveyRunRecord,
   TokenUsageStats,
   UpdaterConfig,
   UpdaterConfigInput,
@@ -53,6 +57,36 @@ export function emptyTokenUsage(): TokenUsageStats {
     estimatedCostUsd: 0,
     llmCalls: 0,
   };
+}
+
+export function emptyAgentBrain(): AgentBrainData {
+  return {
+    lessons: [],
+    history: [],
+    stats: {
+      completed: 0,
+      screenouts: 0,
+      quotaFull: 0,
+      totalRuns: 0,
+    },
+  };
+}
+
+export function normalizeDomain(raw?: string): string {
+  const s = (raw || '').trim().toLowerCase();
+  if (!s || s === 'global' || s === '*') return 'global';
+  let host = s;
+  if (s.includes('://')) {
+    try {
+      host = new URL(s).hostname.toLowerCase();
+    } catch {
+      host = s.split('/')[0];
+    }
+  } else {
+    host = s.split('/')[0].split(':')[0];
+  }
+  host = host.replace(/^www\./, '').trim();
+  return host || 'global';
 }
 
 function atomicWriteFile(targetPath: string, content: string): void {
@@ -457,6 +491,158 @@ export class DataStore {
     const nextMd = `${filtered.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
     this.updateAgentInfoMarkdown(agentId, nextMd);
     return nextMd;
+  }
+
+  // ---- Self-Learning Survey Brain ----
+
+  private brainPath(agentId: string): string {
+    return path.join(this.agentDir(agentId), 'brain.json');
+  }
+
+  getAgentBrain(agentId: string): AgentBrainData {
+    if (!this.getAgentProfile(agentId)) return emptyAgentBrain();
+    const raw = safeReadJson<Partial<AgentBrainData>>(this.brainPath(agentId));
+    if (!raw) return emptyAgentBrain();
+    return {
+      lessons: Array.isArray(raw.lessons) ? raw.lessons : [],
+      history: Array.isArray(raw.history) ? raw.history : [],
+      stats: {
+        completed: Number(raw.stats?.completed ?? 0),
+        screenouts: Number(raw.stats?.screenouts ?? 0),
+        quotaFull: Number(raw.stats?.quotaFull ?? 0),
+        totalRuns: Number(raw.stats?.totalRuns ?? 0),
+      },
+    };
+  }
+
+  private saveAgentBrain(agentId: string, brain: AgentBrainData): AgentBrainData {
+    atomicWriteJson(this.brainPath(agentId), brain);
+    return brain;
+  }
+
+  addOrReinforceLesson(
+    agentId: string,
+    input: {
+      domain: string;
+      category: LearnedLessonCategory;
+      lesson: string;
+      source: LearnedLesson['source'];
+    }
+  ): { lesson: LearnedLesson; brain: AgentBrainData } {
+    if (!this.getAgentProfile(agentId)) {
+      throw new Error(`Agent ${agentId} niet gevonden.`);
+    }
+    const domain = normalizeDomain(input.domain);
+    const cleanLesson = input.lesson.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+    if (!cleanLesson) {
+      throw new Error('Lestekst mag niet leeg zijn.');
+    }
+
+    const brain = this.getAgentBrain(agentId);
+    const norm = cleanLesson.toLowerCase();
+    const now = Date.now();
+
+    const existing = brain.lessons.find(
+      (l) =>
+        l.domain === domain &&
+        (l.lesson.toLowerCase() === norm ||
+          (input.category === 'auto_advance' && l.category === 'auto_advance'))
+    );
+
+    let savedLesson: LearnedLesson;
+    if (existing) {
+      existing.confidence = Math.min(10, (existing.confidence || 1) + 1);
+      existing.updatedAt = now;
+      if (cleanLesson.length > existing.lesson.length) {
+        existing.lesson = cleanLesson;
+      }
+      if (input.source === 'user') {
+        existing.source = 'user';
+      }
+      savedLesson = existing;
+    } else {
+      savedLesson = {
+        id: `lesson-${crypto.randomUUID().slice(0, 8)}`,
+        domain,
+        category: input.category || 'general',
+        lesson: cleanLesson,
+        confidence: 1,
+        source: input.source,
+        createdAt: now,
+        updatedAt: now,
+      };
+      brain.lessons.unshift(savedLesson);
+      if (brain.lessons.length > 60) {
+        brain.lessons.sort((a, b) => b.confidence - a.confidence || b.updatedAt - a.updatedAt);
+        brain.lessons = brain.lessons.slice(0, 60);
+      }
+    }
+
+    this.saveAgentBrain(agentId, brain);
+    return { lesson: savedLesson, brain };
+  }
+
+  deleteLesson(agentId: string, lessonId: string): AgentBrainData {
+    const brain = this.getAgentBrain(agentId);
+    brain.lessons = brain.lessons.filter((l) => l.id !== lessonId);
+    return this.saveAgentBrain(agentId, brain);
+  }
+
+  recordSurveyOutcome(
+    agentId: string,
+    record: Omit<SurveyRunRecord, 'id' | 'timestamp'>
+  ): AgentBrainData {
+    if (!this.getAgentProfile(agentId)) return emptyAgentBrain();
+    const brain = this.getAgentBrain(agentId);
+    const domain = normalizeDomain(record.domain);
+    const entry: SurveyRunRecord = {
+      id: `run-${crypto.randomUUID().slice(0, 8)}`,
+      domain,
+      title: (record.title || '').trim().slice(0, 90) || domain,
+      outcome: record.outcome,
+      stepsCount: Math.max(0, Math.round(record.stepsCount)),
+      durationMs: Math.max(0, Math.round(record.durationMs)),
+      note: record.note ? record.note.trim().slice(0, 160) : undefined,
+      timestamp: Date.now(),
+    };
+    brain.history.unshift(entry);
+    if (brain.history.length > 50) {
+      brain.history = brain.history.slice(0, 50);
+    }
+    brain.stats.totalRuns += 1;
+    if (record.outcome === 'completed') brain.stats.completed += 1;
+    else if (record.outcome === 'screenout') brain.stats.screenouts += 1;
+    else if (record.outcome === 'quota_full') brain.stats.quotaFull += 1;
+
+    return this.saveAgentBrain(agentId, brain);
+  }
+
+  getRelevantLessons(agentId: string, hostname?: string, limit = 10): LearnedLesson[] {
+    const brain = this.getAgentBrain(agentId);
+    if (brain.lessons.length === 0) return [];
+    const normHost = hostname ? normalizeDomain(hostname) : 'global';
+
+    const matchesHost = (lessonDomain: string): number => {
+      if (lessonDomain === 'global') return 1;
+      if (normHost === 'global') return 0;
+      if (lessonDomain === normHost) return 3;
+      if (normHost.endsWith(`.${lessonDomain}`) || lessonDomain.endsWith(`.${normHost}`)) {
+        return 2;
+      }
+      return 0;
+    };
+
+    return brain.lessons
+      .map((l) => ({ lesson: l, rank: matchesHost(l.domain) }))
+      .filter((item) => item.rank > 0)
+      .sort(
+        (a, b) =>
+          b.rank - a.rank ||
+          b.lesson.confidence - a.lesson.confidence ||
+          b.lesson.updatedAt - a.lesson.updatedAt
+      )
+      .slice(0, limit)
+      .map((item) => item.lesson);
   }
 
   deleteAgent(agentId: string): void {

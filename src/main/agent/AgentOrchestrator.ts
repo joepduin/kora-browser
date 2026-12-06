@@ -5,14 +5,17 @@ import type {
   AgentStatus,
   AgentStatusEvent,
   AppSettings,
+  BrainUpdatedEvent,
   ChatMessage,
   ChatMode,
   ChatSession,
   ChatStreamEvent,
   HelpRequestInfo,
+  LearnedLessonCategory,
   MemoryUpdateRecord,
   MemoryUpdatedEvent,
   ProviderConfig,
+  SurveyOutcome,
   TabInfo,
   TaskPlanState,
   TokenUsageEvent,
@@ -30,7 +33,7 @@ import {
   type OpenAIToolDefinition,
 } from '../llm/OpenAIClient';
 import { mergeTokenUsage } from '../llm/TokenBudgeter';
-import { DataStore, emptyTokenUsage } from '../storage/DataStore';
+import { DataStore, emptyTokenUsage, normalizeDomain } from '../storage/DataStore';
 import { VaultStore } from '../storage/VaultStore';
 
 export interface CdpDriverLike {
@@ -79,6 +82,7 @@ export interface CdpDriverLike {
 export interface BrowserBackend {
   ensureSession(agentId: string, startupUrl?: string): unknown;
   getCurrentUrl(agentId: string): string;
+  getActiveTabId?(agentId: string): string | null;
   listTabs(agentId: string): TabInfo[];
   openTab(agentId: string, url?: string): Promise<{ tabs: TabInfo[]; activeTabId: string | null }>;
   switchTab(agentId: string, tabId: string): { tabs: TabInfo[]; activeTabId: string | null };
@@ -93,6 +97,7 @@ export interface OrchestratorCallbacks {
   onChatStream: (ev: ChatStreamEvent) => void;
   onAgentStatus: (ev: AgentStatusEvent) => void;
   onMemoryUpdated: (ev: MemoryUpdatedEvent) => void;
+  onBrainUpdated?: (ev: BrainUpdatedEvent) => void;
   onTokenUsage: (ev: TokenUsageEvent) => void;
 }
 
@@ -101,6 +106,8 @@ interface ActiveRunControl {
   chatId: string;
   abortController: AbortController;
   status: AgentStatus;
+  startedAt?: number;
+  currentProgress?: string;
   pauseRequested: boolean;
   stopRequested: boolean;
   resumeResolver?: {
@@ -259,6 +266,37 @@ const BROWSER_TOOLS: OpenAIToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'save_survey_learning',
+      description:
+        'Sla een zelf-geleerde les over een enquête-website of patroon op (zelf-lerend geheugen), zodat toekomstige enquêtes sneller slagen en niet worden uitgesloten (bijv. auto-doorgaan, rangschikken met drag, screener-inzicht, valkuilpatroon).',
+      parameters: {
+        type: 'object',
+        properties: {
+          domain: {
+            type: 'string',
+            description: 'Domeinnaam zoals primeopinion.com of "global" voor algemene lessen.',
+          },
+          category: {
+            type: 'string',
+            enum: [
+              'auto_advance',
+              'navigation',
+              'screener',
+              'widget',
+              'consistency',
+              'trap',
+              'general',
+            ],
+          },
+          lesson: { type: 'string', description: 'Beknopte, concrete les voor de toekomst.' },
+        },
+        required: ['lesson'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'update_task_plan',
       description:
         'Werk het beknopte takenplan bij zodat bij lange opdrachten (50+ stappen) de voortgang behouden blijft.',
@@ -411,19 +449,47 @@ function userRequestedEarlyStop(userPrompt: string): boolean {
   );
 }
 
-function isSurveyCompletionPage(snap: DomSnapshot | null): boolean {
-  if (!snap) return false;
+function classifySurveyPageOutcome(snap: DomSnapshot | null): SurveyOutcome | null {
+  if (!snap) return null;
+  const url = snap.url || '';
+  const combinedText = `${snap.title} ${snap.headings.join(' ')} ${snap.textBlocks.join(' ')}`;
+
+  if (/quota(\s*vol|\s*full|\s*bereikt|\s*reached|[-_]?full)/i.test(url)) {
+    return 'quota_full';
+  }
+  if (/\/(screenout|terminate|terminated|disqualif|not[-_]?qualified)(\/|\?|#|$)/i.test(url)) {
+    return 'screenout';
+  }
   if (
-    /\/(done|complete|completed|thank[-_]?you|bedankt|finish|finished|screenout|terminate|terminated|disqualif|quota|reward|payout)(\/|\?|#|$)/i.test(
-      snap.url
+    /\/(done|complete|completed|thank[-_]?you|bedankt|finish|finished|reward|payout)(\/|\?|#|$)/i.test(
+      url
     )
   ) {
-    return true;
+    return 'completed';
   }
-  const combinedText = `${snap.title} ${snap.headings.join(' ')} ${snap.textBlocks.join(' ')}`;
-  return /\b(bedankt\s+voor|dank\s*u\s*wel|hartelijk\s*dank|thank\s*you\s*for|thanks\s*for\s*(participating|completing|your\s*time)|enqu[eê]te\s*(is\s*)?(klaar|voltooid|afgerond|be[eë]indigd)|survey\s*(is\s*)?(complete|completed|finished|ended)|vragenlijst\s*(is\s*)?(klaar|voltooid|afgerond)|punten\s*(zijn\s*)?(toegekend|bijgeschreven|verdiend)|points\s*(have\s*been\s*)?(earned|credited|awarded)|u\s*kunt\s*dit\s*venster\s*sluiten|je\s*kunt\s*dit\s*venster\s*sluiten|you\s*(may|can)\s*(now\s*)?close\s*this\s*(window|tab)|helaas\s*(voldoet|komt|past|hebt|bent)|niet\s*(geschikt|in\s*de\s*doelgroep)|screened?\s*out|disqualified|not\s*a\s*match|quota\s*(vol|full|bereikt|reached)|already\s*completed|al\s*ingevuld)\b/i.test(
-    combinedText
-  );
+
+  if (/\b(quota\s*(vol|full|bereikt|reached))\b/i.test(combinedText)) {
+    return 'quota_full';
+  }
+  if (
+    /\b(helaas\s+(voldoet|komt|past|hebt|bent)\b.*\b(niet|buiten|doelgroep|onderzoek)\b|niet\s*(geschikt|in\s*de\s*doelgroep)|screened?\s*out|disqualified|not\s*a\s*match|unfortunately\s+you\s+(do\s+not|don't)\s+qualify|already\s*completed|al\s*ingevuld)\b/i.test(
+      combinedText
+    )
+  ) {
+    return 'screenout';
+  }
+  if (
+    /\b(bedankt\s+voor|dank\s*u\s*wel|hartelijk\s*dank|thank\s*you\s*for|thanks\s*for\s*(participating|completing|your\s*time)|enqu[eê]te\s*(is\s*)?(klaar|voltooid|afgerond|be[eë]indigd)|survey\s*(is\s*)?(complete|completed|finished|ended)|vragenlijst\s*(is\s*)?(klaar|voltooid|afgerond)|punten\s*(zijn\s*)?(toegekend|bijgeschreven|verdiend)|points\s*(have\s*been\s*)?(earned|credited|awarded)|u\s*kunt\s*dit\s*venster\s*sluiten|je\s*kunt\s*dit\s*venster\s*sluiten|you\s*(may|can)\s*(now\s*)?close\s*this\s*(window|tab))\b/i.test(
+      combinedText
+    )
+  ) {
+    return 'completed';
+  }
+  return null;
+}
+
+function isSurveyCompletionPage(snap: DomSnapshot | null): boolean {
+  return classifySurveyPageOutcome(snap) !== null;
 }
 
 function isPageActiveSurveyQuestion(snap: DomSnapshot | null): boolean {
@@ -438,6 +504,10 @@ function isPageActiveSurveyQuestion(snap: DomSnapshot | null): boolean {
         (e.type === 'radio' ||
           e.type === 'checkbox' ||
           e.type === 'range' ||
+          e.role === 'slider' ||
+          e.role === 'radio' ||
+          e.role === 'checkbox' ||
+          e.draggable === true ||
           e.tag === 'select' ||
           e.tag === 'textarea')
     )
@@ -499,15 +569,21 @@ export class AgentOrchestrator {
     ctrl: ActiveRunControl,
     status: AgentStatus,
     detail?: string,
-    helpRequest?: HelpRequestInfo
+    helpRequest?: HelpRequestInfo,
+    progress?: string
   ): void {
     ctrl.status = status;
+    if (progress !== undefined) {
+      ctrl.currentProgress = progress;
+    }
     if (ctrl.agentId) {
       this.callbacks.onAgentStatus({
         agentId: ctrl.agentId,
         chatId: ctrl.chatId,
         status,
         detail,
+        progress: ctrl.currentProgress,
+        startedAt: ctrl.startedAt,
         helpRequest,
       });
     }
@@ -634,19 +710,19 @@ export class AgentOrchestrator {
         '=== BROWSER & SURVEY REGELS (ZELFSTANDIG, NAUWKEURIG EN TOKEN-ZUINIG) ===',
         '1. Los ALLES zelfstandig op en val de gebruiker NIET onnodig lastig.',
         '2. CONTROLE-, TAAL- & VALKUILVRAGEN: Lees ALTIJD eerst ALLE tekst in [HEADINGS] en [TEXT] én alle antwoordopties volledig voordat je klikt! Voer controle-/aandachtsvragen letterlijk uit (bijv. "controle vraag", "klik het cijfer twintig aan", uitgeschreven getallen zoals "twintig"=20, "selecteer Neutraal", omgekeerde schalen). Let ook scherp op taal-, kennis- en valkuilvragen (zoals "welk woord ken je", "welk woord is een echt Nederlands woord", "welk woord past niet in het rijtje", rekensommetjes, of "wat heb je de afgelopen 12 maanden gedaan" met nepwoorden/nepmerken of onmogelijke onzin-opties): kies ALTIJD het feitelijk juiste, echt bestaande en logische antwoord — klik NOOIT willekeurig en kies NOOIT nepwoorden of onzin-opties. Ontbreekt de vraagtekst? Gebruik direct inspect_page(mode="screenshot").',
-        '3. AUTO-DOORGAAN: Sommige enquêtes gaan automatisch door naar de volgende vraag zodra je een antwoord aanklikt (er staat dan geen Volgende-knop of de pagina springt vanzelf door). Staat er geen Volgende-knop, of merk je dat losse enkelvoudige vragen automatisch doorgaan? Klik dan ALLEEN het antwoord aan zonder op Volgende te klikken. Alleen wanneer er meerdere velden op één pagina staan of een Volgende/Verstuur-knop nodig is, batch je antwoorden + Volgende.',
+        '3. AUTO-DOORGAAN: Sommige enquêtes gaan automatisch door naar de volgende vraag zodra je een antwoord aanklikt (er staat dan geen Volgende-knop of de pagina springt vanzelf door). Staat er geen Volgende-knop, of staat dit bij [GELEERDE LESSEN VOOR DIT DOMEIN], klik dan ALLEEN het antwoord aan zonder op Volgende te klikken. Alleen wanneer er meerdere velden op één pagina staan of een Volgende/Verstuur-knop nodig is, batch je antwoorden + Volgende.',
         '4. VERBODEN ONTWIJK-OPTIES: Klik NOOIT op "Weet ik niet", "Anders", "Anders, namelijk...", "Overig", "Geen van bovenstaande", "Geen van deze", "Niet van toepassing", "N.v.t.", "Zeg ik liever niet", "Geen mening", "Don\'t know", "Other", "None of the above" of "Prefer not to say" — kies altijd echte inhoudelijke opties. ENIGE UITZONDERINGEN: (a) als een controle-/aandachtsvraag die optie letterlijk verplicht stelt, of (b) bij een sector-uitsluitingsvraag ("Werk jij of iemand in je huishouden bij een marktonderzoeksbureau, reclamebureau, PR-bureau of media?"), waar "Geen van bovenstaande" / "Nee" juist het enige kloppende kwalificerende antwoord is voor jouw profiel.',
         '5. REALISTISCH AANTAL BIJ MEERKEUZE: Klik bij vragen met meerdere selectievakjes (checkboxes) NOOIT alles aan, maar kies een realistisch aantal van ongeveer 2 tot 4 opties (meestal ca. 3) die logisch bij je persona passen (tenzij de vraag een exact aantal voorschrijft). Vul bij meerdere optionele tekstvakken op dezelfde manier ook ca. 2-3 korte antwoorden in in plaats van alles in te vullen.',
         '6. KORTE MENSELIJKE OPEN ANTWOORDEN: Typ bij open vragen NOOIT een heel verhaal of formeel AI-tekstje, maar gewoon 1 korte, natuurlijke zin of een paar woorden (ca. 4-15 woorden) die een echt persoon vlot zou typen (bijv. "Prima prijs-kwaliteit en snelle bezorging." of "Werkt makkelijk en overzichtelijk."), tenzij de vraag expliciet een langere uitleg vereist.',
-        '7. REALISTISCHE AANTALLEN & VOORVRAGEN (SCREENERS): Kies bij aantallen en frequenties (zoals "hoeveel paar schoenen heb je het afgelopen jaar gekocht?" of "hoe vaak koop je...") altijd een normaal, geloofwaardig consumentenantwoord (bijv. 2-4 paar schoenen of regelmatig), nooit een absurd extreem getal (50) en geen doodlopende 0 als de vraag over het hoofdonderwerp gaat. Herken voorvragen: zeg altijd "Ja"/"Akkoord" op deelname- of eerlijkheidsbeloftes, geef bij huishoudvragen aan dat je (mede)beslisser bent, kies bij "wat heb je de afgelopen 12 maanden gedaan/gekocht?" realistische relevante activiteiten die bij het onderzoek passen (zolang ze niet botsen met vaste kerngegevens als leeftijd/geslacht/woonplaats in info.md), en blijf binnen dezelfde enquête 100% consistent als een vraag opnieuw komt.',
-        '8. Let bij klikken scherp op regio en kaarttitel: geef voorkeur aan (dialog) en hoofdinhoud boven (nav)/(footer), en kies exact de juiste context (bijv. "Titel -> Start") zodat je nooit op de verkeerde knop klikt.',
-        '9. Gebruik voor echte survey-vragen eerst info.md. Ontbreekt een detail? Verzin dan ZELF een consistent, realistisch antwoord dat past bij je persona en sla blijvende feiten direct op met save_persona_fact (vraag de gebruiker hier NOOIT om hulp).',
+        '7. REALISTISCHE AANTALLEN, VOORVRAGEN & 100% CONSISTENTIE: Kies bij aantallen en frequenties altijd een normaal consumentenantwoord (bijv. 2-4 paar schoenen), nooit een absurd getal en geen doodlopende 0 bij het hoofdonderwerp. Zeg "Ja"/"Akkoord" op deelname- of eerlijkheidsbeloftes, geef aan (mede)beslisser te zijn, en controleer bij herhaalde vragen ALTIJD eerst info.md én [EERDERE ANTWOORDEN IN DEZE ENQUÊTE] zodat al je antwoorden 100% overeenkomen.',
+        '8. ALLE WIDGETS, SLEPEN, SLIDERS, IFRAMES & NIEUWE TABS: Kora ondersteunt ook cross-origin survey-iframes en alle interacties in batch_actions. Gebruik drag(element_id, to_element_id/offset_y) voor rangschik-/sorteervragen, slider(element_id, value) voor schuifregelaars (zowel range als ARIA-sliders), en let bij nieuw geopende survey-tabbladen op [NIEUW TABBLAD GEOPEND] — ga dan gewoon verder in het nieuwe tabblad.',
+        '9. ZELF LEREND: Gebruik eerst info.md + [GELEERDE LESSEN VOOR DIT DOMEIN]. Sla nieuwe blijvende persona-feiten op met save_persona_fact, en sla herbruikbare inzichten over een enquête-website of valkuilpatroon op met save_survey_learning.',
         '10. Werkt een actie niet of blijft de pagina gelijk? Probeer ZELF minimaal 5 verschillende aanpakken (bekijk [ALERTS], bekijk de genummerde SoM-screenshot, sluit popups/cookiebanners met Escape of klik op accepteren/sluiten, scroll omlaag/omhoog, gebruik click_text of click_coords).',
         '11. Gebruik inspect_page(mode="screenshot") als je visueel wilt controleren welke vraag, knop of popup er staat.',
         '12. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
         '13. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan zodra [VAULT LOGIN BESCHIKBAAR] of inlogvelden verschijnen.',
         '14. Roep request_user_help UITSLUITEND aan bij een echte zichtbare CAPTCHA, 2FA-code, betaalmuur, ontbrekend Vault-wachtwoord of pas nadat je 5 serieuze eigen pogingen hebt gedaan.',
-        '15. MAAK DE GEHELE ENQUÊTE AF — STOP NOOIT HALVERWEGE: Ga altijd zelfstandig door met elke volgende vraag/pagina totdat de gehele enquête aantoonbaar volledig is afgerond (bedank-/eindpagina, punten/beloning bijgeschreven, terug op het portaal, of duidelijke screenout/quotum vol), tenzij de gebruiker expliciet vroeg eerder te stoppen. Stuur tussendoor nooit alleen tekst zonder tool-aanroep en roep finish_task pas aan als de gehele enquête écht klaar is.'
+        '15. MAAK DE GEHELE ENQUÊTE AF — STOP NOOIT HALVERWEGE: Ga altijd zelfstandig door met elke volgende vraag/pagina totdat de gehele enquête aantoonbaar volledig is afgerond (bedank-/eindpagina, punten/beloning bijgeschreven, terug op het portaal, of duidelijke screenout/quotum vol), tenzij de gebruiker expliciet vroeg eerder te stoppen. Val je op een portaal in een screenout terwijl je opdracht was om een enquête te voltooien? Schakel terug naar het portaal-tabblad en probeer zo nodig een andere enquête. Roep finish_task pas aan als alles écht klaar is.'
       );
 
       if (creds.length > 0) {
@@ -899,6 +975,7 @@ export class AgentOrchestrator {
       chatId: params.chatId,
       abortController: new AbortController(),
       status: 'running',
+      startedAt: Date.now(),
       pauseRequested: false,
       stopRequested: false,
     };
@@ -1248,11 +1325,70 @@ export class AgentOrchestrator {
     let initialObsText = '(Leeg tabblad about:blank — gebruik navigate om een website te openen.)';
     let lastDiffNote = '';
     let recoveryHint = '';
+    let newTabNotice = '';
     let forceFullTextNext = false;
+
+    const runStartedAt = opts.ctrl.startedAt ?? Date.now();
+    const sessionAnswers: Array<{ q: string; a: string }> = [];
+    const recordedOutcomeKeys = new Set<string>();
+    let screenoutRecoveries = 0;
+    let lastAnsweredSummary = '';
+    let stepCounter = 0;
+
+    const recordSessionAnswer = (qRaw: string, aRaw: string) => {
+      const q = qRaw.replace(/\s+/g, ' ').trim().slice(0, 75);
+      const a = aRaw.replace(/\s+/g, ' ').trim().slice(0, 55);
+      if (
+        !a ||
+        a === '••••••' ||
+        /^(start|open|sluiten|close|accepteren|accept|alles accepteren|accept all|vorige|previous|terug|back|ok|inloggen|log in|sign in)$/i.test(
+          a
+        )
+      ) {
+        return;
+      }
+      const key = q.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const existingIdx = key
+        ? sessionAnswers.findIndex(
+            (item) => item.q.toLowerCase().replace(/[^a-z0-9]/g, '') === key
+          )
+        : -1;
+      if (existingIdx >= 0) {
+        sessionAnswers[existingIdx].a = a;
+      } else {
+        sessionAnswers.push({ q: q || 'Vraag', a });
+        if (sessionAnswers.length > 25) sessionAnswers.shift();
+      }
+      lastAnsweredSummary = `${q || 'Vraag'} => ${a}`;
+    };
+
+    const recordOutcomeOnce = (
+      outcome: SurveyOutcome,
+      snap: DomSnapshot | null,
+      note?: string
+    ) => {
+      const dom = normalizeDomain(snap?.url || this.browser.getCurrentUrl(agentId));
+      if (!dom || dom === 'global') return;
+      const key = `${dom}|${outcome}`;
+      if (recordedOutcomeKeys.has(key)) return;
+      recordedOutcomeKeys.add(key);
+      const brain = this.dataStore.recordSurveyOutcome(agentId, {
+        domain: dom,
+        title: snap?.title || dom,
+        outcome,
+        stepsCount: stepCounter,
+        durationMs: Math.max(0, Date.now() - runStartedAt),
+        note,
+      });
+      this.callbacks.onBrainUpdated?.({ agentId, brain });
+    };
 
     if (currentUrl !== 'about:blank') {
       const cap = await this.captureAndCheckBlockers(agentId, driver);
       prevSnapshot = cap.snapshot;
+      if (cap.snapshot.progress) {
+        this.setRunStatus(opts.ctrl, 'running', 'Pagina geanalyseerd…', undefined, cap.snapshot.progress);
+      }
       initialObsText = formatDomSnapshot(cap.snapshot, 'compact');
       if (cap.blocker) {
         const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, cap.blocker);
@@ -1269,11 +1405,38 @@ export class AgentOrchestrator {
       const vaultBlock = this.buildVaultContextBlock(agentId, prevSnapshot);
       if (vaultBlock) parts.push(vaultBlock);
 
+      const liveUrl = prevSnapshot?.url || this.browser.getCurrentUrl(agentId);
+      const liveHost = liveUrl && liveUrl !== 'about:blank' ? normalizeDomain(liveUrl) : undefined;
+      const relevantLessons = this.dataStore.getRelevantLessons(agentId, liveHost, 8);
+      if (relevantLessons.length > 0) {
+        parts.push(
+          [
+            '[GELEERDE LESSEN VOOR DIT DOMEIN]',
+            ...relevantLessons.map(
+              (l) => `- (${l.domain}/${l.category}, ×${l.confidence}) ${l.lesson}`
+            ),
+          ].join('\n')
+        );
+      }
+
+      if (sessionAnswers.length > 0) {
+        parts.push(
+          [
+            '[EERDERE ANTWOORDEN IN DEZE ENQUÊTE — BLIJF 100% CONSISTENT]',
+            ...sessionAnswers.slice(-15).map((item) => `- ${item.q} => ${item.a}`),
+          ].join('\n')
+        );
+      }
+
       const tabs = this.browser.listTabs(agentId);
       if (tabs.length > 1) {
         parts.push(
           `[TABBLADEN (${tabs.length})] ${tabs.map((t) => `${t.id}: "${t.title}" (${t.url})`).join(' | ')}`
         );
+      }
+
+      if (newTabNotice) {
+        parts.push(newTabNotice);
       }
 
       if (lastDiffNote) {
@@ -1305,6 +1468,34 @@ export class AgentOrchestrator {
       );
     };
     const allowEarlyStop = userRequestedEarlyStop(opts.userContent);
+    const handleOutcomePostCapture = (snap: DomSnapshot | null) => {
+      const pageOutcome = classifySurveyPageOutcome(snap);
+      if (!pageOutcome) return;
+      recordOutcomeOnce(pageOutcome, snap);
+      if (pageOutcome === 'screenout' && lastAnsweredSummary) {
+        const dom = normalizeDomain(snap?.url);
+        if (dom !== 'global') {
+          const { brain } = this.dataStore.addOrReinforceLesson(agentId, {
+            domain: dom,
+            category: 'screener',
+            lesson: `Screener-uitsluiting op ${dom} kort na: "${lastAnsweredSummary.slice(0, 95)}"`,
+            source: 'auto',
+          });
+          this.callbacks.onBrainUpdated?.({ agentId, brain });
+        }
+      }
+      if (
+        (pageOutcome === 'screenout' || pageOutcome === 'quota_full') &&
+        !allowEarlyStop &&
+        screenoutRecoveries < 2 &&
+        this.browser.listTabs(agentId).length > 1
+      ) {
+        screenoutRecoveries++;
+        recoveryHint =
+          '[SCREENOUT / QUOTUM VOL GEDETECTEERD] Deze enquête is gestopt, maar het portaal-tabblad staat nog open. Sluit dit tabblad met tab_manage(action="close") of wissel terug naar het portaal-tabblad om een andere enquête te starten zodat je de opdracht alsnog kunt voltooien!';
+        escalateNextTurn = true;
+      }
+    };
     let pendingScreenshot: { base64: string; detail: 'low' | 'high'; note: string } | null = null;
     let escalateNextTurn = false;
     let stuckAttempts = 0;
@@ -1312,10 +1503,10 @@ export class AgentOrchestrator {
     let prematureFinishRejects = 0;
     let lastFingerprint = prevSnapshot?.fingerprint ?? '';
     let lastUrl = prevSnapshot?.url ?? '';
-    let stepCounter = 0;
 
     for (let iter = 0; iter < MAX_AGENT_ITERATIONS; iter++) {
       if (opts.ctrl.stopRequested) break;
+      driver = this.browser.getCdpDriver(agentId);
 
       if (
         !pendingScreenshot &&
@@ -1353,6 +1544,7 @@ export class AgentOrchestrator {
       forceFullTextNext = false;
       lastDiffNote = '';
       recoveryHint = '';
+      newTabNotice = '';
 
       const messages = this.buildWindowedAgentMessages({
         staticSystem,
@@ -1465,6 +1657,7 @@ export class AgentOrchestrator {
             this.setRunStatus(opts.ctrl, 'running', note || `${actions.length} browser-acties uitvoeren…`);
             driver = this.browser.getCdpDriver(agentId);
             const urlBefore = this.browser.getCurrentUrl(agentId);
+            const activeTabBefore = this.browser.getActiveTabId?.(agentId) ?? null;
             const results: string[] = [];
             let batchHadError = false;
             let hadAnswerInteraction = false;
@@ -1479,8 +1672,11 @@ export class AgentOrchestrator {
 
               if (aIdx > 0 && hadAnswerInteraction && actionIsNext) {
                 await sleep(350);
+                const tabMid = this.browser.getActiveTabId?.(agentId) ?? null;
                 const urlMid = this.browser.getCurrentUrl(agentId);
-                let transitioned = urlMid !== urlBefore;
+                let transitioned =
+                  Boolean(tabMid && activeTabBefore && tabMid !== activeTabBefore) ||
+                  urlMid !== urlBefore;
                 if (!transitioned && driver.hasPageTransitioned) {
                   transitioned = await driver.hasPageTransitioned({
                     previousElementId: lastAnswerElId,
@@ -1490,6 +1686,17 @@ export class AgentOrchestrator {
                 }
                 if (transitioned) {
                   await this.browser.waitForLoad(agentId, undefined, 5000);
+                  const learnDomain = normalizeDomain(urlBefore);
+                  if (learnDomain !== 'global') {
+                    const { brain } = this.dataStore.addOrReinforceLesson(agentId, {
+                      domain: learnDomain,
+                      category: 'auto_advance',
+                      lesson:
+                        'Enkelvoudige vragen op dit domein gaan automatisch door na aanklikken — klik alleen het antwoord zonder Volgende in dezelfde batch.',
+                      source: 'auto',
+                    });
+                    this.callbacks.onBrainUpdated?.({ agentId, brain });
+                  }
                   results.push(
                     '(vraag ging automatisch door na antwoord, Volgende overgeslagen — klik bij losse enkelvoudige vragen in deze enquête alleen het antwoord aan)'
                   );
@@ -1499,17 +1706,41 @@ export class AgentOrchestrator {
 
               try {
                 if (actType === 'click' && elId !== undefined) {
-                  const targetLabel = prevSnapshot?.elements.find((e) => e.id === elId)?.label;
+                  const targetEl = prevSnapshot?.elements.find((e) => e.id === elId);
                   await driver.clickElement(elId, opts.profile.speedMode);
                   results.push(
-                    targetLabel ? `click[${elId}] ("${targetLabel.slice(0, 32)}") ok` : `click[${elId}] ok`
+                    targetEl?.label
+                      ? `click[${elId}] ("${targetEl.label.slice(0, 32)}") ok`
+                      : `click[${elId}] ok`
                   );
+                  if (
+                    !actionIsNext &&
+                    targetEl &&
+                    targetEl.region !== 'nav' &&
+                    targetEl.region !== 'header' &&
+                    targetEl.region !== 'footer' &&
+                    targetEl.type !== 'password'
+                  ) {
+                    const q =
+                      targetEl.questionContext ||
+                      prevSnapshot?.headings[0] ||
+                      extractPromptSnippet(prevSnapshot, elId) ||
+                      'Keuze';
+                    recordSessionAnswer(q, targetEl.label);
+                  }
                 } else if (actType === 'click_text' && driver.clickByText) {
                   const clickedLabel = await driver.clickByText(
                     String(act.text ?? act.value ?? ''),
                     opts.profile.speedMode
                   );
                   results.push(`click_text("${clickedLabel}") ok`);
+                  if (!actionIsNext) {
+                    const q =
+                      prevSnapshot?.headings[0] ||
+                      extractPromptSnippet(prevSnapshot) ||
+                      'Keuze';
+                    recordSessionAnswer(q, clickedLabel);
+                  }
                 } else if (
                   actType === 'click_coords' &&
                   driver.clickCoords &&
@@ -1519,26 +1750,52 @@ export class AgentOrchestrator {
                   await driver.clickCoords(act.x, act.y, opts.profile.speedMode);
                   results.push(`click_coords(${act.x},${act.y}) ok`);
                 } else if (actType === 'type' && elId !== undefined) {
-                  await driver.typeElement(elId, String(act.text ?? act.value ?? ''), {
+                  const txt = String(act.text ?? act.value ?? '');
+                  const targetEl = prevSnapshot?.elements.find((e) => e.id === elId);
+                  await driver.typeElement(elId, txt, {
                     clear: act.clear !== false,
                     pressEnter: Boolean(act.press_enter),
                     speedMode: opts.profile.speedMode,
                   });
                   results.push(`type[${elId}] ok`);
+                  if (targetEl?.type !== 'password') {
+                    recordSessionAnswer(
+                      targetEl?.questionContext || targetEl?.label || 'Invoer',
+                      txt
+                    );
+                  }
                 } else if (actType === 'select' && elId !== undefined) {
+                  const targetEl = prevSnapshot?.elements.find((e) => e.id === elId);
                   const chosen = await driver.selectOption(
                     elId,
                     String(act.value ?? act.text ?? ''),
                     opts.profile.speedMode
                   );
                   results.push(`select[${elId}]="${chosen}"`);
+                  recordSessionAnswer(
+                    targetEl?.questionContext || targetEl?.label || 'Dropdown',
+                    chosen
+                  );
                 } else if (actType === 'check' && elId !== undefined) {
-                  await driver.setChecked(elId, act.checked !== false, opts.profile.speedMode);
-                  results.push(`check[${elId}]=${act.checked !== false}`);
+                  const desired = act.checked !== false;
+                  const targetEl = prevSnapshot?.elements.find((e) => e.id === elId);
+                  await driver.setChecked(elId, desired, opts.profile.speedMode);
+                  results.push(`check[${elId}]=${desired}`);
+                  if (desired && targetEl) {
+                    recordSessionAnswer(
+                      targetEl.questionContext || prevSnapshot?.headings[0] || 'Optie',
+                      targetEl.label
+                    );
+                  }
                 } else if (actType === 'slider' && elId !== undefined) {
                   const num = Number(act.value ?? 0);
+                  const targetEl = prevSnapshot?.elements.find((e) => e.id === elId);
                   await driver.setSliderValue(elId, num, opts.profile.speedMode);
                   results.push(`slider[${elId}]=${num}`);
+                  recordSessionAnswer(
+                    targetEl?.questionContext || targetEl?.label || 'Schaal',
+                    String(num)
+                  );
                 } else if (actType === 'drag' && elId !== undefined) {
                   await driver.dragAndDrop(
                     elId,
@@ -1599,7 +1856,22 @@ export class AgentOrchestrator {
                 }
               }
 
-              await sleep(70);
+              const pacingMs =
+                opts.profile.speedMode === 'natural'
+                  ? 180 + Math.floor(Math.random() * 220)
+                  : 70;
+              await sleep(pacingMs);
+
+              const activeTabNow = this.browser.getActiveTabId?.(agentId) ?? null;
+              if (activeTabNow && activeTabBefore && activeTabNow !== activeTabBefore) {
+                await this.browser.waitForLoad(agentId, undefined, 7000);
+                driver = this.browser.getCdpDriver(agentId);
+                newTabNotice =
+                  '[NIEUW TABBLAD GEOPEND] De actie opende een nieuw tabblad; Kora is automatisch naar dat nieuwe survey-tabblad overgeschakeld.';
+                results.push('(nieuw tabblad geopend en geactiveerd, resterende acties overgeslagen)');
+                break;
+              }
+
               const urlNow = this.browser.getCurrentUrl(agentId);
               if (urlNow !== urlBefore) {
                 await this.browser.waitForLoad(agentId, undefined, 5000);
@@ -1611,6 +1883,7 @@ export class AgentOrchestrator {
             await sleep(350);
             await this.browser.waitForLoad(agentId, undefined, 4000);
             await sleep(150);
+            driver = this.browser.getCdpDriver(agentId);
             const cap = await this.captureAndCheckBlockers(agentId, driver);
             const diff = computeSnapshotDiff(prevSnapshot, cap.snapshot);
             prevSnapshot = cap.snapshot;
@@ -1618,6 +1891,8 @@ export class AgentOrchestrator {
             if (batchHadError) stepOk = false;
             stepSummary = note || `${results.length} acties (${results.slice(0, 3).join(', ')})`;
             toolOutput = `Acties: ${results.join('; ')}`;
+            this.setRunStatus(opts.ctrl, 'running', stepSummary, undefined, cap.snapshot.progress ?? '');
+            handleOutcomePostCapture(cap.snapshot);
 
             if (cap.blocker) {
               const userNote = await this.pauseForUserHelp(
@@ -1647,6 +1922,8 @@ export class AgentOrchestrator {
             prematureFinishRejects = 0;
             stepSummary = `Open ${landed}`;
             toolOutput = `Genavigeerd naar ${landed}.`;
+            this.setRunStatus(opts.ctrl, 'running', stepSummary, undefined, cap.snapshot.progress ?? '');
+            handleOutcomePostCapture(cap.snapshot);
 
             if (cap.blocker) {
               const userNote = await this.pauseForUserHelp(
@@ -1656,6 +1933,7 @@ export class AgentOrchestrator {
                 cap.blocker
               );
               stuckAttempts = 0;
+              driver = this.browser.getCdpDriver(agentId);
               const after = await driver.captureSnapshot();
               prevSnapshot = after;
               lastFingerprint = after.fingerprint;
@@ -1745,6 +2023,7 @@ export class AgentOrchestrator {
             if (res.submitted) {
               await sleep(100);
             }
+            driver = this.browser.getCdpDriver(agentId);
             const snap = await driver.captureSnapshot();
             const diff = computeSnapshotDiff(prevSnapshot, snap);
             prevSnapshot = snap;
@@ -1770,6 +2049,34 @@ export class AgentOrchestrator {
                 ok: true,
                 saved: false,
                 note: 'Auto-save staat uit; gebruik dit feit consistent tijdens deze sessie.',
+              });
+            }
+          } else if (name === 'save_survey_learning') {
+            const liveUrl = prevSnapshot?.url || this.browser.getCurrentUrl(agentId);
+            const fallbackDomain =
+              liveUrl && liveUrl !== 'about:blank' ? normalizeDomain(liveUrl) : 'global';
+            const domain =
+              typeof args.domain === 'string' && args.domain.trim()
+                ? args.domain.trim()
+                : fallbackDomain;
+            const category = (args.category as LearnedLessonCategory) ?? 'general';
+            const lesson = String(args.lesson ?? '').trim();
+            if (!lesson) {
+              stepOk = false;
+              stepSummary = 'Lege les genegeerd';
+              toolOutput = JSON.stringify({ ok: false, error: 'lesson is verplicht.' });
+            } else {
+              const { lesson: savedLesson, brain } = this.dataStore.addOrReinforceLesson(
+                agentId,
+                { domain, category, lesson, source: 'agent' }
+              );
+              this.callbacks.onBrainUpdated?.({ agentId, brain });
+              stepSummary = `Les geleerd (${savedLesson.domain}): ${savedLesson.lesson.slice(0, 60)}`;
+              toolOutput = JSON.stringify({
+                ok: true,
+                lessonId: savedLesson.id,
+                domain: savedLesson.domain,
+                confidence: savedLesson.confidence,
               });
             }
           } else if (name === 'update_task_plan') {
@@ -1883,6 +2190,17 @@ export class AgentOrchestrator {
                 'STOPPEN GEWEIGERD: de huidige pagina bevat nog actieve enquêtevragen en/of een Volgende-knop zonder afrondings- of bedankmelding. Je mag NIET halverwege een enquête stoppen (tenzij de gebruiker dat vroeg). Ga direct verder met batch_actions totdat de gehele enquête volledig is afgerond!';
             } else {
               const summary = String(args.summary ?? 'Taak voltooid.');
+              const explicitOutcome = classifySurveyPageOutcome(prevSnapshot);
+              if (explicitOutcome) {
+                recordOutcomeOnce(explicitOutcome, prevSnapshot, summary);
+              } else if (
+                recordedOutcomeKeys.size === 0 &&
+                /\b(survey|enqu[eê]te|vragenlijst|voltooid|ingevuld|afgerond)\b/i.test(
+                  `${opts.userContent} ${summary}`
+                )
+              ) {
+                recordOutcomeOnce('completed', prevSnapshot, summary);
+              }
               opts.assistantMsg.content = summary;
               stepSummary = 'Taak afgerond';
               toolOutput = JSON.stringify({ ok: true });

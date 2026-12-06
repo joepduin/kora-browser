@@ -1,12 +1,44 @@
 import React, { useState } from 'react';
 import {
+  Brain,
   Camera,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Globe,
+  HelpCircle,
+  KeyRound,
+  Layers,
+  ListChecks,
+  MousePointerClick,
   X,
 } from 'lucide-react';
 import type { ToolStepRecord } from '../../shared/types';
+
+function renderToolIcon(toolName: string): React.ReactNode {
+  switch (toolName) {
+    case 'navigate':
+      return <Globe size={11} />;
+    case 'batch_actions':
+      return <ListChecks size={11} />;
+    case 'fill_credential':
+      return <KeyRound size={11} />;
+    case 'save_memory':
+    case 'save_survey_learning':
+      return <Brain size={11} />;
+    case 'tab_manage':
+      return <Layers size={11} />;
+    case 'capture_screenshot':
+      return <Camera size={11} />;
+    case 'ask_user':
+      return <HelpCircle size={11} />;
+    case 'finish_task':
+      return <CheckCircle2 size={11} />;
+    default:
+      return <MousePointerClick size={11} />;
+  }
+}
 
 export const StepTimeline: React.FC<{
   steps: ToolStepRecord[];
@@ -31,12 +63,18 @@ export const StepTimeline: React.FC<{
           <span className="step-count-label">
             {steps.length} {steps.length === 1 ? 'stap' : 'stappen'}
           </span>
+          {running && (
+            <span className="step-live-pill">
+              <span className="status-dot running" />
+              <span>Bezig · stap {Math.max(1, steps.length)}</span>
+            </span>
+          )}
           {!expanded && lastStep && (
             <span className="step-preview-tail">· {lastStep.summary}</span>
           )}
         </span>
         {totalTokens > 0 && (
-          <span className="step-dur">~{totalTokens.toLocaleString('nl-NL')} tok</span>
+          <span className="step-dur tabular-nums">~{totalTokens.toLocaleString('nl-NL')} tok</span>
         )}
       </button>
 
@@ -47,14 +85,20 @@ export const StepTimeline: React.FC<{
               <span className={`step-icon ${step.ok ? 'ok' : 'err'}`}>
                 {step.ok ? <Check size={11} /> : <X size={11} />}
               </span>
-              <span className="step-badge">{step.toolName}</span>
+              <span
+                className="step-badge"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              >
+                {renderToolIcon(step.toolName)}
+                <span>{step.toolName}</span>
+              </span>
               {step.screenshotPreview && (
                 <Camera size={12} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} aria-label="Screenshot" />
               )}
               <span className="step-summary" title={step.summary}>
                 {step.summary}
               </span>
-              <span className="step-dur">{step.durationMs}ms</span>
+              <span className="step-dur tabular-nums">{step.durationMs}ms</span>
             </div>
           ))}
         </div>

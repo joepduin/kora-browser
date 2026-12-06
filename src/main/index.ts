@@ -7,6 +7,7 @@ import type {
   AppSettings,
   BrowserBounds,
   ChatMode,
+  LearnedLessonCategory,
   ProviderConfigInput,
   UpdaterConfigInput,
   VaultCredentialInput,
@@ -66,6 +67,7 @@ function createWindow(dataDir: string): void {
     onChatStream: (ev) => sendToRenderer(IPC.EVENT_CHAT_STREAM, ev),
     onAgentStatus: (ev) => sendToRenderer(IPC.EVENT_AGENT_STATUS, ev),
     onMemoryUpdated: (ev) => sendToRenderer(IPC.EVENT_MEMORY_UPDATED, ev),
+    onBrainUpdated: (ev) => sendToRenderer(IPC.EVENT_BRAIN_UPDATED, ev),
     onTokenUsage: (ev) => sendToRenderer(IPC.EVENT_TOKEN_USAGE, ev),
   });
 
@@ -103,6 +105,7 @@ function createWindow(dataDir: string): void {
       profile,
       infoMarkdown: dataStore.getAgentInfoMarkdown(profile.id),
       status: orchestrator?.getAgentStatus(profile.id) ?? 'idle',
+      brain: dataStore.getAgentBrain(profile.id),
     }));
   });
 
@@ -113,6 +116,7 @@ function createWindow(dataDir: string): void {
       profile,
       infoMarkdown: dataStore.getAgentInfoMarkdown(agentId),
       status: orchestrator?.getAgentStatus(agentId) ?? 'idle',
+      brain: dataStore.getAgentBrain(agentId),
     };
   });
 
@@ -123,6 +127,7 @@ function createWindow(dataDir: string): void {
       return {
         ...created,
         status: 'idle' as const,
+        brain: dataStore.getAgentBrain(created.profile.id),
       };
     }
   );
@@ -161,6 +166,37 @@ function createWindow(dataDir: string): void {
       });
       sendToRenderer(IPC.EVENT_MEMORY_UPDATED, { agentId, infoMarkdown });
       return { infoMarkdown, chat };
+    }
+  );
+
+  ipcMain.handle(IPC.AGENTS_GET_BRAIN, (_e, agentId: string) =>
+    dataStore.getAgentBrain(agentId)
+  );
+
+  ipcMain.handle(
+    IPC.AGENTS_ADD_LESSON,
+    (
+      _e,
+      agentId: string,
+      input: { domain: string; category: LearnedLessonCategory; lesson: string }
+    ) => {
+      const { brain } = dataStore.addOrReinforceLesson(agentId, {
+        domain: input.domain,
+        category: input.category,
+        lesson: input.lesson,
+        source: 'user',
+      });
+      sendToRenderer(IPC.EVENT_BRAIN_UPDATED, { agentId, brain });
+      return brain;
+    }
+  );
+
+  ipcMain.handle(
+    IPC.AGENTS_DELETE_LESSON,
+    (_e, agentId: string, lessonId: string) => {
+      const brain = dataStore.deleteLesson(agentId, lessonId);
+      sendToRenderer(IPC.EVENT_BRAIN_UPDATED, { agentId, brain });
+      return brain;
     }
   );
 

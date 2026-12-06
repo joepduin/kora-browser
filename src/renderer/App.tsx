@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AgentProfile,
+  AgentBrainData,
   AgentStatus,
   AgentWithInfo,
   AppSettings,
@@ -40,6 +41,9 @@ export default function App() {
   const [agents, setAgents] = useState<AgentWithInfo[]>([]);
   const [agentStatuses, setAgentStatuses] = useState<Record<string, AgentStatus>>({});
   const [statusDetails, setStatusDetails] = useState<Record<string, string>>({});
+  const [brainByAgent, setBrainByAgent] = useState<Record<string, AgentBrainData>>({});
+  const [agentProgressByAgent, setAgentProgressByAgent] = useState<Record<string, string | undefined>>({});
+  const [runStartedAtByAgent, setRunStartedAtByAgent] = useState<Record<string, number | undefined>>({});
 
   const [generalChats, setGeneralChats] = useState<ChatSummary[]>([]);
   const [agentChatsMap, setAgentChatsMap] = useState<Record<string, ChatSummary[]>>({});
@@ -49,7 +53,7 @@ export default function App() {
   const [activeChat, setActiveChat] = useState<ChatSession | null>(null);
 
   const [browserPaneVisible, setBrowserPaneVisible] = useState(true);
-  const [rightTab, setRightTab] = useState<'browser' | 'profile'>('browser');
+  const [rightTab, setRightTab] = useState<'browser' | 'profile' | 'brain'>('browser');
   const [browserWidthPx, setBrowserWidthPx] = useState(600);
   const [viewportBounds, setViewportBounds] = useState<BrowserBounds>({
     x: 800,
@@ -104,14 +108,17 @@ export default function App() {
     }
 
     const statusObj: Record<string, AgentStatus> = {};
+    const brainObj: Record<string, AgentBrainData> = {};
     const chatsMap: Record<string, ChatSummary[]> = {};
     await Promise.all(
       ags.map(async (ag) => {
         statusObj[ag.profile.id] = ag.status;
+        brainObj[ag.profile.id] = ag.brain ?? (await window.kora.agents.getBrain(ag.profile.id));
         chatsMap[ag.profile.id] = await window.kora.chats.list(ag.profile.id);
       })
     );
     setAgentStatuses(statusObj);
+    setBrainByAgent(brainObj);
     setAgentChatsMap(chatsMap);
 
     // Select first agent and its first chat on boot
@@ -229,6 +236,16 @@ export default function App() {
       if (ev.detail !== undefined) {
         setStatusDetails((prev) => ({ ...prev, [ev.agentId]: ev.detail! }));
       }
+      if (ev.progress !== undefined) {
+        setAgentProgressByAgent((prev) => ({ ...prev, [ev.agentId]: ev.progress }));
+      } else if (ev.status === 'idle') {
+        setAgentProgressByAgent((prev) => ({ ...prev, [ev.agentId]: undefined }));
+      }
+      if (ev.startedAt !== undefined) {
+        setRunStartedAtByAgent((prev) => ({ ...prev, [ev.agentId]: ev.startedAt }));
+      } else if (ev.status === 'idle') {
+        setRunStartedAtByAgent((prev) => ({ ...prev, [ev.agentId]: undefined }));
+      }
     });
 
     const unsubTabs = window.kora.on.tabsChanged((ev) => {
@@ -246,6 +263,10 @@ export default function App() {
       );
     });
 
+    const unsubBrain = window.kora.on.brainUpdated((ev) => {
+      setBrainByAgent((prev) => ({ ...prev, [ev.agentId]: ev.brain }));
+    });
+
     const unsubTok = window.kora.on.tokenUsage((ev) => {
       if (activeChatRef.current.chatId === ev.chatId) {
         setActiveChat((prev) =>
@@ -259,6 +280,7 @@ export default function App() {
       unsubStatus();
       unsubTabs();
       unsubMem();
+      unsubBrain();
       unsubTok();
     };
   }, []);
@@ -384,6 +406,9 @@ export default function App() {
           agentProfile={activeAgent?.profile ?? null}
           agentStatus={selectedAgentId ? agentStatuses[selectedAgentId] ?? 'idle' : 'idle'}
           statusDetail={selectedAgentId ? statusDetails[selectedAgentId] : undefined}
+          agentBrain={selectedAgentId ? (brainByAgent[selectedAgentId] ?? activeAgent?.brain) : undefined}
+          agentProgress={selectedAgentId ? agentProgressByAgent[selectedAgentId] : undefined}
+          runStartedAt={selectedAgentId ? runStartedAtByAgent[selectedAgentId] : undefined}
           providers={providers}
           defaultProviderId={settings.activeProviderId}
           defaultModel={settings.defaultModel}
@@ -392,6 +417,10 @@ export default function App() {
           onOpenProfileTab={() => {
             setBrowserPaneVisible(true);
             setRightTab('profile');
+          }}
+          onOpenBrainTab={() => {
+            setBrowserPaneVisible(true);
+            setRightTab('brain');
           }}
           onChangeMode={(mode: ChatMode) => {
             if (!activeChat) return;
@@ -454,6 +483,18 @@ export default function App() {
               onChangeRightTab={setRightTab}
               profile={activeAgent.profile}
               infoMarkdown={activeAgent.infoMarkdown}
+              brain={brainByAgent[activeAgent.profile.id] ?? activeAgent.brain}
+              onAddLesson={async (input) => {
+                const updated = await window.kora.agents.addLesson(activeAgent.profile.id, input);
+                setBrainByAgent((prev) => ({ ...prev, [activeAgent.profile.id]: updated }));
+              }}
+              onDeleteLesson={async (lessonId) => {
+                const updated = await window.kora.agents.deleteLesson(
+                  activeAgent.profile.id,
+                  lessonId
+                );
+                setBrainByAgent((prev) => ({ ...prev, [activeAgent.profile.id]: updated }));
+              }}
               providers={providers}
               canDeleteAgent={agents.length > 1}
               agentStatus={agentStatuses[activeAgent.profile.id] ?? 'idle'}
@@ -564,6 +605,9 @@ export default function App() {
           setAgents((prev) => [...prev, created]);
           setAgentChatsMap((prev) => ({ ...prev, [created.profile.id]: chats }));
           setAgentStatuses((prev) => ({ ...prev, [created.profile.id]: 'idle' }));
+          const createdBrain =
+            created.brain ?? (await window.kora.agents.getBrain(created.profile.id));
+          setBrainByAgent((prev) => ({ ...prev, [created.profile.id]: createdBrain }));
           if (chats[0]) {
             await handleSelectChat(created.profile.id, chats[0].id);
           }

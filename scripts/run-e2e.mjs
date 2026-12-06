@@ -25,7 +25,125 @@ function getFreePort() {
   });
 }
 
-async function startSurveyServer() {
+async function startCrossOriginServer() {
+  const submissions = [];
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+
+    if (req.method === 'POST' && url.pathname === '/api/cross-submit') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        submissions.push(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><html><body style="font-family:sans-serif;margin:12px;">
+      <h2>Cross-Origin Widget Survey</h2>
+      <div role="progressbar" aria-valuenow="75" aria-valuemax="100" style="padding:4px 8px;background:#e5e7eb;margin-bottom:10px;width:220px;">75%</div>
+
+      <div style="margin-bottom:12px;">
+        <div><strong>Sleep naar Top 1:</strong></div>
+        <div style="display:flex;gap:14px;margin-top:6px;">
+          <div id="drag-src" draggable="true" style="padding:8px 14px;background:#dbeafe;border:1px solid #2563eb;cursor:grab;">Prioriteit A</div>
+          <div id="drop-zone" tabindex="0" style="padding:8px 18px;background:#f3f4f6;border:2px dashed #6b7280;min-width:130px;">Top 1</div>
+        </div>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <div><strong>ARIA Score (kies 8):</strong> <span id="aria-val">2</span></div>
+        <div id="aria-slider" role="slider" tabindex="0" aria-label="Tevredenheid" aria-valuemin="0" aria-valuemax="10" aria-valuenow="2"
+             style="width:220px;height:24px;background:#d1d5db;border-radius:4px;cursor:pointer;margin-top:4px;"></div>
+      </div>
+
+      <div class="likert-matrix" aria-label="Beoordeling" style="margin-bottom:12px;">
+        <div class="likert-header" style="display:flex;gap:12px;font-weight:bold;margin-bottom:4px;">
+          <span style="min-width:80px;">Onderdeel</span><span>Slecht</span><span>Goed</span>
+        </div>
+        <div role="radiogroup" aria-label="Service" style="display:flex;gap:12px;margin:4px 0;align-items:center;">
+          <span style="min-width:80px;">Service</span>
+          <div role="radio" tabindex="0" aria-checked="false" data-row="Service" data-val="Slecht" style="padding:4px 10px;border:1px solid #888;cursor:pointer;">Slecht</div>
+          <div role="radio" tabindex="0" aria-checked="false" data-row="Service" data-val="Goed" style="padding:4px 10px;border:1px solid #888;cursor:pointer;">Goed</div>
+        </div>
+        <div role="radiogroup" aria-label="Snelheid" style="display:flex;gap:12px;margin:4px 0;align-items:center;">
+          <span style="min-width:80px;">Snelheid</span>
+          <div role="radio" tabindex="0" aria-checked="false" data-row="Snelheid" data-val="Slecht" style="padding:4px 10px;border:1px solid #888;cursor:pointer;">Slecht</div>
+          <div role="radio" tabindex="0" aria-checked="false" data-row="Snelheid" data-val="Goed" style="padding:4px 10px;border:1px solid #888;cursor:pointer;">Goed</div>
+        </div>
+      </div>
+
+      <button type="button" id="cross-submit">Verstuur iframe</button>
+
+      <script>
+        let dragged = false;
+        let ariaSlider = '2';
+        let likert = '';
+
+        const dragSrc = document.getElementById('drag-src');
+        const dropZone = document.getElementById('drop-zone');
+        dragSrc.addEventListener('dragstart', (e) => {
+          if (e.dataTransfer) e.dataTransfer.setData('text/plain', 'Prioriteit A');
+        });
+        dropZone.addEventListener('dragover', (e) => e.preventDefault());
+        dropZone.addEventListener('drop', (e) => {
+          e.preventDefault();
+          const val = e.dataTransfer ? e.dataTransfer.getData('text/plain') : '';
+          dragged = (val === 'Prioriteit A' || val === '');
+          dropZone.textContent = 'Top 1: Prioriteit A';
+        });
+
+        const sliderEl = document.getElementById('aria-slider');
+        const ariaValEl = document.getElementById('aria-val');
+        function setSlider(n) {
+          const clamped = Math.max(0, Math.min(10, Math.round(n)));
+          ariaSlider = String(clamped);
+          sliderEl.setAttribute('aria-valuenow', ariaSlider);
+          ariaValEl.textContent = ariaSlider;
+        }
+        sliderEl.addEventListener('click', (e) => {
+          const r = sliderEl.getBoundingClientRect();
+          const ratio = r.width > 0 ? (e.clientX - r.left) / r.width : 0.5;
+          setSlider(ratio * 10);
+        });
+        sliderEl.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowRight') setSlider(Number(ariaSlider) + 1);
+          if (e.key === 'ArrowLeft') setSlider(Number(ariaSlider) - 1);
+        });
+
+        document.querySelectorAll('[role="radio"]').forEach((opt) => {
+          opt.addEventListener('click', () => {
+            const row = opt.getAttribute('data-row');
+            document.querySelectorAll('[role="radio"][data-row="' + row + '"]').forEach((o) => {
+              o.setAttribute('aria-checked', 'false');
+            });
+            opt.setAttribute('aria-checked', 'true');
+            if (row === 'Service') likert = opt.getAttribute('data-val') || '';
+          });
+        });
+
+        document.getElementById('cross-submit').addEventListener('click', async () => {
+          await fetch('/api/cross-submit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ dragged, ariaSlider, likert }),
+          });
+          window.top.postMessage({ type: 'cross-done' }, '*');
+        });
+      </script>
+    </body></html>`);
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return { server, baseUrl: `http://127.0.0.1:${port}`, submissions };
+}
+
+async function startSurveyServer(crossOriginBaseUrl) {
   const submissions = [];
   const blauwSubmissions = [];
   const autoAdvanceSubmissions = [];
@@ -353,9 +471,33 @@ async function startSurveyServer() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ q1: q1Choice, q2: q2Choice, prematureNextClicks }),
             });
-            location.href = '/done';
+            location.href = '/iframe-host';
           });
         </script>
+      </body></html>`);
+      return;
+    }
+
+    if (url.pathname === '/iframe-host') {
+      res.end(`<!doctype html><html><body style="font-family:sans-serif;margin:16px;">
+        <h1>Externe Enquête</h1>
+        <iframe src="${crossOriginBaseUrl}/cross-survey" style="width:100%;height:560px;border:1px solid #cbd5e1;"></iframe>
+        <script>
+          window.addEventListener('message', (e) => {
+            if (e.data && e.data.type === 'cross-done') {
+              location.href = '/popup-launcher';
+            }
+          });
+        </script>
+      </body></html>`);
+      return;
+    }
+
+    if (url.pathname === '/popup-launcher') {
+      res.end(`<!doctype html><html><body style="font-family:sans-serif;padding:24px;">
+        <h1>Vervolg Survey</h1>
+        <p>Klik op onderstaande knop om het laatste deel in een nieuw tabblad te openen.</p>
+        <button id="open-survey-tab" type="button" onclick="window.open('/done', '_blank')">Start vervolg-enquête</button>
       </body></html>`);
       return;
     }
@@ -636,6 +778,77 @@ async function startMockOpenAIServer(surveyBaseUrl) {
             ],
           };
         } else if (step === 7) {
+          // Now on /iframe-host: verify cross-origin iframe elements, progress indicator, and Flexbox Likert matrix
+          assert.ok(
+            pageText.includes('progress 75%'),
+            `Expected progress 75% from cross-origin iframe in:\n${pageText}`
+          );
+          assert.ok(
+            pageText.includes('[MATRIX: Beoordeling]'),
+            `Expected Flexbox/ARIA Likert matrix group from cross-origin iframe in:\n${pageText}`
+          );
+          const dragSrcId = findId(/Prioriteit A/);
+          const dropZoneId = findId(/Top 1/);
+          const ariaSliderId = findId(/role=slider.*Tevredenheid|Tevredenheid/);
+          const mRow = pageText.match(/- Service:\s*\[(\d+),\s*(\d+)\]/);
+          assert.ok(mRow, `Expected Service row IDs inside Likert matrix in:\n${pageText}`);
+          const likertGoedId = Number(mRow[2]);
+          const submitId = findId(/Verstuur iframe/);
+          message = {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'a1_cross_iframe',
+                type: 'function',
+                function: {
+                  name: 'batch_actions',
+                  arguments: JSON.stringify({
+                    note: 'Cross-origin drag, ARIA slider, Flexbox Likert matrix en verzenden',
+                    actions: [
+                      { type: 'drag', element_id: dragSrcId, to_element_id: dropZoneId },
+                      { type: 'slider', element_id: ariaSliderId, value: 8 },
+                      { type: 'click', element_id: likertGoedId },
+                      { type: 'click', element_id: submitId },
+                    ],
+                  }),
+                },
+              },
+            ],
+          };
+        } else if (step === 8) {
+          // On /popup-launcher: click window.open('/done', '_blank') to test mid-batch auto-tab-switch
+          assert.ok(
+            pageText.includes('Vervolg Survey'),
+            `Expected /popup-launcher heading in:\n${pageText}`
+          );
+          const popupBtnId = findId(/Start vervolg-enqu[eê]te/);
+          message = {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'a1_popup',
+                type: 'function',
+                function: {
+                  name: 'batch_actions',
+                  arguments: JSON.stringify({
+                    note: 'Open vervolg-survey popup tabblad',
+                    actions: [{ type: 'click', element_id: popupBtnId }],
+                  }),
+                },
+              },
+            ],
+          };
+        } else if (step === 9) {
+          assert.ok(
+            allText.includes('[NIEUW TABBLAD GEOPEND]'),
+            'Expected [NIEUW TABBLAD GEOPEND] notice after popup window.open tab switch'
+          );
+          assert.ok(
+            pageText.includes('Bedankt voor het invullen!'),
+            `Expected /done page after auto-switching to popup tab, got:\n${pageText}`
+          );
           message = {
             role: 'assistant',
             content: '',
@@ -803,7 +1016,8 @@ class CdpClient {
 async function run() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kora-e2e-'));
   const cdpPort = await getFreePort();
-  const survey = await startSurveyServer();
+  const crossOrigin = await startCrossOriginServer();
+  const survey = await startSurveyServer(crossOrigin.baseUrl);
   const llm = await startMockOpenAIServer(survey.baseUrl);
 
   const electronBin = path.join(rootDir, 'node_modules/.bin/electron');
@@ -1040,9 +1254,15 @@ async function run() {
     assert.equal(survey.autoAdvanceSubmissions[0].q2, 'Wekelijks', 'Expected Q2 choice to be Wekelijks');
     assert.equal(survey.autoAdvanceSubmissions[0].prematureNextClicks, 0, 'Expected Volgende to be skipped after Q1 auto-advance');
 
-    // Verify info.md learned fact & live Donker/Licht/Auto Grok theme switching
+    assert.equal(crossOrigin.submissions.length, 1, 'Expected 1 cross-origin iframe submission');
+    assert.equal(crossOrigin.submissions[0].dragged, true, 'Expected HTML5 DataTransfer drag inside cross-origin iframe');
+    assert.equal(String(crossOrigin.submissions[0].ariaSlider), '8', 'Expected ARIA role=slider set to 8 inside cross-origin iframe');
+    assert.equal(crossOrigin.submissions[0].likert, 'Goed', 'Expected Flexbox Likert radio Goed inside cross-origin iframe');
+
+    // Verify info.md learned fact, Brain stats/lessons & live Donker/Licht/Auto Grok theme switching
     const postCheck = await cdp.eval(`(async () => {
       const a1 = await window.kora.agents.get(${JSON.stringify(setup.a1Id)});
+      const brain = await window.kora.agents.getBrain(${JSON.stringify(setup.a1Id)});
       const waitFrame = () => new Promise((r) => setTimeout(r, 120));
 
       document.querySelector('button[title="Licht thema"]')?.click();
@@ -1060,6 +1280,7 @@ async function run() {
 
       return {
         infoMarkdown: a1?.infoMarkdown || '',
+        brain,
         lightAttr,
         autoModeAttr,
         autoResolvedAttr,
@@ -1070,6 +1291,11 @@ async function run() {
     assert.ok(
       postCheck.infoMarkdown.includes('Heeft een Border Collie genaamd Bo'),
       'Expected learned fact in info.md'
+    );
+    assert.ok(postCheck.brain && postCheck.brain.stats.completed >= 1, 'Expected completed survey recorded in AgentBrainData');
+    assert.ok(
+      postCheck.brain.lessons.some((l) => l.category === 'auto_advance'),
+      'Expected auto-learned auto_advance lesson persisted in AgentBrainData'
     );
     assert.equal(postCheck.lightAttr, 'light', 'Expected Light theme button to set data-theme=light');
     assert.equal(postCheck.autoModeAttr, 'auto', 'Expected Auto theme button to set data-theme-mode=auto');
@@ -1108,12 +1334,51 @@ async function run() {
     assert.equal(ls1, 'agent1@test.nl', 'Agent 1 session should hold agent1@test.nl');
     assert.equal(ls2, 'agent2@test.nl', 'Agent 2 session should hold agent2@test.nl');
 
-    console.log('E2E PASS: Zero-leak Vault, batch_actions (radio/checkbox/select/slider/drag/textarea), auto-save info.md, multi-tab, parallel isolated agents, and CAPTCHA pause/resume all verified!');
+    // Reload renderer so App.tsx loads Agent E2E 1 & verifies Brain UI tab renders cleanly
+    await cdp.eval(`location.reload()`);
+    let brainUi = null;
+    for (let i = 0; i < 30; i++) {
+      await sleep(150);
+      try {
+        const ready = await cdp.eval(`(() => {
+          const tabs = Array.from(document.querySelectorAll('.pane-tab'));
+          const nameEl = Array.from(document.querySelectorAll('.sidebar *')).find((el) => el.children.length === 0 && el.textContent?.trim() === 'Agent E2E 1');
+          if (nameEl) nameEl.click();
+          const brainBtn = tabs.find((b) => b.textContent?.includes('Brein'));
+          if (!brainBtn) return null;
+          brainBtn.click();
+          return {
+            hasHeroGrid: Boolean(document.querySelector('.quick-card-grid')),
+          };
+        })()`);
+        if (ready) {
+          for (let k = 0; k < 25; k++) {
+            if (await cdp.eval(`Boolean(document.querySelector('.lesson-card'))`)) break;
+            await sleep(200);
+          }
+          brainUi = await cdp.eval(`(() => ({
+            hasHeroGrid: ${Boolean(ready.hasHeroGrid)},
+            hasKpi: Boolean(document.querySelector('.brain-kpi-grid')),
+            hasLessonCard: Boolean(document.querySelector('.lesson-card')),
+            hasRunRow: Boolean(document.querySelector('.run-history-row')),
+          }))()`);
+          break;
+        }
+      } catch {
+        // page still reloading
+      }
+    }
+    assert.ok(brainUi?.hasKpi, 'Expected .brain-kpi-grid after clicking Brein tab');
+    assert.ok(brainUi?.hasLessonCard, 'Expected .lesson-card rendered inside Brein dashboard');
+    assert.ok(brainUi?.hasRunRow, 'Expected .run-history-row rendered inside Brein dashboard');
+
+    console.log('E2E PASS: Zero-leak Vault, cross-origin iframe, HTML5 DataTransfer drag, ARIA slider, Flexbox Likert matrix, window.open auto-tab-switch, self-learning Brain + UI, multi-tab, parallel isolated agents, and CAPTCHA pause/resume all verified!');
   } finally {
     if (cdp) cdp.close();
     electronProc.kill('SIGTERM');
     await sleep(300);
     if (!electronProc.killed) electronProc.kill('SIGKILL');
+    crossOrigin.server.close();
     survey.server.close();
     llm.server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

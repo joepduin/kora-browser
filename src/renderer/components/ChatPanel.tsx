@@ -2,15 +2,22 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
+  Brain,
   Coins,
+  KeyRound,
+  Layers,
   PanelRightClose,
   PanelRightOpen,
   Pause,
   Play,
+  ShieldCheck,
+  Sparkles,
   Square,
+  Timer,
   UserCog,
 } from 'lucide-react';
 import type {
+  AgentBrainData,
   AgentProfile,
   AgentStatus,
   ChatMessage,
@@ -27,12 +34,16 @@ interface ChatPanelProps {
   agentProfile: AgentProfile | null;
   agentStatus: AgentStatus;
   statusDetail?: string;
+  agentBrain?: AgentBrainData;
+  agentProgress?: string;
+  runStartedAt?: number;
   providers: ProviderConfig[];
   defaultProviderId: string | null;
   defaultModel: string;
   browserPaneVisible: boolean;
   onToggleBrowserPane: () => void;
   onOpenProfileTab: () => void;
+  onOpenBrainTab?: () => void;
   onChangeMode: (mode: ChatMode) => void;
   onSendMessage: (content: string, providerId?: string, model?: string) => Promise<void>;
   onPauseAgent: () => void;
@@ -42,38 +53,94 @@ interface ChatPanelProps {
   onUndoFact: (messageId: string, factId: string) => Promise<void>;
 }
 
-const AGENT_QUICK_PROMPTS = [
+interface QuickPromptCard {
+  label: string;
+  desc: string;
+  prompt: string;
+  kind: 'survey' | 'vault' | 'tabs' | 'profile' | 'general';
+}
+
+const AGENT_QUICK_PROMPTS: QuickPromptCard[] = [
   {
     label: 'Survey invullen',
+    desc: 'Consistent invullen, controles doorzien en helemaal afronden',
+    kind: 'survey',
     prompt:
       'Open de survey-pagina, lees alle vragen goed en vul ze consequent in op basis van mijn info-bestand. Sla belangrijke nieuwe feiten direct op.',
   },
   {
     label: 'Vault inloggen',
+    desc: 'Veilig en direct aanmelden via je opgeslagen Password Vault',
+    kind: 'vault',
     prompt:
       'Log in op deze website met het bijbehorende account uit mijn Password Vault en ga daarna verder.',
   },
   {
     label: 'Tabbladen vergelijken',
+    desc: 'Meerdere pagina’s naast elkaar analyseren en samenvatten',
+    kind: 'tabs',
     prompt:
       'Open de gevraagde pagina’s in aparte tabbladen en geef mij een compact overzicht.',
   },
   {
     label: 'Over profiel',
+    desc: 'Controleer vaste persona, voorkeuren en opgeslagen feiten',
+    kind: 'profile',
     prompt: 'Vat kort samen wat jouw rol en achtergrond volgens je info-bestand is.',
   },
 ];
 
-const GENERAL_QUICK_PROMPTS = [
+const GENERAL_QUICK_PROMPTS: QuickPromptCard[] = [
   {
     label: 'Korte e-mail',
+    desc: 'Heldere, natuurlijke Nederlandse tekst zonder AI-taal',
+    kind: 'general',
     prompt: 'Schrijf een korte, vriendelijke e-mail om een afspraak te verzetten.',
   },
   {
     label: 'Checklist maken',
+    desc: 'Praktische controlelijst voor stabiele survey-runs',
+    kind: 'survey',
     prompt: 'Geef me een praktische checklist om betrouwbare online surveys te testen.',
   },
 ];
+
+function renderQuickIcon(kind: QuickPromptCard['kind']): React.ReactNode {
+  switch (kind) {
+    case 'survey':
+      return <ShieldCheck size={14} />;
+    case 'vault':
+      return <KeyRound size={14} />;
+    case 'tabs':
+      return <Layers size={14} />;
+    default:
+      return <Sparkles size={14} />;
+  }
+}
+
+function parseProgressPercent(progress?: string): number | null {
+  if (!progress) return null;
+  const pctMatch = progress.match(/(\d+(?:[.,]\d+)?)\s*%/);
+  if (pctMatch) {
+    const num = parseFloat(pctMatch[1].replace(',', '.'));
+    if (Number.isFinite(num)) return Math.max(0, Math.min(100, num));
+  }
+  const fracMatch = progress.match(/(\d+)\s*(?:\/|van)\s*(\d+)/i);
+  if (fracMatch) {
+    const cur = parseInt(fracMatch[1], 10);
+    const total = parseInt(fracMatch[2], 10);
+    if (total > 0) return Math.max(0, Math.min(100, (cur / total) * 100));
+  }
+  return null;
+}
+
+function formatElapsedMmSs(startedAt: number | undefined, nowMs: number): string {
+  if (!startedAt) return '00:00';
+  const sec = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
 
 const KoraHeroMark: React.FC = () => (
   <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -94,12 +161,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   agentProfile,
   agentStatus,
   statusDetail,
+  agentBrain,
+  agentProgress,
+  runStartedAt,
   providers,
   defaultProviderId,
   defaultModel,
   browserPaneVisible,
   onToggleBrowserPane,
   onOpenProfileTab,
+  onOpenBrainTab,
   onChangeMode,
   onSendMessage,
   onPauseAgent,
@@ -112,11 +183,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const [resumeNote, setResumeNote] = useState('');
   const [showTokens, setShowTokens] = useState(false);
   const [selectedModelKey, setSelectedModelKey] = useState<string>('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const isRunning = agentStatus === 'running';
   const isWaiting = agentStatus === 'waiting_for_user' || agentStatus === 'paused';
   const isEmpty = !chat || chat.messages.length === 0;
+
+  useEffect(() => {
+    if (!isRunning || !runStartedAt) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isRunning, runStartedAt]);
 
   const modelOptions: Array<{ key: string; label: string; providerId: string; model: string }> = [];
   for (const p of providers) {
@@ -320,6 +399,21 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
           {agentProfile && (
             <>
+              {onOpenBrainTab && (
+                <button
+                  type="button"
+                  className="header-chip"
+                  onClick={onOpenBrainTab}
+                  title="Zelflerend brein & survey-lessen openen"
+                >
+                  <Brain size={13} />
+                  <span>Brein</span>
+                  {agentBrain && agentBrain.lessons.length > 0 && (
+                    <span className="pill-badge tabular-nums">{agentBrain.lessons.length}</span>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 className="header-chip"
@@ -344,6 +438,72 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         </div>
       </header>
 
+      {agentProfile && (isRunning || isWaiting) && (() => {
+        const progressPct = parseProgressPercent(agentProgress);
+        const stepCount = lastMessage?.steps?.length ?? 0;
+        return (
+          <div className="autopilot-hud">
+            <div className="autopilot-hud-main">
+              <div className="autopilot-hud-status">
+                <span className={`status-dot ${agentStatus}`} />
+                <span className="autopilot-hud-text">
+                  {statusDetail || (isRunning ? 'Autopilot actief…' : 'Wacht op gebruiker')}
+                </span>
+              </div>
+              <div className="autopilot-hud-metrics">
+                {agentProgress && <span className="hud-pill">{agentProgress}</span>}
+                <span className="hud-pill">
+                  <Layers size={11} />
+                  <span>{stepCount} {stepCount === 1 ? 'stap' : 'stappen'}</span>
+                </span>
+                {runStartedAt && (
+                  <span className="hud-pill">
+                    <Timer size={11} />
+                    <span>{formatElapsedMmSs(runStartedAt, nowMs)}</span>
+                  </span>
+                )}
+                {isRunning ? (
+                  <button
+                    type="button"
+                    className="header-chip"
+                    onClick={onPauseAgent}
+                    title="Pauzeren / overnemen"
+                  >
+                    <Pause size={12} />
+                    <span>Overnemen</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="header-chip active"
+                    onClick={() => onResumeAgent()}
+                    title="Hervat autopilot"
+                  >
+                    <Play size={12} />
+                    <span>Hervat</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="header-chip"
+                  onClick={onStopAgent}
+                  title="Huidige taak stoppen"
+                >
+                  <Square size={11} />
+                  <span>Stop</span>
+                </button>
+              </div>
+            </div>
+            <div className="hud-progress-track">
+              <div
+                className={`hud-progress-fill ${progressPct === null && isRunning ? 'indeterminate' : ''}`}
+                style={progressPct !== null ? { width: `${progressPct}%` } : undefined}
+              />
+            </div>
+          </div>
+        );
+      })()}
+
       {isEmpty ? (
         <div className="chat-hero-center">
           <div className="hero-header">
@@ -364,15 +524,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
           {renderComposer(true)}
 
-          <div className="quick-pills">
+          <div className="quick-card-grid">
             {(agentProfile ? AGENT_QUICK_PROMPTS : GENERAL_QUICK_PROMPTS).map((qp) => (
               <button
                 key={qp.label}
                 type="button"
-                className="quick-pill"
+                className="quick-card"
                 onClick={() => setInput(qp.prompt)}
               >
-                {qp.label}
+                <div className="quick-card-head">
+                  {renderQuickIcon(qp.kind)}
+                  <span>{qp.label}</span>
+                </div>
+                <span className="quick-card-desc">{qp.desc}</span>
               </button>
             ))}
           </div>

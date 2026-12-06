@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeSnapshotDiff,
   formatDomSnapshot,
+  mergeCrossOriginFrameSnapshots,
   type DomSnapshot,
 } from '../src/main/browser/DomDistiller';
 
@@ -222,5 +223,87 @@ describe('DomDistiller', () => {
     const text = formatDomSnapshot(snap, 'compact');
     expect(text).toContain('Tekstblok nummer 10');
     expect(text).toContain('Tekstblok nummer 14');
+  });
+
+  it('merges cross-origin child frame snapshots cleanly with dedupe, progress, matrixGroups, blockers, and fingerprint', () => {
+    const mainSnap = makeSnapshot({
+      url: 'https://panel.example.nl/host',
+      headings: ['Hoofdpanel'],
+      textBlocks: ['Instructie in host'],
+      progress: undefined,
+      matrixGroups: [],
+      elements: [
+        { id: 1, tag: 'button', label: 'Sluiten', rect: { x: 10, y: 10, w: 80, h: 30 } },
+      ],
+    });
+
+    const childSnap: DomSnapshot = {
+      url: 'https://iframe.surveyvendor.com/step',
+      title: 'Externe Survey',
+      viewport: { width: 800, height: 600, scrollY: 0, scrollHeight: 600 },
+      progress: '75%',
+      headings: ['Hoofdpanel', 'Beoordeling'],
+      alerts: ['Vul alle onderdelen in'],
+      textBlocks: ['Instructie in host', 'Sleep uw top keuze naar boven.'],
+      matrixGroups: [
+        {
+          title: 'Stellingen',
+          columns: ['Oneens', 'Eens'],
+          rows: [{ label: 'Kwaliteit', optionIds: [10002, 10003] }],
+        },
+      ],
+      elements: [
+        // Colliding id 1 should be skipped while unique cross-origin ids are kept
+        { id: 1, tag: 'div', label: 'Duplicate id', rect: { x: 0, y: 0, w: 10, h: 10 } },
+        {
+          id: 10001,
+          tag: 'div',
+          role: 'slider',
+          label: 'Tevredenheid',
+          value: '6',
+          min: '0',
+          max: '10',
+          rect: { x: 150, y: 240, w: 220, h: 24 },
+        },
+        {
+          id: 10002,
+          tag: 'div',
+          role: 'radio',
+          label: 'Oneens',
+          inMatrix: true,
+          rect: { x: 200, y: 310, w: 20, h: 20 },
+        },
+        {
+          id: 10003,
+          tag: 'div',
+          role: 'radio',
+          label: 'Eens',
+          inMatrix: true,
+          rect: { x: 260, y: 310, w: 20, h: 20 },
+        },
+      ],
+      hasLoginForm: false,
+      blockers: {
+        captchaDetected: false,
+        twoFactorDetected: false,
+        paymentFormDetected: false,
+        reasons: [],
+      },
+      fingerprint: 'child-fp',
+      capturedAt: mainSnap.capturedAt + 25,
+    };
+
+    const merged = mergeCrossOriginFrameSnapshots(mainSnap, [childSnap]);
+    expect(merged.progress).toBe('75%');
+    expect(merged.headings).toEqual(['Hoofdpanel', 'Beoordeling']);
+    expect(merged.textBlocks).toEqual(['Instructie in host', 'Sleep uw top keuze naar boven.']);
+    expect(merged.alerts).toEqual(['Vul alle onderdelen in']);
+    expect(merged.matrixGroups).toHaveLength(1);
+    expect(merged.elements.map((e) => e.id)).toEqual([1, 10001, 10002, 10003]);
+    expect(merged.fingerprint).not.toBe(mainSnap.fingerprint);
+
+    const formatted = formatDomSnapshot(merged, 'compact');
+    expect(formatted).toContain('progress 75%');
+    expect(formatted).toContain('[10001] div[role=slider] "Tevredenheid" val="6" range=0..10');
   });
 });

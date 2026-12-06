@@ -78,4 +78,108 @@ describe('DataStore', () => {
     const creds = ds.getProviderCredentials(saved.id);
     expect(creds?.apiKey).toBe(secretKey);
   });
+
+  it('persists self-learning AgentBrainData lessons, confidence reinforcement, domain ranking, and survey outcomes', () => {
+    const dir = makeTempDir();
+    const ds = new DataStore(dir, new SecretBox(dir), false);
+    const { profile } = ds.createAgent({
+      name: 'Brein Agent',
+      role: 'Survey Expert',
+      speedMode: 'fast',
+    });
+
+    // Empty initially
+    const empty = ds.getAgentBrain(profile.id);
+    expect(empty.lessons).toHaveLength(0);
+    expect(empty.stats.totalRuns).toBe(0);
+
+    // Add domain-specific lesson & reinforce near-identical lesson without duplicating
+    const first = ds.addOrReinforceLesson(profile.id, {
+      domain: 'https://panel.primeopinion.com/surveys/123',
+      category: 'screener',
+      lesson: 'Kies bij aankoopvragen geen onlogische aantallen',
+      source: 'agent',
+    });
+    expect(first.lesson.domain).toBe('panel.primeopinion.com');
+    expect(first.lesson.confidence).toBe(1);
+
+    const reinforced = ds.addOrReinforceLesson(profile.id, {
+      domain: 'panel.primeopinion.com',
+      category: 'screener',
+      lesson: 'kies bij aankoopvragen geen onlogische aantallen',
+      source: 'auto',
+    });
+    expect(reinforced.brain.lessons).toHaveLength(1);
+    expect(reinforced.lesson.id).toBe(first.lesson.id);
+    expect(reinforced.lesson.confidence).toBe(2);
+
+    // Add parent domain & global lessons to test relevance ranking
+    const parentLesson = ds.addOrReinforceLesson(profile.id, {
+      domain: 'primeopinion.com',
+      category: 'navigation',
+      lesson: 'Wacht op redirect na profielvraag',
+      source: 'agent',
+    });
+    const globalLesson = ds.addOrReinforceLesson(profile.id, {
+      domain: 'global',
+      category: 'trap',
+      lesson: 'Lees controlevragen altijd letterlijk',
+      source: 'user',
+    });
+    ds.addOrReinforceLesson(profile.id, {
+      domain: 'andere-site.nl',
+      category: 'general',
+      lesson: 'Niet relevant voor PrimeOpinion',
+      source: 'agent',
+    });
+
+    const ranked = ds.getRelevantLessons(profile.id, 'panel.primeopinion.com', 10);
+    expect(ranked.map((l) => l.domain)).toEqual([
+      'panel.primeopinion.com',
+      'primeopinion.com',
+      'global',
+    ]);
+    expect(ranked[0].id).toBe(first.lesson.id);
+    expect(ranked[1].id).toBe(parentLesson.lesson.id);
+    expect(ranked[2].id).toBe(globalLesson.lesson.id);
+
+    // Record outcomes
+    ds.recordSurveyOutcome(profile.id, {
+      domain: 'panel.primeopinion.com',
+      title: 'Consumentenonderzoek A',
+      outcome: 'completed',
+      stepsCount: 14,
+      durationMs: 42000,
+    });
+    ds.recordSurveyOutcome(profile.id, {
+      domain: 'panel.primeopinion.com',
+      title: 'Testonderzoek B',
+      outcome: 'screenout',
+      stepsCount: 3,
+      durationMs: 8000,
+    });
+    ds.recordSurveyOutcome(profile.id, {
+      domain: 'panel.primeopinion.com',
+      title: 'Testonderzoek C',
+      outcome: 'quota_full',
+      stepsCount: 5,
+      durationMs: 11000,
+    });
+
+    const afterDelete = ds.deleteLesson(profile.id, parentLesson.lesson.id);
+    expect(afterDelete.lessons.some((l) => l.id === parentLesson.lesson.id)).toBe(false);
+
+    // Reload from disk in fresh DataStore instance
+    const dsReloaded = new DataStore(dir, new SecretBox(dir), false);
+    const reloadedBrain = dsReloaded.getAgentBrain(profile.id);
+    expect(reloadedBrain.stats).toEqual({
+      completed: 1,
+      screenouts: 1,
+      quotaFull: 1,
+      totalRuns: 3,
+    });
+    expect(reloadedBrain.history).toHaveLength(3);
+    expect(reloadedBrain.history[0].outcome).toBe('quota_full');
+    expect(reloadedBrain.lessons.some((l) => l.id === first.lesson.id && l.confidence === 2)).toBe(true);
+  });
 });
