@@ -27,6 +27,7 @@ function getFreePort() {
 
 async function startSurveyServer() {
   const submissions = [];
+  const blauwSubmissions = [];
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
 
@@ -36,6 +37,18 @@ async function startSurveyServer() {
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         submissions.push(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/blauw-check') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        blauwSubmissions.push(body);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
       });
@@ -198,6 +211,73 @@ async function startSurveyServer() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(payload)
             });
+            location.href = '/blauw-check';
+          });
+        </script>
+      </body></html>`);
+      return;
+    }
+
+    if (url.pathname === '/blauw-check') {
+      res.end(`<!doctype html>
+      <html><body>
+        <div class="blauw-page" style="font-family:sans-serif;max-width:720px;margin:20px auto;">
+          <div class="blauw-header" style="display:flex;justify-content:space-between;margin-bottom:16px;">
+            <div>blauw</div>
+            <div><button type="button">A+</button> <button type="button">a-</button></div>
+          </div>
+          <div class="question-block">
+            <div class="prompt-line"><b>Hier volgt een controle vraag.</b> Wilt u het cijfer <b>twintig</b> aanklikken?</div>
+            <div class="answer-bar" data-val="1" style="cursor:pointer;padding:10px 14px;margin:8px 0;background:#ececec;">
+              <input type="radio" name="ctrl" value="1" style="display:none;" /><span>1</span>
+            </div>
+            <div class="answer-bar" data-val="10" style="cursor:pointer;padding:10px 14px;margin:8px 0;background:#ececec;">
+              <input type="radio" name="ctrl" value="10" style="display:none;" /><span>10</span>
+            </div>
+            <div class="answer-bar" data-val="20" style="cursor:pointer;padding:10px 14px;margin:8px 0;background:#ececec;">
+              <input type="radio" name="ctrl" value="20" style="display:none;" /><span>20</span>
+            </div>
+            <div class="answer-bar" data-val="30" style="cursor:pointer;padding:10px 14px;margin:8px 0;background:#ececec;">
+              <input type="radio" name="ctrl" value="30" style="display:none;" /><span>30</span>
+            </div>
+          </div>
+          <div class="extra-patterns" style="margin-top:14px;">
+            <div>Kies extra testopties:</div>
+            <div style="position:relative;">
+              <input id="off-left-a" type="radio" name="offleft" value="alpha" style="position:absolute;left:-9999px;width:16px;height:16px;" />
+              <label for="off-left-a" style="cursor:pointer;">Offleft Alpha</label>
+            </div>
+            <div>
+              <input id="bare-opt-b" type="radio" name="Q_bare" value="b" />
+              <span>Optie B</span>
+            </div>
+          </div>
+          <div style="margin-top:20px;">
+            <button type="button" id="blauw-prev">Vorige</button>
+            <button type="button" id="blauw-next">Volgende</button>
+          </div>
+          <footer style="margin-top:20px;font-size:12px;">powered by Blauw Research</footer>
+        </div>
+        <script>
+          document.querySelectorAll('.answer-bar').forEach((bar) => {
+            bar.addEventListener('click', () => {
+              document.querySelectorAll('.answer-bar').forEach((b) => b.classList.remove('selected'));
+              bar.classList.add('selected');
+              const r = bar.querySelector('input[type="radio"]');
+              if (r) r.checked = true;
+            });
+          });
+          document.getElementById('blauw-next').addEventListener('click', async () => {
+            const payload = {
+              ctrl: document.querySelector('input[name="ctrl"]:checked')?.value || '',
+              offLeft: document.querySelector('input[name="offleft"]:checked')?.value || '',
+              bare: document.querySelector('input[name="Q_bare"]:checked')?.value || '',
+            };
+            await fetch('/api/blauw-check', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
             location.href = '/done';
           });
         </script>
@@ -223,7 +303,7 @@ async function startSurveyServer() {
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
-  return { server, baseUrl: `http://127.0.0.1:${port}`, submissions };
+  return { server, baseUrl: `http://127.0.0.1:${port}`, submissions, blauwSubmissions };
 }
 
 async function startMockOpenAIServer(surveyBaseUrl) {
@@ -382,6 +462,45 @@ async function startMockOpenAIServer(surveyBaseUrl) {
             ],
           };
         } else if (step === 4) {
+          // On /blauw-check: verify universal walkTextBlocks extracted pure <div><b> prompt AND all 3 survey radio patterns
+          assert.ok(
+            pageText.includes('Hier volgt een controle vraag. Wilt u het cijfer twintig aanklikken?'),
+            `Expected Blauw control question in extracted [TEXT], got:\n${pageText}`
+          );
+          assert.ok(pageText.includes('div[radio] "1"'), 'Expected narrow custom radio tile "1"');
+          assert.ok(pageText.includes('div[radio] "10"'), 'Expected custom radio tile "10"');
+          assert.ok(pageText.includes('div[radio] "20"'), 'Expected custom radio tile "20"');
+          assert.ok(pageText.includes('div[radio] "30"'), 'Expected custom radio tile "30"');
+          assert.ok(pageText.includes('Offleft Alpha'), 'Expected off-left hidden radio <label> "Offleft Alpha"');
+          assert.ok(pageText.includes('Optie B'), 'Expected sibling-labeled bare radio "Optie B"');
+
+          const opt20Id = findId(/div\[radio\] "20"/);
+          const offLeftId = findId(/Offleft Alpha/);
+          const bareBId = findId(/Optie B/);
+          const nextBtnId = findId(/button "Volgende"/);
+          message = {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'a1_blauw',
+                type: 'function',
+                function: {
+                  name: 'batch_actions',
+                  arguments: JSON.stringify({
+                    note: 'Controlevraag twintig (20) en testopties aanklikken',
+                    actions: [
+                      { type: 'click', element_id: opt20Id },
+                      { type: 'check', element_id: offLeftId, checked: true },
+                      { type: 'check', element_id: bareBId, checked: true },
+                      { type: 'click', element_id: nextBtnId },
+                    ],
+                  }),
+                },
+              },
+            ],
+          };
+        } else if (step === 5) {
           message = {
             role: 'assistant',
             content: '',
@@ -775,6 +894,11 @@ async function run() {
     assert.equal(sub.score, '9');
     assert.equal(sub.dragged, true, 'Expected drag-and-drop ranking to succeed');
     assert.ok(sub.notes.includes('Bo'));
+
+    assert.equal(survey.blauwSubmissions.length, 1, 'Expected 1 Blauw control question submission');
+    assert.equal(survey.blauwSubmissions[0].ctrl, '20', 'Expected control question to select 20 ("twintig")');
+    assert.equal(survey.blauwSubmissions[0].offLeft, 'alpha', 'Expected off-left hidden radio label click');
+    assert.equal(survey.blauwSubmissions[0].bare, 'b', 'Expected sibling-labeled bare radio click');
 
     // Verify info.md learned fact & live Donker/Licht/Auto Grok theme switching
     const postCheck = await cdp.eval(`(async () => {

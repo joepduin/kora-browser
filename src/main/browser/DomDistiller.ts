@@ -91,8 +91,17 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
       return false;
     }
+    if (
+      style.clip === 'rect(0px, 0px, 0px, 0px)' ||
+      style.clip === 'rect(0, 0, 0, 0)' ||
+      style.clipPath === 'inset(50%)' ||
+      style.clipPath === 'inset(100%)'
+    ) {
+      return false;
+    }
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) return false;
+    if (rect.right + (win.scrollX || 0) <= 0) return false;
     if (el.getAttribute('aria-hidden') === 'true') return false;
     return true;
   }
@@ -170,6 +179,14 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     return target;
   }
 
+  function findHiddenInputInside(el) {
+    if (!el || el.tagName === 'INPUT' || !el.querySelectorAll) return null;
+    const inputs = el.querySelectorAll('input[type="radio"], input[type="checkbox"]');
+    if (inputs.length !== 1) return null;
+    if (isVisible(inputs[0])) return null;
+    return inputs[0];
+  }
+
   function hasTaggedAncestor(el) {
     let cur = el.parentElement;
     while (cur) {
@@ -216,6 +233,41 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
       if (t === 'submit' || t === 'button' || t === 'reset') {
         if (el.value) return trunc(el.value, 80);
       }
+      if (t === 'radio' || t === 'checkbox') {
+        const nextSib = el.nextElementSibling;
+        if (nextSib && !nextSib.querySelector('input,select,textarea')) {
+          const sibTxt = clean(nextSib.innerText || nextSib.textContent || '');
+          if (sibTxt && sibTxt.length <= 100) return trunc(sibTxt, 100);
+        }
+        const parent = el.parentElement;
+        if (parent && parent.querySelectorAll('input[type="radio"],input[type="checkbox"]').length <= 1) {
+          const clone = parent.cloneNode(true);
+          clone.querySelectorAll('input,select,textarea,script,style').forEach((c) => c.remove());
+          const pTxt = clean(clone.textContent || '');
+          if (pTxt && pTxt.length <= 120) return trunc(pTxt, 100);
+        }
+        const td = el.closest('td');
+        const tr = td ? td.closest('tr') : null;
+        if (td && tr) {
+          const rowInputs = tr.querySelectorAll('input[type="radio"],input[type="checkbox"]');
+          if (rowInputs.length === 1) {
+            const sibCells = Array.from(tr.querySelectorAll('th,td'))
+              .filter((c) => c !== td)
+              .map((c) => clean(c.innerText || c.textContent || ''))
+              .filter(Boolean)
+              .join(' ');
+            if (sibCells && sibCells.length <= 120) return trunc(sibCells, 100);
+          } else if (rowInputs.length >= 2) {
+            const tbl = tr.closest('table');
+            const hdrRow = tbl ? (tbl.querySelector('thead tr') || tbl.querySelector('tr')) : null;
+            const hdrCells = hdrRow ? Array.from(hdrRow.querySelectorAll('th,td')) : [];
+            const hdrCell = hdrCells[td.cellIndex];
+            const hTxt = hdrCell ? clean(hdrCell.innerText || hdrCell.textContent || '') : '';
+            if (hTxt) return trunc(hTxt, 80);
+          }
+        }
+        if (el.value && el.value.toLowerCase() !== 'on') return trunc(el.value, 80);
+      }
       if (el.placeholder) return trunc(el.placeholder, 80);
       if (el.name) return trunc(el.name, 60);
     }
@@ -241,15 +293,31 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     const fieldset = findClosestCrossShadow(el, 'fieldset');
     if (fieldset) {
       const legend = fieldset.querySelector('legend');
-      if (legend && clean(legend.innerText)) return trunc(legend.innerText, 120);
+      if (legend && clean(legend.innerText)) return trunc(legend.innerText, 140);
     }
-    const qContainer = findClosestCrossShadow(el, '[data-question], .question, .survey-question, [role="group"], [role="radiogroup"]');
+    const qContainer = findClosestCrossShadow(
+      el,
+      '[data-question], .question, .survey-question, [class*="question-container" i], [class*="question-block" i], [class*="question-wrapper" i], [class*="cf-question" i], [class*="QuestionOuter" i], [role="group"], [role="radiogroup"]'
+    );
     if (qContainer) {
       const aria = qContainer.getAttribute('aria-label');
-      if (aria) return trunc(aria, 120);
-      const heading = qContainer.querySelector('h1,h2,h3,h4,legend,.question-title,.question-text,label,p');
-      if (heading && heading !== el && !el.contains(heading) && clean(heading.innerText)) {
-        return trunc(heading.innerText, 120);
+      if (aria) return trunc(aria, 140);
+      const headingsInContainer = qContainer.querySelectorAll(
+        'h1,h2,h3,h4,h5,h6,legend,[role="heading"],[class*="question-title" i],[class*="question-text" i],[class*="questiontext" i],[class*="qtext" i],[class*="q-text" i],[class*="q-title" i],[class*="q-prompt" i],[class*="question__text" i],[class*="question__title" i],[data-question-text],p'
+      );
+      for (const h of headingsInContainer) {
+        if (
+          h === el ||
+          el.contains(h) ||
+          h.contains(el) ||
+          h.hasAttribute('data-kora-candidate') ||
+          h.hasAttribute('data-kora-id') ||
+          !isVisible(h)
+        ) {
+          continue;
+        }
+        const hTxt = clean(h.innerText || '');
+        if (hTxt) return trunc(hTxt, 140);
       }
     }
 
@@ -289,25 +357,47 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
 
   function classifyInteractive(el) {
     if (!el.matches || !isVisible(el)) return null;
-    if (el.matches(standardSelector)) return { mode: 'standard' };
+    if (el.matches(standardSelector)) {
+      return {
+        mode: 'standard',
+        hiddenInput: el.tagName !== 'INPUT' ? findHiddenInputInside(el) : null
+      };
+    }
     const hiddenInput = findHiddenLabelInput(el);
     if (hiddenInput) return { mode: 'hidden-label', hiddenInput };
 
     const tag = el.tagName;
-    if (tag === 'DIV' || tag === 'SPAN' || tag === 'LI' || tag === 'ARTICLE' || tag === 'SECTION' || tag === 'P' || tag === 'A') {
+    if (
+      tag === 'DIV' ||
+      tag === 'SPAN' ||
+      tag === 'LI' ||
+      tag === 'TD' ||
+      tag === 'LABEL' ||
+      tag === 'ARTICLE' ||
+      tag === 'SECTION' ||
+      tag === 'P' ||
+      tag === 'A'
+    ) {
       const win = getDocWin(el);
       const style = win.getComputedStyle(el);
       if (style.cursor !== 'pointer') return null;
       const r = el.getBoundingClientRect();
-      if (r.width < 16 || r.height < 16 || r.width > window.innerWidth * 0.96 || r.height > 380) {
+      if (r.width < 8 || r.height < 12 || r.width > window.innerWidth * 0.96 || r.height > 380) {
         return null;
       }
       if (hasTaggedAncestor(el)) return null;
-      if (el.querySelector('a,button,input,select,textarea,[role="button"],[role="radio"],[role="checkbox"]')) {
+      const hasVisibleInteractiveChild = Array.from(
+        el.querySelectorAll('a,button,input:not([type="hidden"]),select,textarea,[role="button"],[role="radio"],[role="checkbox"]')
+      ).some(isVisible);
+      if (hasVisibleInteractiveChild) {
         return null;
       }
       const txt = clean(el.innerText || el.getAttribute('aria-label') || '');
       if (!txt || txt.length > 140) return null;
+      const wrappedHidden = findHiddenInputInside(el);
+      if (wrappedHidden) {
+        return { mode: 'hidden-label', hiddenInput: wrappedHidden };
+      }
       return { mode: 'pointer-clickable' };
     }
     return null;
@@ -332,7 +422,8 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
       tag === 'textarea' ||
       tag === 'button' ||
       roleAttr === 'button' ||
-      kind.mode === 'hidden-label';
+      kind.mode === 'hidden-label' ||
+      Boolean(kind.hiddenInput);
     const priority =
       (region === 'dialog' ? 4 : 0) +
       (isFormOrAction ? 2 : 0) +
@@ -385,7 +476,7 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     let checked = undefined;
     let options = undefined;
 
-    if (item.kind.mode === 'hidden-label' && item.kind.hiddenInput) {
+    if (item.kind.hiddenInput) {
       type = item.kind.hiddenInput.type;
       checked = Boolean(item.kind.hiddenInput.checked);
     } else if (tag === 'input') {
@@ -411,12 +502,20 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
       }
     }
 
+    const cls = typeof node.className === 'string' ? node.className : '';
+    const hasSelectedClass =
+      item.region !== 'nav' &&
+      item.region !== 'header' &&
+      item.region !== 'footer' &&
+      /\\b(is-selected|selected|is-checked|checked|answer-selected|option-selected|active-answer)\\b/i.test(cls);
+
     const selected =
       node.getAttribute('aria-selected') === 'true' ||
       node.getAttribute('aria-pressed') === 'true' ||
       node.getAttribute('data-selected') === 'true' ||
       node.getAttribute('aria-current') === 'true' ||
       node.getAttribute('aria-current') === 'page' ||
+      hasSelectedClass ||
       undefined;
 
     const draggable =
@@ -451,10 +550,12 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     });
   }
 
-  // Detect matrix/Likert tables and group them compactly
+  // Detect matrix/Likert tables across document, shadow DOM, and same-origin iframes
   const matrixGroups = [];
-  for (const table of document.querySelectorAll('table')) {
-    if (!isVisible(table)) continue;
+  const matrixTables = new WeakSet();
+  for (const entry of allEntries) {
+    const table = entry.node;
+    if (table.tagName !== 'TABLE' || !isVisible(table)) continue;
     const rows = Array.from(table.querySelectorAll('tbody tr, tr'));
     const headerRow = table.querySelector('thead tr') || rows[0];
     const headerCells = headerRow ? Array.from(headerRow.querySelectorAll('th,td')).map((c) => trunc(c.innerText, 30)) : [];
@@ -476,6 +577,7 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
       }
     }
     if (matrixRows.length > 0) {
+      matrixTables.add(table);
       const cap = table.querySelector('caption')?.innerText || table.getAttribute('aria-label') || 'Matrix';
       matrixGroups.push({
         title: trunc(cap, 80),
@@ -485,32 +587,148 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     }
   }
 
-  // Headings
-  const headings = Array.from(document.querySelectorAll('h1,h2,h3,legend'))
-    .filter(isVisible)
-    .map((h) => trunc(h.innerText, 90))
-    .filter(Boolean)
-    .slice(0, 12);
-
-  // Alerts / errors
-  const alerts = Array.from(document.querySelectorAll('[role="alert"], .error, .alert, .invalid-feedback, [aria-invalid="true"]'))
-    .filter(isVisible)
-    .map((a) => trunc(a.innerText || a.getAttribute('aria-errormessage') || '', 120))
-    .filter(Boolean)
-    .slice(0, 8);
-
-  // Visible non-interactive prompt text blocks (for survey questions/instructions)
-  const textBlocks = [];
-  const seenText = new Set(headings);
-  for (const el of document.querySelectorAll('p, .question-text, .survey-intro, [data-question-text]')) {
-    if (!isVisible(el)) continue;
-    const t = trunc(el.innerText, 180);
-    if (t && t.length >= 4 && !seenText.has(t)) {
-      seenText.add(t);
-      textBlocks.push(t);
-      if (textBlocks.length >= 16) break;
+  // Headings across document, shadow DOM, and same-origin iframes
+  const headings = [];
+  const seenHeadings = new Set();
+  for (const entry of allEntries) {
+    const h = entry.node;
+    if (!h.matches || !h.matches('h1,h2,h3,h4,h5,h6,legend,[role="heading"]') || !isVisible(h)) continue;
+    const t = trunc(h.innerText || h.textContent || '', 200);
+    if (t && !seenHeadings.has(t)) {
+      seenHeadings.add(t);
+      headings.push(t);
+      if (headings.length >= 16) break;
     }
   }
+
+  // Alerts / errors across document, shadow DOM, and same-origin iframes
+  const alerts = [];
+  const seenAlerts = new Set();
+  for (const entry of allEntries) {
+    const a = entry.node;
+    if (
+      !a.matches ||
+      !a.matches('[role="alert"], .error, .alert, .invalid-feedback, [aria-invalid="true"], [class*="error-msg" i], [class*="validation" i]') ||
+      !isVisible(a)
+    ) {
+      continue;
+    }
+    const t = trunc(a.innerText || a.getAttribute('aria-errormessage') || '', 180);
+    if (t && !seenAlerts.has(t)) {
+      seenAlerts.add(t);
+      alerts.push(t);
+      if (alerts.length >= 8) break;
+    }
+  }
+
+  // Universal visible prompt/question text walker (catches DIV/SPAN/TD prompts in any survey engine)
+  const textBlocks = [];
+  const seenText = new Set([...headings, ...alerts]);
+  const SKIP_TEXT_TAGS = new Set([
+    'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'IFRAME',
+    'HEAD', 'META', 'LINK', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION',
+    'BUTTON', 'IMG', 'VIDEO', 'AUDIO', 'OBJECT', 'EMBED'
+  ]);
+  const BLOCK_DISPLAY = new Set([
+    'block', 'flex', 'grid', 'table', 'table-row', 'table-cell',
+    'table-caption', 'list-item', 'flow-root'
+  ]);
+  const isChrome = (el) => {
+    if (!el || !el.matches) return false;
+    if (el.matches('nav,footer,[role="navigation"],[role="contentinfo"]')) return true;
+    if (el.matches('header,[role="banner"]') && !el.closest('main,form,article,section,[role="main"],[role="dialog"]')) {
+      return true;
+    }
+    return false;
+  };
+  let segParts = [];
+  const flushSegment = () => {
+    if (segParts.length === 0) return;
+    const rawSeg = segParts.join('');
+    segParts = [];
+    const t = trunc(rawSeg, 320);
+    if (t && t.length >= 4 && !seenText.has(t) && textBlocks.length < 30) {
+      seenText.add(t);
+      textBlocks.push(t);
+    }
+  };
+  const walkTextBlocks = (node) => {
+    if (!node || textBlocks.length >= 30) return;
+    if (node.nodeType === 3) {
+      const val = node.nodeValue || '';
+      if (/\\S/.test(val)) segParts.push(val);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = node.tagName;
+    if (tag === 'BR') {
+      flushSegment();
+      return;
+    }
+    if (node.id === '__kora_cursor_root' || node.id === '__kora_som_overlay') return;
+    if (tag === 'IFRAME') {
+      if (isVisible(node)) {
+        flushSegment();
+        try {
+          const iBody = node.contentDocument && (node.contentDocument.body || node.contentDocument.documentElement);
+          if (iBody) walkTextBlocks(iBody);
+        } catch {}
+        flushSegment();
+      }
+      return;
+    }
+    if (SKIP_TEXT_TAGS.has(tag)) {
+      flushSegment();
+      return;
+    }
+    if (!isVisible(node) || isChrome(node)) return;
+    if (matrixTables.has(node)) {
+      const cap = node.querySelector(':scope > caption');
+      if (cap && isVisible(cap)) walkTextBlocks(cap);
+      flushSegment();
+      return;
+    }
+    if (tag === 'LABEL') {
+      if (node.hasAttribute('data-kora-id') || node.querySelector('[data-kora-id]')) {
+        flushSegment();
+        return;
+      }
+      const forId = node.getAttribute('for');
+      if (forId) {
+        const doc = node.ownerDocument || document;
+        const targetCtrl = doc.getElementById(forId);
+        if (targetCtrl && targetCtrl.hasAttribute && targetCtrl.hasAttribute('data-kora-id')) {
+          flushSegment();
+          return;
+        }
+      }
+    }
+    if (node.hasAttribute('data-kora-id') && !node.querySelector('[data-kora-id]')) {
+      flushSegment();
+      return;
+    }
+
+    const win = getDocWin(node);
+    const disp = win.getComputedStyle(node).display;
+    const isBlock =
+      BLOCK_DISPLAY.has(disp) ||
+      /^(P|DIV|LI|TR|TD|TH|H[1-6]|LEGEND|BLOCKQUOTE|DT|DD|FIGCAPTION|SECTION|ARTICLE|MAIN|FORM|FIELDSET)$/.test(tag);
+
+    if (isBlock) flushSegment();
+    if (node.shadowRoot) {
+      for (const ch of node.shadowRoot.childNodes) {
+        if (textBlocks.length >= 30) break;
+        walkTextBlocks(ch);
+      }
+    }
+    for (const ch of node.childNodes) {
+      if (textBlocks.length >= 30) break;
+      walkTextBlocks(ch);
+    }
+    if (isBlock) flushSegment();
+  };
+  walkTextBlocks(document.body || document.documentElement);
+  flushSegment();
 
   // Tightened Login form signal for Vault prompting (avoids footer newsletter false-positives)
   const hasPasswordInput = elements.some((e) => e.tag === 'input' && e.type === 'password');
@@ -628,13 +846,13 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     reasons.push('Betaalformulier gedetecteerd');
   }
 
-  // Full-page fingerprint including scroll, selection, and ALL elements
+  // Full-page fingerprint including scroll, selection, headings, textBlocks, and ALL elements
   const fingerprintParts = [
     location.href,
     String(Math.round(window.scrollY / 50)),
-    headings.slice(0, 6).join('|'),
+    headings.slice(0, 10).join('|'),
     alerts.join('|'),
-    textBlocks.slice(0, 8).join('|'),
+    textBlocks.slice(0, 14).join('|'),
     elements
       .map((e) => e.id + ':' + e.tag + ':' + e.label + ':' + (e.value || '') + ':' + (e.checked ?? '') + ':' + (e.selected ?? '') + ':' + (e.disabled ?? ''))
       .join(';')
@@ -789,7 +1007,7 @@ export function formatDomSnapshot(
     lines.push(`[ALERTS] ${snapshot.alerts.join(' | ')}`);
   }
 
-  const maxTextBlocks = mode === 'full_text' ? snapshot.textBlocks.length : 6;
+  const maxTextBlocks = mode === 'full_text' ? snapshot.textBlocks.length : 14;
   if (snapshot.textBlocks.length > 0 && maxTextBlocks > 0) {
     lines.push(`[TEXT] ${snapshot.textBlocks.slice(0, maxTextBlocks).join(' / ')}`);
   }
@@ -868,6 +1086,10 @@ export function computeSnapshotDiff(
     return { isDiff: false, text: formatDomSnapshot(next) };
   }
 
+  const headingsChanged = JSON.stringify(prev.headings) !== JSON.stringify(next.headings);
+  const textChanged = JSON.stringify(prev.textBlocks) !== JSON.stringify(next.textBlocks);
+  const alertsChanged = JSON.stringify(prev.alerts) !== JSON.stringify(next.alerts);
+
   const lines: string[] = [];
   lines.push(
     `[PAGE DIFF] ${next.url} | scroll ${next.viewport.scrollY}/${next.viewport.scrollHeight} (${unchanged} elementen ongewijzigd)`
@@ -877,8 +1099,16 @@ export function computeSnapshotDiff(
     lines.push(`[BLOCKER] ${next.blockers.reasons.join('; ')}`);
   }
 
-  if (JSON.stringify(prev.alerts) !== JSON.stringify(next.alerts) && next.alerts.length > 0) {
+  if (headingsChanged && next.headings.length > 0) {
+    lines.push(`[HEADINGS] ${next.headings.join(' > ')}`);
+  }
+
+  if (alertsChanged && next.alerts.length > 0) {
     lines.push(`[ALERTS] ${next.alerts.join(' | ')}`);
+  }
+
+  if (textChanged && next.textBlocks.length > 0) {
+    lines.push(`[TEXT] ${next.textBlocks.slice(0, 14).join(' / ')}`);
   }
 
   if (changed.length > 0) {
@@ -896,7 +1126,7 @@ export function computeSnapshotDiff(
   if (removed.length > 0) {
     lines.push(`[REMOVED] ${removed.map((r) => `[${r.id}] "${r.label}"`).join(', ')}`);
   }
-  if (changed.length === 0 && added.length === 0 && removed.length === 0) {
+  if (changed.length === 0 && added.length === 0 && removed.length === 0 && !headingsChanged && !textChanged && !alertsChanged) {
     lines.push('(geen DOM-wijzigingen ten opzichte van vorige stap)');
   }
 

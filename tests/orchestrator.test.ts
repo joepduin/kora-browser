@@ -944,4 +944,145 @@ describe('AgentOrchestrator', () => {
     expect(helpEvents[1].blockerType).toBe('captcha');
     expect(doneEvents[0]).toBe('Afgerond na 5 pogingen en CAPTCHA!');
   });
+
+  it('automatically attaches a one-shot SoM screenshot and escalates to strong-vision when a page has elements without readable prompt text', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const mockBrowser = makeMockBrowser();
+    mockBrowser.setPage('https://survey.local/blauw', 0);
+    const blindDriver = mockBrowser.backend.getCdpDriver('a');
+    let screenshotCalls = 0;
+    blindDriver.captureSnapshot = async (): Promise<DomSnapshot> => ({
+      url: 'https://survey.local/blauw',
+      title: 'Blauw Survey',
+      viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 900 },
+      headings: [],
+      alerts: [],
+      textBlocks: ['powered by Blauw Research'],
+      matrixGroups: [],
+      elements: [
+        { id: 1, tag: 'div', type: 'radio', label: '1', checked: false, rect: { x: 100, y: 200, w: 400, h: 40 } },
+        { id: 2, tag: 'div', type: 'radio', label: '10', checked: false, rect: { x: 100, y: 250, w: 400, h: 40 } },
+        { id: 3, tag: 'div', type: 'radio', label: '20', checked: false, rect: { x: 100, y: 300, w: 400, h: 40 } },
+        { id: 4, tag: 'div', type: 'radio', label: '30', checked: false, rect: { x: 100, y: 350, w: 400, h: 40 } },
+        { id: 5, tag: 'button', label: 'Volgende', rect: { x: 400, y: 500, w: 120, h: 40 } },
+      ],
+      blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+      hasLoginForm: false,
+      fingerprint: 'fp-blind-blauw',
+      capturedAt: Date.now(),
+    });
+    blindDriver.captureScreenshot = async () => {
+      screenshotCalls++;
+      return Buffer.from('blindscreenshot').toString('base64');
+    };
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 250, completion_tokens: 30 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'blauw_click',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Klik op 20 en Volgende',
+                        actions: [
+                          { type: 'click', element_id: 3 },
+                          { type: 'click', element_id: 5 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 200, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'blauw_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Controlevraag met screenshot beantwoord!' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock OpenAI',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'mock-key',
+      models: ['worker-mini', 'strong-vision'],
+      enabled: true,
+    });
+
+    const { profile } = dataStore.createAgent({
+      name: 'Bram Blauw',
+      providerId: prov.id,
+      workerModel: 'worker-mini',
+      dualModelEnabled: true,
+      strongProviderId: prov.id,
+      strongModel: 'strong-vision',
+      autoSaveFacts: true,
+    });
+
+    const chats = dataStore.listChats(profile.id);
+    const doneEvents: string[] = [];
+
+    const orchestrator = new AgentOrchestrator(dataStore, vaultStore, mockBrowser.backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done') doneEvents.push(ev.message?.content || '');
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chats[0].id,
+      content: 'Vul de vragenlijst in.',
+      mode: 'browser',
+    });
+
+    expect(screenshotCalls).toBe(1);
+    expect(capturedPayloads[0].model).toBe('strong-vision');
+    const firstPayloadStr = JSON.stringify(capturedPayloads[0]);
+    expect(firstPayloadStr).toContain('controle-/aandachtsvragen');
+    expect(firstPayloadStr).toContain('twintig');
+    expect(firstPayloadStr).toContain('image_url');
+    expect(firstPayloadStr).toContain(Buffer.from('blindscreenshot').toString('base64'));
+    expect(mockBrowser.batchLogs).toContain('click:3');
+    expect(mockBrowser.batchLogs).toContain('click:5');
+    expect(doneEvents[0]).toBe('Controlevraag met screenshot beantwoord!');
+  });
 });

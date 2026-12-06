@@ -603,13 +603,13 @@ export class CdpDriver {
                   else score += Math.max(-15, 25 - Math.min(40, lbl.length - needle.length));
 
                   const hasMatchingChild = Array.from(
-                    el.querySelectorAll('a,button,label,summary,[role="button"],[role="link"],[role="option"],[role="tab"],input[type="submit"],input[type="button"],div,span')
+                    el.querySelectorAll('a,button,label,li,td,summary,[role="button"],[role="link"],[role="option"],[role="tab"],[role="radio"],[role="checkbox"],input[type="submit"],input[type="button"],div,span')
                   ).some((ch) => {
                     if (ch === el || !isVisibleNode(ch)) return false;
                     const chWin = (ch.ownerDocument && ch.ownerDocument.defaultView) || window;
                     const chStyle = chWin.getComputedStyle(ch);
                     const chClickable =
-                      ch.matches('a,button,label,summary,[role="button"],[role="link"],[role="option"],[role="tab"],input[type="submit"],input[type="button"]') ||
+                      ch.matches('a,button,label,li,td,summary,[role="button"],[role="link"],[role="option"],[role="tab"],[role="radio"],[role="checkbox"],input[type="submit"],input[type="button"]') ||
                       chStyle.cursor === 'pointer';
                     if (!chClickable) return false;
                     const chLbl = clean(ch.innerText || ch.getAttribute('aria-label') || ch.value || '').toLowerCase();
@@ -623,6 +623,7 @@ export class CdpDriver {
                   else if (el.closest('nav,header,footer,[role="navigation"]')) score -= 25;
 
                   const r = el.getBoundingClientRect();
+                  if (r.height > 200 && lbl.length > needle.length * 3) score -= 40;
                   const cx = ox + r.left + r.width / 2;
                   const cy = oy + r.top + r.height / 2;
                   if (r.bottom >= 0 && r.top <= window.innerHeight && cx >= 0 && cy >= 0 && cx < window.innerWidth && cy < window.innerHeight) {
@@ -958,7 +959,12 @@ export class CdpDriver {
           if (inp && typeof inp.checked === 'boolean') return { checked: inp.checked };
         }
         const ac = el.getAttribute('aria-checked');
-        return { checked: ac === 'true' };
+        if (ac === 'true' || ac === 'false') return { checked: ac === 'true' };
+        if (['DIV', 'LI', 'TD', 'SPAN', 'ARTICLE', 'SECTION'].includes(el.tagName)) {
+          const nested = el.querySelector('input[type="radio"],input[type="checkbox"]');
+          if (nested && typeof nested.checked === 'boolean') return { checked: nested.checked };
+        }
+        return { checked: false };
       })()`,
       'getCheckedState'
     );

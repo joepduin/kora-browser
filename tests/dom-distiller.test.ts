@@ -194,4 +194,33 @@ describe('DomDistiller', () => {
     expect(text).toContain('[3] button "Accepteren" (dialog)');
     expect(text).toContain('[4] a "Privacy" (footer)');
   });
+
+  it('detects SPA question heading and textBlocks changes on identical URL in computeSnapshotDiff', () => {
+    const prev = makeSnapshot({
+      url: 'https://survey.example.nl/spa',
+      headings: ['Vraag 1'],
+      textBlocks: ['Wat is uw leeftijd?'],
+      fingerprint: 'spa-1',
+    });
+    const next = makeSnapshot({
+      url: 'https://survey.example.nl/spa',
+      headings: ['Controle vraag'],
+      textBlocks: ['Hier volgt een controle vraag. Wilt u het cijfer twintig aanklikken?'],
+      fingerprint: 'spa-2',
+    });
+
+    const diff = computeSnapshotDiff(prev, next);
+    expect(diff.isDiff).toBe(true);
+    expect(diff.text).toContain('[HEADINGS] Controle vraag');
+    expect(diff.text).toContain('Hier volgt een controle vraag. Wilt u het cijfer twintig aanklikken?');
+    expect(diff.text).not.toContain('(geen DOM-wijzigingen ten opzichte van vorige stap)');
+  });
+
+  it('preserves up to 14 text blocks in compact format so survey questions below intro copy are not truncated', () => {
+    const blocks = Array.from({ length: 14 }, (_, i) => `Tekstblok nummer ${i + 1}`);
+    const snap = makeSnapshot({ textBlocks: blocks });
+    const text = formatDomSnapshot(snap, 'compact');
+    expect(text).toContain('Tekstblok nummer 10');
+    expect(text).toContain('Tekstblok nummer 14');
+  });
 });

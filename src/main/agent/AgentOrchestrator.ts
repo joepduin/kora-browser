@@ -494,15 +494,16 @@ export class AgentOrchestrator {
         '',
         '=== BROWSER & SURVEY REGELS (ZELFSTANDIG, NAUWKEURIG EN TOKEN-ZUINIG) ===',
         '1. Los ALLES zelfstandig op en val de gebruiker NIET onnodig lastig.',
-        '2. Vul waar mogelijk alle velden op de huidige pagina én klik de knop Volgende/Verstuur in ÉÉN batch_actions-aanroep.',
-        '3. Let bij klikken scherp op regio en kaarttitel: geef voorkeur aan (dialog) en hoofdinhoud boven (nav)/(footer), en kies exact de juiste context (bijv. "Titel -> Start") zodat je nooit op de verkeerde knop klikt.',
-        '4. Gebruik voor vragen/surveys eerst info.md. Ontbreekt een detail? Verzin dan ZELF een consistent, realistisch antwoord dat past bij je persona en sla blijvende feiten direct op met save_persona_fact (vraag de gebruiker hier NOOIT om hulp).',
-        '5. Werkt een actie niet of blijft de pagina gelijk? Probeer ZELF minimaal 5 verschillende aanpakken (bekijk [ALERTS], bekijk de genummerde SoM-screenshot, sluit popups/cookiebanners met Escape of klik op accepteren/sluiten, scroll omlaag/omhoog, gebruik click_text of click_coords).',
-        '6. Gebruik inspect_page(mode="screenshot") als je visueel wilt controleren welke knop of popup er staat.',
-        '7. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
-        '8. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan zodra [VAULT LOGIN BESCHIKBAAR] of inlogvelden verschijnen.',
-        '9. Roep request_user_help UITSLUITEND aan bij een echte zichtbare CAPTCHA, 2FA-code, betaalmuur, ontbrekend Vault-wachtwoord of pas nadat je 5 serieuze eigen pogingen hebt gedaan.',
-        '10. Als je klaar bent, roep finish_task aan met een beknopte Nederlandse samenvatting.'
+        '2. Lees ALTIJD eerst ALLE tekst in [HEADINGS] en [TEXT] volledig voordat je een antwoord aanklikt! Let extra scherp op controle-/aandachtsvragen (bijv. "controle vraag", "klik het cijfer twintig aan", uitgeschreven getallen zoals "twintig"=20, "selecteer Neutraal", of omgekeerde schalen) en voer die instructie LETTERLIJK uit. Controleer altijd dat het gekozen element_id exact bij dat label hoort — klik NOOIT zomaar de eerste optie aan. Ontbreekt de vraagtekst of staat de vraag in een afbeelding? Gebruik dan direct inspect_page(mode="screenshot").',
+        '3. Vul waar mogelijk alle velden op de huidige pagina én klik de knop Volgende/Verstuur in ÉÉN batch_actions-aanroep (nadat je eerst de hele vraag en alle opties zorgvuldig hebt gecontroleerd).',
+        '4. Let bij klikken scherp op regio en kaarttitel: geef voorkeur aan (dialog) en hoofdinhoud boven (nav)/(footer), en kies exact de juiste context (bijv. "Titel -> Start") zodat je nooit op de verkeerde knop klikt.',
+        '5. Gebruik voor echte survey-vragen eerst info.md. Ontbreekt een detail? Verzin dan ZELF een consistent, realistisch antwoord dat past bij je persona en sla blijvende feiten direct op met save_persona_fact (vraag de gebruiker hier NOOIT om hulp).',
+        '6. Werkt een actie niet of blijft de pagina gelijk? Probeer ZELF minimaal 5 verschillende aanpakken (bekijk [ALERTS], bekijk de genummerde SoM-screenshot, sluit popups/cookiebanners met Escape of klik op accepteren/sluiten, scroll omlaag/omhoog, gebruik click_text of click_coords).',
+        '7. Gebruik inspect_page(mode="screenshot") als je visueel wilt controleren welke vraag, knop of popup er staat.',
+        '8. Gebruik bij lange opdrachten update_task_plan om je voortgang vast te leggen.',
+        '9. Wachtwoorden uit de Password Vault zie je nooit zelf: roep fill_credential(vault_id, ...) aan zodra [VAULT LOGIN BESCHIKBAAR] of inlogvelden verschijnen.',
+        '10. Roep request_user_help UITSLUITEND aan bij een echte zichtbare CAPTCHA, 2FA-code, betaalmuur, ontbrekend Vault-wachtwoord of pas nadat je 5 serieuze eigen pogingen hebt gedaan.',
+        '11. Als je klaar bent, roep finish_task aan met een beknopte Nederlandse samenvatting.'
       );
 
       if (creds.length > 0) {
@@ -1151,6 +1152,15 @@ export class AgentOrchestrator {
     const turns: HistoryTurn[] = [];
     const compressedDigest: string[] = [];
     const triedVaultUrls = new Set<string>();
+    const autoScreenshotFingerprints = new Set<string>();
+    const hasReadablePromptText = (snap: DomSnapshot | null): boolean => {
+      if (!snap) return true;
+      if (snap.headings.length > 0 || snap.matrixGroups.length > 0) return true;
+      if (snap.elements.some((e) => Boolean(e.questionContext))) return true;
+      return snap.textBlocks.some(
+        (t) => !/^(powered by|copyright|©|all rights reserved)/i.test(t.trim())
+      );
+    };
     let pendingScreenshot: { base64: string; detail: 'low' | 'high'; note: string } | null = null;
     let escalateNextTurn = false;
     let stuckAttempts = 0;
@@ -1160,6 +1170,27 @@ export class AgentOrchestrator {
 
     for (let iter = 0; iter < MAX_AGENT_ITERATIONS; iter++) {
       if (opts.ctrl.stopRequested) break;
+
+      if (
+        !pendingScreenshot &&
+        prevSnapshot &&
+        prevSnapshot.url !== 'about:blank' &&
+        prevSnapshot.elements.length > 0 &&
+        !hasReadablePromptText(prevSnapshot) &&
+        !autoScreenshotFingerprints.has(prevSnapshot.fingerprint)
+      ) {
+        autoScreenshotFingerprints.add(prevSnapshot.fingerprint);
+        try {
+          const b64 = await driver.captureScreenshot(true, 75);
+          pendingScreenshot = {
+            base64: b64,
+            detail: 'high',
+            note: 'Geen zichtbare vraagtekst gevonden in de DOM ([HEADINGS]/[TEXT] zijn leeg). Bekijk deze genummerde SoM-screenshot zorgvuldig om de exacte vraag of controlevraag te lezen voordat je een antwoord kiest!',
+          };
+        } catch {
+          // ignore screenshot capture failure on navigating tab
+        }
+      }
 
       const useStrong =
         opts.profile.dualModelEnabled && (Boolean(pendingScreenshot) || escalateNextTurn);
