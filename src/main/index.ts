@@ -287,8 +287,15 @@ function createWindow(dataDir: string): void {
     backupsDir,
     isPackaged: app.isPackaged,
     execPath: process.execPath,
+    portableExePath: process.env.PORTABLE_EXECUTABLE_FILE || undefined,
+    appPid: process.pid,
     onProgress: (ev) => sendToRenderer(IPC.EVENT_UPDATE_PROGRESS, ev),
-    onRequestQuit: () => app.quit(),
+    onRequestQuit: () => {
+      browserManager?.destroyAll();
+      app.quit();
+      const forceTimer = setTimeout(() => app.exit(0), 2500);
+      forceTimer.unref();
+    },
   });
 
   ipcMain.handle(IPC.UPDATER_BUILD_INFO, () => getBuildInfo());

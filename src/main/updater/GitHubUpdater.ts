@@ -22,12 +22,161 @@ interface UpdateManifest {
   installerFile: string;
   sha256: string;
   size?: number;
+  portableFile?: string;
+  portableSha256?: string;
+  portableSize?: number;
 }
 
 interface GitHubReleaseAsset {
   id: number;
   name: string;
   size: number;
+}
+
+function psSingleQuote(val: string): string {
+  return `'${val.replace(/'/g, "''")}'`;
+}
+
+export function buildWindowsUpdateScript(opts: {
+  mode: 'nsis' | 'portable';
+  appPid: number;
+  downloadedExePath: string;
+  targetExePath: string;
+  logPath: string;
+}): string {
+  const modeLit = psSingleQuote(opts.mode);
+  const downloadedLit = psSingleQuote(opts.downloadedExePath);
+  const targetLit = psSingleQuote(opts.targetExePath);
+  const logLit = psSingleQuote(opts.logPath);
+  const pidNum = Math.max(0, Math.floor(opts.appPid));
+
+  return [
+    `$ErrorActionPreference = 'Stop'`,
+    `$mode = ${modeLit}`,
+    `$appPid = ${pidNum}`,
+    `$downloadedExePath = ${downloadedLit}`,
+    `$targetExePath = ${targetLit}`,
+    `$logPath = ${logLit}`,
+    ``,
+    `$logDir = Split-Path -Parent $logPath`,
+    `if ($logDir) { New-Item -ItemType Directory -Force -Path $logDir -ErrorAction SilentlyContinue | Out-Null }`,
+    `function Write-UpdateLog([string]$msg) {`,
+    `  try {`,
+    `    Add-Content -LiteralPath $logPath -Value "$(Get-Date -Format 'o') $msg" -Encoding UTF8 -ErrorAction SilentlyContinue`,
+    `  } catch {}`,
+    `}`,
+    ``,
+    `try {`,
+    `  Write-UpdateLog "Starting Kora updater mode=$mode pid=$appPid downloaded=$downloadedExePath target=$targetExePath"`,
+    `  if ($appPid -gt 0) {`,
+    `    for ($i = 0; $i -lt 80; $i++) {`,
+    `      if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) { break }`,
+    `      Start-Sleep -Milliseconds 250`,
+    `    }`,
+    `    if (Get-Process -Id $appPid -ErrorAction SilentlyContinue) {`,
+    `      Write-UpdateLog "PID $appPid still running after 20s wait"`,
+    `    } else {`,
+    `      Write-UpdateLog "Main process PID $appPid exited cleanly"`,
+    `    }`,
+    `  }`,
+    ``,
+    `  if ($mode -eq 'nsis') {`,
+    `    $installDir = Split-Path -Parent $targetExePath`,
+    `    $exeName = [System.IO.Path]::GetFileNameWithoutExtension($targetExePath)`,
+    `    for ($j = 0; $j -lt 20; $j++) {`,
+    `      $remaining = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue | Where-Object {`,
+    `        try { $_.Path -and $_.Path.StartsWith($installDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }`,
+    `      })`,
+    `      if ($remaining.Count -eq 0) { break }`,
+    `      Start-Sleep -Milliseconds 500`,
+    `    }`,
+    `    $stillOpen = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue | Where-Object {`,
+    `      try { $_.Path -and $_.Path.StartsWith($installDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }`,
+    `    })`,
+    `    if ($stillOpen.Count -gt 0) {`,
+    `      Write-UpdateLog "Stopping $($stillOpen.Count) lingering $exeName processes in $installDir"`,
+    `      foreach ($p in $stillOpen) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }`,
+    `      Start-Sleep -Milliseconds 1000`,
+    `    }`,
+    ``,
+    `    $needsElevation = $false`,
+    `    $probePath = Join-Path $installDir ".kora-write-test-$PID"`,
+    `    try {`,
+    `      [System.IO.File]::WriteAllText($probePath, 'ok')`,
+    `      Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue`,
+    `    } catch {`,
+    `      $needsElevation = $true`,
+    `    }`,
+    ``,
+    `    $psi = New-Object System.Diagnostics.ProcessStartInfo`,
+    `    $psi.FileName = $downloadedExePath`,
+    `    $psi.Arguments = "/S --updated /D=$installDir"`,
+    `    $psi.UseShellExecute = $true`,
+    `    if ($needsElevation) { $psi.Verb = 'runas' }`,
+    `    Write-UpdateLog "Launching NSIS installer elevated=$needsElevation args=$($psi.Arguments)"`,
+    `    $proc = [System.Diagnostics.Process]::Start($psi)`,
+    `    if ($null -eq $proc) { throw 'Failed to start NSIS installer process.' }`,
+    `    $proc.WaitForExit()`,
+    `    $exitCode = $proc.ExitCode`,
+    `    Write-UpdateLog "NSIS installer exited with code $exitCode"`,
+    ``,
+    `    if ($exitCode -ne 0) {`,
+    `      Write-UpdateLog "Silent install failed (code $exitCode); launching interactive wizard"`,
+    `      Start-Process -FilePath $downloadedExePath -ArgumentList '--updated'`,
+    `      return`,
+    `    }`,
+    ``,
+    `    Remove-Item -LiteralPath $downloadedExePath -Force -ErrorAction SilentlyContinue`,
+    `    Start-Sleep -Milliseconds 500`,
+    `    $launchExe = if (Test-Path -LiteralPath $targetExePath) { $targetExePath } else { Join-Path $installDir 'Kora.exe' }`,
+    `    if (Test-Path -LiteralPath $launchExe) {`,
+    `      Write-UpdateLog "Relaunching updated app: $launchExe"`,
+    `      Start-Process -FilePath $launchExe`,
+    `    } else {`,
+    `      Write-UpdateLog "Relaunch exe missing at $launchExe"`,
+    `    }`,
+    `  } else {`,
+    `    $bakPath = "$targetExePath.bak"`,
+    `    $replaced = $false`,
+    `    $lastErr = ''`,
+    `    for ($r = 0; $r -lt 30; $r++) {`,
+    `      try {`,
+    `        if (Test-Path -LiteralPath $targetExePath) {`,
+    `          Copy-Item -LiteralPath $targetExePath -Destination $bakPath -Force`,
+    `        }`,
+    `        Copy-Item -LiteralPath $downloadedExePath -Destination $targetExePath -Force`,
+    `        $item = Get-Item -LiteralPath $targetExePath -ErrorAction Stop`,
+    `        if ($item.Length -gt 0) {`,
+    `          $replaced = $true`,
+    `          break`,
+    `        }`,
+    `      } catch {`,
+    `        $lastErr = $_.Exception.Message`,
+    `        Start-Sleep -Milliseconds 500`,
+    `      }`,
+    `    }`,
+    ``,
+    `    if ($replaced) {`,
+    `      Remove-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue`,
+    `      Remove-Item -LiteralPath $downloadedExePath -Force -ErrorAction SilentlyContinue`,
+    `      Write-UpdateLog "Portable executable replaced cleanly at $targetExePath"`,
+    `    } else {`,
+    `      if ((Test-Path -LiteralPath $bakPath) -and -not (Test-Path -LiteralPath $targetExePath)) {`,
+    `        Copy-Item -LiteralPath $bakPath -Destination $targetExePath -Force -ErrorAction SilentlyContinue`,
+    `      }`,
+    `      Write-UpdateLog "Portable replacement failed: $lastErr"`,
+    `    }`,
+    `    if (Test-Path -LiteralPath $targetExePath) {`,
+    `      Write-UpdateLog "Relaunching portable app: $targetExePath"`,
+    `      Start-Process -FilePath $targetExePath`,
+    `    }`,
+    `  }`,
+    `} catch {`,
+    `  Write-UpdateLog "Updater script error: $($_.Exception.Message)"`,
+    `} finally {`,
+    `  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue`,
+    `}`,
+  ].join('\r\n');
 }
 
 export function getBuildInfo(): BuildInfo {
@@ -84,6 +233,8 @@ export interface GitHubUpdaterOptions {
   backupsDir: string;
   isPackaged: boolean;
   execPath: string;
+  portableExePath?: string;
+  appPid?: number;
   apiBaseUrl?: string;
   onProgress?: (ev: UpdateProgressEvent) => void;
   onRequestQuit?: () => void;
@@ -95,6 +246,8 @@ export class GitHubUpdater {
   private readonly backupsDir: string;
   private readonly isPackaged: boolean;
   private readonly execPath: string;
+  private readonly portableExePath?: string;
+  private readonly appPid: number;
   private readonly apiBaseUrl: string;
   private readonly onProgress?: (ev: UpdateProgressEvent) => void;
   private readonly onRequestQuit?: () => void;
@@ -105,6 +258,8 @@ export class GitHubUpdater {
     this.backupsDir = opts.backupsDir;
     this.isPackaged = opts.isPackaged;
     this.execPath = opts.execPath;
+    this.portableExePath = opts.portableExePath;
+    this.appPid = opts.appPid ?? process.pid;
     this.apiBaseUrl = (opts.apiBaseUrl || 'https://api.github.com').replace(/\/+$/, '');
     this.onProgress = opts.onProgress;
     this.onRequestQuit = opts.onRequestQuit;
@@ -235,6 +390,7 @@ export class GitHubUpdater {
         releaseTag = relJson.tag_name;
         releaseVersion = releaseTag?.replace(/^v/, '');
         const assets = Array.isArray(relJson.assets) ? relJson.assets : [];
+        const isPortable = Boolean(this.portableExePath);
 
         const manifestAsset = assets.find((a) => a.name === 'update-manifest.json');
         if (manifestAsset) {
@@ -247,21 +403,25 @@ export class GitHubUpdater {
           const manifest = (await mRes.json()) as UpdateManifest;
           releaseCommitSha = manifest.commitSha;
           releaseVersion = manifest.version || releaseVersion;
-          installerSha256 = manifest.sha256;
-          const targetName = manifest.installerFile;
+          installerSha256 = isPortable ? manifest.portableSha256 : manifest.sha256;
+          const targetName = isPortable ? manifest.portableFile : manifest.installerFile;
           const matchedInstaller =
-            assets.find((a) => a.name === targetName) ||
-            assets.find((a) => /nsis.*\.exe$/i.test(a.name)) ||
-            assets.find((a) => /\.exe$/i.test(a.name));
+            (targetName ? assets.find((a) => a.name === targetName) : undefined) ||
+            (isPortable
+              ? assets.find((a) => /portable.*\.exe$/i.test(a.name))
+              : assets.find((a) => /nsis.*\.exe$/i.test(a.name)) ||
+                assets.find((a) => /\.exe$/i.test(a.name)));
           if (matchedInstaller) {
             installerAssetId = matchedInstaller.id;
             installerFile = matchedInstaller.name;
-            installerSize = matchedInstaller.size || manifest.size;
+            installerSize =
+              matchedInstaller.size || (isPortable ? manifest.portableSize : manifest.size);
           }
         } else {
-          const fallbackExe =
-            assets.find((a) => /nsis.*\.exe$/i.test(a.name)) ||
-            assets.find((a) => /\.exe$/i.test(a.name));
+          const fallbackExe = isPortable
+            ? assets.find((a) => /portable.*\.exe$/i.test(a.name))
+            : assets.find((a) => /nsis.*\.exe$/i.test(a.name)) ||
+              assets.find((a) => /\.exe$/i.test(a.name));
           if (fallbackExe) {
             installerAssetId = fallbackExe.id;
             installerFile = fallbackExe.name;
@@ -466,29 +626,90 @@ export class GitHubUpdater {
       const { installerPath, backupPath, sha256 } = await this.downloadUpdateToTemp();
 
       if (this.isPackaged && process.platform === 'win32') {
+        const isPortable = Boolean(this.portableExePath);
+        const targetExePath = this.portableExePath || this.execPath;
+        const logPath = path.join(this.backupsDir, 'last-update.log');
+
         this.emitProgress({
           stage: 'installing',
           percent: 100,
-          message: 'Installer starten en Kora opnieuw openen…',
+          message: isPortable
+            ? 'Portable-versie bijwerken en Kora opnieuw openen…'
+            : 'Installer starten en Kora opnieuw openen…',
           backupPath,
           installerPath,
         });
 
-        const cmd = `timeout /t 2 /nobreak >nul & "${installerPath}" /S & start "" "${this.execPath}"`;
-        const child = spawn('cmd.exe', ['/c', cmd], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
+        const scriptContent = buildWindowsUpdateScript({
+          mode: isPortable ? 'portable' : 'nsis',
+          appPid: this.appPid,
+          downloadedExePath: installerPath,
+          targetExePath,
+          logPath,
         });
+        const scriptPath = path.join(os.tmpdir(), `kora-apply-update-${Date.now()}.ps1`);
+        fs.writeFileSync(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
+
+        const winPs = path.join(
+          process.env.SystemRoot || 'C:\\Windows',
+          'System32',
+          'WindowsPowerShell',
+          'v1.0',
+          'powershell.exe'
+        );
+        const psExe = fs.existsSync(winPs) ? winPs : 'powershell.exe';
+
+        const child = spawn(
+          psExe,
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-WindowStyle',
+            'Hidden',
+            '-File',
+            scriptPath,
+          ],
+          {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+          }
+        );
+
+        try {
+          await new Promise<void>((resolve, reject) => {
+            let settled = false;
+            const finish = (err?: Error) => {
+              if (settled) return;
+              settled = true;
+              if (err) reject(err);
+              else resolve();
+            };
+            child.once('error', (err) => finish(err));
+            setTimeout(() => {
+              if (!child.pid) {
+                finish(new Error('Kon PowerShell update-runner niet starten (geen PID).'));
+              } else {
+                finish();
+              }
+            }, 150);
+          });
+        } catch (spawnErr) {
+          if (fs.existsSync(scriptPath)) fs.unlinkSync(scriptPath);
+          throw spawnErr;
+        }
+
         child.unref();
 
         setTimeout(() => {
           this.onRequestQuit?.();
-        }, 300);
+        }, 350);
 
         return {
           started: true,
-          mode: 'windows_silent_installer',
+          mode: isPortable ? 'windows_portable_replace' : 'windows_silent_installer',
           backupPath,
           installerPath,
           sha256,

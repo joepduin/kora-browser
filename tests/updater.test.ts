@@ -7,7 +7,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DataStore } from '../src/main/storage/DataStore';
 import { SecretBox } from '../src/main/storage/SecretBox';
 import { VaultStore } from '../src/main/storage/VaultStore';
-import { createDataBackup, GitHubUpdater } from '../src/main/updater/GitHubUpdater';
+import {
+  buildWindowsUpdateScript,
+  createDataBackup,
+  GitHubUpdater,
+} from '../src/main/updater/GitHubUpdater';
 
 const tempDirs: string[] = [];
 const servers: http.Server[] = [];
@@ -33,9 +37,11 @@ async function startMockPrivateGitHub(opts: {
   latestCommitSha: string;
   releaseCommitSha?: string;
   installerBytes: Buffer;
+  portableBytes?: Buffer;
   manifestShaOverride?: string;
 }) {
   let cdnSawAuthHeader = false;
+  const portablePayload = opts.portableBytes ?? Buffer.from('MZ-FAKE-PORTABLE-DEFAULT');
 
   // Separate CDN server simulating objects.githubusercontent.com
   const cdnServer = http.createServer((req, res) => {
@@ -48,6 +54,7 @@ async function startMockPrivateGitHub(opts: {
     if (req.url === '/signed-manifest') {
       const sha = opts.manifestShaOverride ??
         crypto.createHash('sha256').update(opts.installerBytes).digest('hex');
+      const portableSha = crypto.createHash('sha256').update(portablePayload).digest('hex');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -56,6 +63,9 @@ async function startMockPrivateGitHub(opts: {
           installerFile: 'Kora-1.0.99-win-x64-nsis.exe',
           sha256: sha,
           size: opts.installerBytes.length,
+          portableFile: 'Kora-1.0.99-win-x64-portable.exe',
+          portableSha256: portableSha,
+          portableSize: portablePayload.length,
         })
       );
       return;
@@ -66,6 +76,14 @@ async function startMockPrivateGitHub(opts: {
         'Content-Length': String(opts.installerBytes.length),
       });
       res.end(opts.installerBytes);
+      return;
+    }
+    if (req.url === '/signed-portable') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(portablePayload.length),
+      });
+      res.end(portablePayload);
       return;
     }
     res.writeHead(404);
@@ -115,6 +133,11 @@ async function startMockPrivateGitHub(opts: {
               name: 'Kora-1.0.99-win-x64-nsis.exe',
               size: opts.installerBytes.length,
             },
+            {
+              id: 303,
+              name: 'Kora-1.0.99-win-x64-portable.exe',
+              size: portablePayload.length,
+            },
           ],
         })
       );
@@ -129,6 +152,12 @@ async function startMockPrivateGitHub(opts: {
 
     if (req.url === '/repos/joepduin/kora-browser/releases/assets/202') {
       res.writeHead(302, { Location: `http://127.0.0.1:${cdnPort}/signed-installer` });
+      res.end();
+      return;
+    }
+
+    if (req.url === '/repos/joepduin/kora-browser/releases/assets/303') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${cdnPort}/signed-portable` });
       res.end();
       return;
     }
@@ -259,5 +288,77 @@ describe('GitHubUpdater (Private Repo & Backup)', () => {
     }
     const backupDirs = fs.readdirSync(backupsDir).filter((d) => d.startsWith('pre-update-'));
     expect(backupDirs.length).toBeLessThanOrEqual(5);
+  });
+
+  it('selects and verifies portable executable when portableExePath is set and builds safe PowerShell update scripts', async () => {
+    const root = makeTempDir();
+    const dataDir = path.join(root, 'kora-data');
+    const backupsDir = path.join(root, 'backups');
+    const dataStore = new DataStore(dataDir, new SecretBox(dataDir), false);
+    const pat = 'github_pat_portable_test_555';
+    dataStore.saveUpdaterConfig({ githubToken: pat });
+
+    const nsisBytes = Buffer.from('MZ-NSIS-INSTALLER-BYTES');
+    const portableBytes = Buffer.from('MZ-PORTABLE-SINGLE-EXE-V1.0.99');
+    const mock = await startMockPrivateGitHub({
+      expectedToken: pat,
+      latestCommitSha: 'fedcba9876543210fedcba9876543210fedcba98',
+      releaseCommitSha: 'fedcba9876543210fedcba9876543210fedcba98',
+      installerBytes: nsisBytes,
+      portableBytes,
+    });
+
+    const updater = new GitHubUpdater({
+      dataStore,
+      dataDir,
+      backupsDir,
+      isPackaged: false,
+      execPath: 'C:\\Users\\Joep\\AppData\\Local\\Temp\\app\\Kora.exe',
+      portableExePath: 'D:\\Apps\\Kora Portable\\Kora.exe',
+      apiBaseUrl: mock.apiBaseUrl,
+    });
+
+    const check = await updater.checkForUpdates();
+    expect(check.state).toBe('update_ready');
+    expect(check.installerFile).toBe('Kora-1.0.99-win-x64-portable.exe');
+    expect(check.installerSha256).toBe(
+      crypto.createHash('sha256').update(portableBytes).digest('hex')
+    );
+
+    const dl = await updater.downloadUpdateToTemp(check);
+    expect(fs.readFileSync(dl.installerPath)).toEqual(portableBytes);
+    fs.unlinkSync(dl.installerPath);
+
+    // NSIS script: PID poll, single-quote escaping, /S --updated /D=$installDir unquoted, elevation probe, relaunch, no cmd.exe or timeout.exe
+    const nsisScript = buildWindowsUpdateScript({
+      mode: 'nsis',
+      appPid: 4242,
+      downloadedExePath: "C:\\Users\\Joep's PC\\Temp\\kora-update.exe",
+      targetExePath: "C:\\Users\\Joep's PC\\AppData\\Local\\Programs\\Kora\\Kora.exe",
+      logPath: "C:\\Users\\Joep's PC\\AppData\\Roaming\\Kora\\backups\\last-update.log",
+    });
+    expect(nsisScript).toContain("C:\\Users\\Joep''s PC\\AppData\\Local\\Programs\\Kora\\Kora.exe");
+    expect(nsisScript).toContain('Get-Process -Id $appPid');
+    expect(nsisScript).toContain('/S --updated /D=$installDir');
+    expect(nsisScript).not.toContain('"/D=');
+    expect(nsisScript).toContain(".Verb = 'runas'");
+    expect(nsisScript).toContain("Start-Process -FilePath $downloadedExePath -ArgumentList '--updated'");
+    expect(nsisScript).toContain('Start-Process -FilePath $launchExe');
+    expect(nsisScript).not.toContain('timeout /t');
+    expect(nsisScript).not.toContain('cmd.exe');
+
+    // Portable script: PID poll, retry copy with .bak backup & cleanup, relaunch
+    const portableScript = buildWindowsUpdateScript({
+      mode: 'portable',
+      appPid: 5150,
+      downloadedExePath: 'C:\\Temp\\Kora-1.0.99-win-x64-portable.exe',
+      targetExePath: 'D:\\Tools\\Kora-win-x64-portable.exe',
+      logPath: 'C:\\AppData\\Kora\\backups\\last-update.log',
+    });
+    expect(portableScript).toContain("$mode = 'portable'");
+    expect(portableScript).toContain('Get-Process -Id $appPid');
+    expect(portableScript).toContain('$bakPath = "$targetExePath.bak"');
+    expect(portableScript).toContain('Copy-Item -LiteralPath $downloadedExePath -Destination $targetExePath -Force');
+    expect(portableScript).toContain('Start-Process -FilePath $targetExePath');
   });
 });

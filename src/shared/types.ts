@@ -334,7 +334,7 @@ export interface UpdateProgressEvent {
 
 export interface UpdateInstallResult {
   started: boolean;
-  mode: 'windows_silent_installer' | 'downloaded_only';
+  mode: 'windows_silent_installer' | 'windows_portable_replace' | 'downloaded_only';
   backupPath: string;
   installerPath: string;
   sha256: string;

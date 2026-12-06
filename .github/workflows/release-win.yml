@@ -61,6 +61,12 @@ jobs:
             const installerPath = path.join("release", installerFile);
             const buf = fs.readFileSync(installerPath);
             const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+
+            const portableFile = `Kora-${version}-win-x64-portable.exe`;
+            const portablePath = path.join("release", portableFile);
+            const portableBuf = fs.readFileSync(portablePath);
+            const portableSha256 = crypto.createHash("sha256").update(portableBuf).digest("hex");
+
             const commitSha = process.env.GITHUB_SHA;
             const commitMessage = execSync("git log -1 --pretty=%s", { encoding: "utf8" }).trim();
 
@@ -73,6 +79,9 @@ jobs:
               installerFile,
               sha256,
               size: buf.length,
+              portableFile,
+              portableSha256,
+              portableSize: portableBuf.length,
             };
             fs.writeFileSync(path.join("release", "update-manifest.json"), JSON.stringify(manifest, null, 2));
             console.log("Generated update-manifest.json:", manifest);
