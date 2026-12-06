@@ -52,16 +52,17 @@ function normalizeDomain(input: string): string {
   } catch {
     // ignore
   }
-  return trimmed.split('/')[0].replace(/^www\./, '');
+  return trimmed.split('/')[0].split(':')[0].replace(/^www\./, '');
 }
 
 export function domainMatches(domains: string[], hostname?: string): boolean {
   if (!hostname) return false;
-  const host = hostname.toLowerCase().replace(/^www\./, '');
+  const host = hostname.toLowerCase().split(':')[0].replace(/^www\./, '');
+  if (!host) return false;
   return domains.some((d) => {
     const clean = normalizeDomain(d);
     if (!clean) return false;
-    return host === clean || host.endsWith(`.${clean}`);
+    return host === clean || host.endsWith(`.${clean}`) || clean.endsWith(`.${host}`);
   });
 }
 
@@ -371,6 +372,28 @@ export class VaultStore {
       domains: [...e.domains],
       username: e.username,
     }));
+  }
+
+  /**
+   * STRICT ZERO-LEAK: Splits authorized credentials into direct matches (by domain or title)
+   * and other authorized entries so the LLM immediately spots the right Vault login.
+   */
+  matchCredentialsForPage(
+    agentId: string,
+    currentHostname?: string,
+    pageTitle?: string
+  ): { matched: VaultCredentialMetadata[]; allAuthorized: VaultCredentialMetadata[] } {
+    const allAuthorized = this.listMetadataForAgent(agentId, currentHostname);
+    const hostClean = currentHostname?.toLowerCase().split(':')[0].replace(/^www\./, '') || '';
+    const titleLower = pageTitle?.toLowerCase() || '';
+
+    const matched = allAuthorized.filter((c) => {
+      if (hostClean && domainMatches(c.domains, hostClean)) return true;
+      if (titleLower && c.title && titleLower.includes(c.title.toLowerCase())) return true;
+      return false;
+    });
+
+    return { matched, allAuthorized };
   }
 
   /**

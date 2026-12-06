@@ -11,6 +11,53 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timeout (${ms}ms) tijdens ${label}`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+const FIND_KORA_EL_HELPER = `
+  function findKoraElement(id) {
+    const targetAttr = String(id);
+    function searchRoot(root, ox, oy) {
+      const direct = root.querySelector ? root.querySelector('[data-kora-id="' + targetAttr + '"]') : null;
+      if (direct) return { el: direct, ox, oy };
+      const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+      for (const node of all) {
+        if (node.shadowRoot) {
+          const hit = searchRoot(node.shadowRoot, ox, oy);
+          if (hit) return hit;
+        }
+        if (node.tagName === 'IFRAME') {
+          try {
+            const iDoc = node.contentDocument;
+            if (iDoc) {
+              const ir = node.getBoundingClientRect();
+              const hit = searchRoot(iDoc, ox + ir.left, oy + ir.top);
+              if (hit) return hit;
+            }
+          } catch {}
+        }
+      }
+      return null;
+    }
+    return searchRoot(document, 0, 0);
+  }
+`;
+
 const CURSOR_OVERLAY_SCRIPT = `(() => {
   if (window.__koraCursor) return;
   const host = document.createElement('div');
@@ -173,14 +220,29 @@ export class CdpDriver {
     }
   }
 
+  private async evalJs<T = unknown>(script: string, label = 'executeJavaScript'): Promise<T> {
+    if (this.webContents.isDestroyed()) {
+      throw new Error('Tabblad is gesloten.');
+    }
+    return (await withTimeout(
+      this.webContents.executeJavaScript(script, true),
+      12_000,
+      label
+    )) as T;
+  }
+
   private async cdp<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
     this.ensureAttached();
-    return (await this.webContents.debugger.sendCommand(method, params)) as T;
+    return (await withTimeout(
+      this.webContents.debugger.sendCommand(method, params),
+      12_000,
+      `CDP ${method}`
+    )) as T;
   }
 
   private async ensureCursorOverlay(): Promise<void> {
     try {
-      await this.webContents.executeJavaScript(CURSOR_OVERLAY_SCRIPT, true);
+      await this.evalJs(CURSOR_OVERLAY_SCRIPT, 'cursorOverlay');
     } catch {
       // page might be navigating
     }
@@ -189,7 +251,7 @@ export class CdpDriver {
   async hideCursorOverlay(): Promise<void> {
     if (this.webContents.isDestroyed()) return;
     try {
-      await this.webContents.executeJavaScript('window.__koraCursor?.hide()', true);
+      await this.evalJs('window.__koraCursor?.hide()', 'hideCursor');
     } catch {
       // ignore
     }
@@ -204,24 +266,21 @@ export class CdpDriver {
   ): Promise<void> {
     await this.ensureCursorOverlay();
     const steps = speedMode === 'fast' ? 5 : 14;
-    const totalMs = speedMode === 'fast' ? 95 : 320;
+    const totalMs = speedMode === 'fast' ? 90 : 300;
     const stepDelay = Math.max(8, Math.round(totalMs / steps));
 
     const startX = this.cursorX;
     const startY = this.cursorY;
 
     if (highlightRect !== undefined) {
-      await this.webContents
-        .executeJavaScript(
-          `window.__koraCursor?.highlight(${JSON.stringify(highlightRect)})`,
-          true
-        )
-        .catch(() => undefined);
+      await this.evalJs(
+        `window.__koraCursor?.highlight(${JSON.stringify(highlightRect)})`,
+        'cursorHighlight'
+      ).catch(() => undefined);
     }
 
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
-      // Ease out cubic
       const eased = 1 - Math.pow(1 - t, 3);
       const x = Math.round(startX + (targetX - startX) * eased);
       const y = Math.round(startY + (targetY - startY) * eased);
@@ -232,12 +291,10 @@ export class CdpDriver {
           y,
         });
       }
-      await this.webContents
-        .executeJavaScript(
-          `window.__koraCursor?.move(${x}, ${y}, ${JSON.stringify(label ?? '')})`,
-          true
-        )
-        .catch(() => undefined);
+      await this.evalJs(
+        `window.__koraCursor?.move(${x}, ${y}, ${JSON.stringify(label ?? '')})`,
+        'cursorMove'
+      ).catch(() => undefined);
       if (i < steps) await sleep(stepDelay);
     }
 
@@ -252,10 +309,7 @@ export class CdpDriver {
     let lastErr: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        return (await this.webContents.executeJavaScript(
-          DISTILL_PAGE_SCRIPT,
-          true
-        )) as DomSnapshot;
+        return await this.evalJs<DomSnapshot>(DISTILL_PAGE_SCRIPT, 'captureSnapshot');
       } catch (err) {
         lastErr = err;
         if (attempt < 2) {
@@ -267,25 +321,39 @@ export class CdpDriver {
   }
 
   private async resolveElementGeometry(elementId: number): Promise<ElementGeometry> {
-    const geom = (await this.webContents.executeJavaScript(
+    await this.evalJs(
       `(() => {
-        const el = document.querySelector('[data-kora-id="${elementId}"]');
-        if (!el) return null;
-        el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-        const r = el.getBoundingClientRect();
+        ${FIND_KORA_EL_HELPER}
+        const hit = findKoraElement(${elementId});
+        if (!hit) return false;
+        hit.el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        return true;
+      })()`,
+      'scrollIntoView'
+    );
+    await sleep(40);
+
+    const geom = await this.evalJs<ElementGeometry | null>(
+      `(() => {
+        ${FIND_KORA_EL_HELPER}
+        const hit = findKoraElement(${elementId});
+        if (!hit) return null;
+        const r = hit.el.getBoundingClientRect();
+        const left = Math.round(hit.ox + r.left);
+        const top = Math.round(hit.oy + r.top);
         return {
-          x: Math.round(r.left + r.width / 2),
-          y: Math.round(r.top + r.height / 2),
-          left: Math.round(r.left),
-          top: Math.round(r.top),
+          x: Math.round(left + r.width / 2),
+          y: Math.round(top + r.height / 2),
+          left,
+          top,
           width: Math.round(r.width),
           height: Math.round(r.height),
-          tag: el.tagName.toLowerCase(),
-          type: el.getAttribute('type') || undefined
+          tag: hit.el.tagName.toLowerCase(),
+          type: hit.el.getAttribute('type') || undefined
         };
       })()`,
-      true
-    )) as ElementGeometry | null;
+      'resolveElementGeometry'
+    );
 
     if (!geom) {
       throw new Error(`Element [${elementId}] niet gevonden op de huidige pagina.`);
@@ -299,39 +367,138 @@ export class CdpDriver {
     label = 'Klikken'
   ): Promise<void> {
     const geom = await this.resolveElementGeometry(elementId);
-    await this.webContents
-      .executeJavaScript(
-        `(() => {
-          window.__koraClickFired = false;
-          const el = document.querySelector('[data-kora-id="${elementId}"]');
-          if (!el) return;
-          el.addEventListener('click', () => { window.__koraClickFired = true; }, { capture: true, once: true });
-        })()`,
-        true
-      )
-      .catch(() => undefined);
+    await this.evalJs(
+      `(() => {
+        ${FIND_KORA_EL_HELPER}
+        window.__koraClickFired = false;
+        const hit = findKoraElement(${elementId});
+        if (!hit) return;
+        const mark = () => { window.__koraClickFired = true; };
+        hit.el.addEventListener('click', mark, { capture: true, once: true });
+        hit.el.addEventListener('mousedown', mark, { capture: true, once: true });
+      })()`,
+      'armClickListener'
+    ).catch(() => undefined);
 
     await this.clickCoords(geom.x, geom.y, speedMode, label, geom);
 
     try {
-      const fired = (await this.webContents.executeJavaScript(
+      const fired = await this.evalJs<boolean>(
         'window.__koraClickFired === true',
-        true
-      )) as boolean;
+        'checkClickFired'
+      );
       if (!fired) {
-        await this.webContents.executeJavaScript(
+        await this.evalJs(
           `(() => {
-            const el = document.querySelector('[data-kora-id="${elementId}"]');
-            if (!el) return;
-            if (typeof el.focus === 'function') el.focus();
-            if (typeof el.click === 'function') el.click();
+            ${FIND_KORA_EL_HELPER}
+            const hit = findKoraElement(${elementId});
+            if (!hit) return;
+            if (typeof hit.el.focus === 'function') hit.el.focus();
+            if (typeof hit.el.click === 'function') hit.el.click();
           })()`,
-          true
+          'fallbackClick'
         );
       }
     } catch {
       // Page likely already started navigating due to click — treat as succeeded
     }
+  }
+
+  async clickByText(
+    text: string,
+    speedMode: AgentSpeedMode = 'fast'
+  ): Promise<string> {
+    const match = await this.evalJs<{ id?: number; x: number; y: number; label: string } | null>(
+      `(() => {
+        const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+        const needle = clean(${JSON.stringify(text)}).toLowerCase();
+        if (!needle) return null;
+
+        function collect(root, ox = 0, oy = 0, out = []) {
+          const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+          for (const el of nodes) {
+            const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+            const style = win.getComputedStyle(el);
+            if (style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity) !== 0) {
+              const r = el.getBoundingClientRect();
+              if (r.width >= 4 && r.height >= 4) {
+                const isClickable =
+                  el.matches('a,button,label,summary,[role="button"],[role="link"],[role="option"],[role="tab"],[role="radio"],[role="checkbox"],input[type="submit"],input[type="button"]') ||
+                  style.cursor === 'pointer';
+                if (isClickable) {
+                  const lbl = clean(el.innerText || el.getAttribute('aria-label') || el.value || '');
+                  if (lbl && lbl.length <= 160) {
+                    out.push({ el, lbl, ox, oy, r });
+                  }
+                }
+              }
+            }
+            if (el.shadowRoot) collect(el.shadowRoot, ox, oy, out);
+            if (el.tagName === 'IFRAME') {
+              try {
+                if (el.contentDocument) {
+                  const ir = el.getBoundingClientRect();
+                  collect(el.contentDocument, ox + ir.left, oy + ir.top, out);
+                }
+              } catch {}
+            }
+          }
+          return out;
+        }
+
+        const items = collect(document);
+        let best = items.find((i) => i.lbl.toLowerCase() === needle);
+        if (!best) best = items.find((i) => i.lbl.toLowerCase().includes(needle));
+        if (!best) return null;
+
+        best.el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        const r2 = best.el.getBoundingClientRect();
+        const koraId = best.el.getAttribute('data-kora-id');
+        if (!koraId) {
+          best.el.setAttribute('data-kora-tmp-text', '1');
+        }
+        return {
+          id: koraId ? Number(koraId) : undefined,
+          x: Math.round(best.ox + r2.left + r2.width / 2),
+          y: Math.round(best.oy + r2.top + r2.height / 2),
+          label: best.lbl.slice(0, 80)
+        };
+      })()`,
+      'findByText'
+    );
+
+    if (!match) {
+      throw new Error(`Geen klikbaar element gevonden met tekst "${text}".`);
+    }
+
+    if (typeof match.id === 'number') {
+      await this.clickElement(match.id, speedMode, `Klik "${match.label.slice(0, 20)}"`);
+    } else {
+      await this.evalJs(
+        `(() => {
+          window.__koraTextFired = false;
+          const el = document.querySelector('[data-kora-tmp-text="1"]');
+          if (el) el.addEventListener('click', () => { window.__koraTextFired = true; }, { capture: true, once: true });
+        })()`,
+        'armTextClick'
+      ).catch(() => undefined);
+      await this.clickCoords(match.x, match.y, speedMode, `Klik "${match.label.slice(0, 20)}"`);
+      try {
+        const fired = await this.evalJs<boolean>('window.__koraTextFired === true', 'checkTextClick');
+        if (!fired) {
+          await this.evalJs(
+            `(() => {
+              const el = document.querySelector('[data-kora-tmp-text="1"]');
+              if (el) { el.focus?.(); el.click?.(); el.removeAttribute('data-kora-tmp-text'); }
+            })()`,
+            'fallbackTextClick'
+          );
+        }
+      } catch {
+        // navigated
+      }
+    }
+    return match.label;
   }
 
   async clickCoords(
@@ -342,9 +509,9 @@ export class CdpDriver {
     highlightRect?: { left: number; top: number; width: number; height: number } | null
   ): Promise<void> {
     await this.moveCursorVisualAndCdp(x, y, speedMode, label, highlightRect ?? null);
-    await this.webContents
-      .executeJavaScript(`window.__koraCursor?.pulse(${x}, ${y})`, true)
-      .catch(() => undefined);
+    await this.evalJs(`window.__koraCursor?.pulse(${x}, ${y})`, 'cursorPulse').catch(
+      () => undefined
+    );
 
     await this.cdp('Input.dispatchMouseEvent', {
       type: 'mousePressed',
@@ -369,6 +536,43 @@ export class CdpDriver {
     await this.moveCursorVisualAndCdp(geom.x, geom.y, speedMode, 'Aanwijzen', geom);
   }
 
+  private async ensureInputValueSet(elementId: number, expectedText: string, clear: boolean): Promise<void> {
+    await this.evalJs(
+      `(() => {
+        ${FIND_KORA_EL_HELPER}
+        const hit = findKoraElement(${elementId});
+        if (!hit) return;
+        const el = hit.el;
+        const expected = ${JSON.stringify(expectedText)};
+        const shouldClear = ${JSON.stringify(clear)};
+        if ('value' in el) {
+          const cur = String(el.value || '');
+          const matches = shouldClear ? cur === expected : cur.endsWith(expected);
+          if (!matches) {
+            const nextVal = shouldClear ? expected : (cur + expected);
+            el.focus();
+            const proto = el.tagName === 'TEXTAREA'
+              ? (el.ownerDocument.defaultView?.HTMLTextAreaElement || HTMLTextAreaElement).prototype
+              : (el.ownerDocument.defaultView?.HTMLInputElement || HTMLInputElement).prototype;
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) desc.set.call(el, nextVal);
+            else el.value = nextVal;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: expected }));
+          }
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        } else if (el.isContentEditable) {
+          const cur = String(el.textContent || '');
+          if (shouldClear ? cur !== expected : !cur.endsWith(expected)) {
+            el.focus();
+            el.textContent = shouldClear ? expected : (cur + expected);
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: expected }));
+          }
+        }
+      })()`,
+      'verifyTypedValue'
+    );
+  }
+
   async typeElement(
     elementId: number,
     text: string,
@@ -384,14 +588,19 @@ export class CdpDriver {
     const geom = await this.resolveElementGeometry(elementId);
     await this.clickCoords(geom.x, geom.y, speedMode, opts.visualLabel ?? 'Typen…', geom);
 
-    if (clear) {
-      await this.webContents.executeJavaScript(
-        `(() => {
-          const el = document.querySelector('[data-kora-id="${elementId}"]');
-          if (!el) return;
-          el.focus();
+    // Ensure DOM focus regardless of whether OS window focus was on the chat composer
+    await this.evalJs(
+      `(() => {
+        ${FIND_KORA_EL_HELPER}
+        const hit = findKoraElement(${elementId});
+        if (!hit) return;
+        const el = hit.el;
+        el.focus();
+        if (${JSON.stringify(clear)}) {
           if ('value' in el) {
-            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const proto = el.tagName === 'TEXTAREA'
+              ? (el.ownerDocument.defaultView?.HTMLTextAreaElement || HTMLTextAreaElement).prototype
+              : (el.ownerDocument.defaultView?.HTMLInputElement || HTMLInputElement).prototype;
             const desc = Object.getOwnPropertyDescriptor(proto, 'value');
             if (desc && desc.set) desc.set.call(el, '');
             else el.value = '';
@@ -400,13 +609,12 @@ export class CdpDriver {
             el.textContent = '';
             el.dispatchEvent(new Event('input', { bubbles: true }));
           }
-        })()`,
-        true
-      );
-    }
+        }
+      })()`,
+      'focusAndClearInput'
+    );
 
     if (speedMode === 'fast') {
-      // Chunked insertText + small delay keeps survey filling super fast yet visibly animated
       const chunkSize = 12;
       for (let i = 0; i < text.length; i += chunkSize) {
         const chunk = text.slice(i, i + chunkSize);
@@ -419,6 +627,9 @@ export class CdpDriver {
         await sleep(24 + Math.floor(Math.random() * 26));
       }
     }
+
+    // Verify typed value actually landed in DOM (protects against unfocused WebContentsView!)
+    await this.ensureInputValueSet(elementId, text, clear);
 
     if (opts.pressEnter) {
       await this.pressKey('Enter');
@@ -435,9 +646,11 @@ export class CdpDriver {
     await this.moveCursorVisualAndCdp(geom.x, geom.y, speedMode, 'Kiezen…', geom);
 
     if (geom.tag === 'select') {
-      const selected = (await this.webContents.executeJavaScript(
+      const selected = await this.evalJs<{ ok: boolean; label?: string; available?: string[] } | null>(
         `(() => {
-          const el = document.querySelector('[data-kora-id="${elementId}"]');
+          ${FIND_KORA_EL_HELPER}
+          const hit = findKoraElement(${elementId});
+          const el = hit?.el;
           if (!el || el.tagName !== 'SELECT') return null;
           const target = ${JSON.stringify(optionTextOrValue.toLowerCase().trim())};
           const opts = Array.from(el.options);
@@ -452,46 +665,48 @@ export class CdpDriver {
           el.dispatchEvent(new Event('change', { bubbles: true }));
           return { ok: true, label: match.text.trim() || match.value };
         })()`,
-        true
-      )) as { ok: boolean; label?: string; available?: string[] } | null;
+        'selectNativeOption'
+      );
 
       if (!selected?.ok) {
         throw new Error(
           `Optie "${optionTextOrValue}" niet gevonden in select [${elementId}]. Beschikbaar: ${(selected?.available ?? []).join(', ')}`
         );
       }
-      await this.webContents
-        .executeJavaScript(`window.__koraCursor?.pulse(${geom.x}, ${geom.y})`, true)
-        .catch(() => undefined);
+      await this.evalJs(`window.__koraCursor?.pulse(${geom.x}, ${geom.y})`, 'cursorPulse').catch(
+        () => undefined
+      );
       return selected.label || optionTextOrValue;
     }
 
     // Custom ARIA combobox/dropdown fallback: click to open, then find matching option
     await this.clickCoords(geom.x, geom.y, speedMode, 'Open menu', geom);
-    await sleep(160);
-    const optionId = (await this.webContents.executeJavaScript(
+    await sleep(180);
+    const optionHit = await this.evalJs<{ x: number; y: number; text: string } | null>(
       `(() => {
         const target = ${JSON.stringify(optionTextOrValue.toLowerCase().trim())};
-        const candidates = Array.from(document.querySelectorAll('[role="option"], li, button'));
-        const hit = candidates.find((c) => {
+        const candidates = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li, button'));
+        const visible = candidates.filter((c) => {
           const r = c.getBoundingClientRect();
-          if (r.width < 2 || r.height < 2) return false;
-          const txt = (c.innerText || '').trim().toLowerCase();
-          return txt === target || txt.includes(target);
+          return r.width >= 4 && r.height >= 4;
         });
+        let hit = visible.find((c) => (c.innerText || '').trim().toLowerCase() === target);
+        if (!hit) {
+          hit = visible.find((c) => (c.innerText || '').trim().toLowerCase().includes(target));
+        }
         if (!hit) return null;
         hit.setAttribute('data-kora-tmp-opt', '1');
         const r = hit.getBoundingClientRect();
         return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), text: hit.innerText.trim() };
       })()`,
-      true
-    )) as { x: number; y: number; text: string } | null;
+      'findDropdownOption'
+    );
 
-    if (!optionId) {
+    if (!optionHit) {
       throw new Error(`Optie "${optionTextOrValue}" niet gevonden in dropdown [${elementId}].`);
     }
-    await this.clickCoords(optionId.x, optionId.y, speedMode, 'Optie kiezen');
-    return optionId.text;
+    await this.clickCoords(optionHit.x, optionHit.y, speedMode, 'Optie kiezen');
+    return optionHit.text;
   }
 
   async setChecked(
@@ -499,16 +714,24 @@ export class CdpDriver {
     desired: boolean,
     speedMode: AgentSpeedMode = 'fast'
   ): Promise<void> {
-    const state = (await this.webContents.executeJavaScript(
+    const state = await this.evalJs<{ checked: boolean } | null>(
       `(() => {
-        const el = document.querySelector('[data-kora-id="${elementId}"]');
+        ${FIND_KORA_EL_HELPER}
+        const hit = findKoraElement(${elementId});
+        const el = hit?.el;
         if (!el) return null;
         if (typeof el.checked === 'boolean') return { checked: el.checked };
+        if (el.tagName === 'LABEL') {
+          const doc = el.ownerDocument || document;
+          const forId = el.getAttribute('for');
+          const inp = (forId ? doc.getElementById(forId) : null) || el.querySelector('input[type="radio"],input[type="checkbox"]');
+          if (inp && typeof inp.checked === 'boolean') return { checked: inp.checked };
+        }
         const ac = el.getAttribute('aria-checked');
         return { checked: ac === 'true' };
       })()`,
-      true
-    )) as { checked: boolean } | null;
+      'getCheckedState'
+    );
 
     if (!state) {
       throw new Error(`Element [${elementId}] niet gevonden.`);
@@ -524,16 +747,18 @@ export class CdpDriver {
     speedMode: AgentSpeedMode = 'fast'
   ): Promise<void> {
     const geom = await this.resolveElementGeometry(elementId);
-    const meta = (await this.webContents.executeJavaScript(
+    const meta = await this.evalJs<{ min: number; max: number } | null>(
       `(() => {
-        const el = document.querySelector('[data-kora-id="${elementId}"]');
+        ${FIND_KORA_EL_HELPER}
+        const hit = findKoraElement(${elementId});
+        const el = hit?.el;
         if (!el) return null;
         const min = parseFloat(el.getAttribute('min') ?? '0');
         const max = parseFloat(el.getAttribute('max') ?? '100');
         return { min, max };
       })()`,
-      true
-    )) as { min: number; max: number } | null;
+      'getSliderRange'
+    );
 
     const min = meta?.min ?? 0;
     const max = meta?.max ?? 100;
@@ -542,17 +767,20 @@ export class CdpDriver {
 
     await this.clickCoords(targetX, geom.y, speedMode, `Waarde ${value}`, geom);
 
-    await this.webContents.executeJavaScript(
+    await this.evalJs(
       `(() => {
-        const el = document.querySelector('[data-kora-id="${elementId}"]');
+        ${FIND_KORA_EL_HELPER}
+        const hit = findKoraElement(${elementId});
+        const el = hit?.el;
         if (!el) return;
-        const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+        const proto = (el.ownerDocument.defaultView?.HTMLInputElement || HTMLInputElement).prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
         if (desc && desc.set) desc.set.call(el, String(${value}));
         else el.value = String(${value});
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
       })()`,
-      true
+      'setSliderDomValue'
     );
   }
 
@@ -564,10 +792,9 @@ export class CdpDriver {
     const fromGeom = await this.resolveElementGeometry(fromElementId);
     let toX = fromGeom.x + (target.offsetX ?? 0);
     let toY = fromGeom.y + (target.offsetY ?? 0);
-    let toGeom: ElementGeometry | null = null;
 
     if (typeof target.toElementId === 'number') {
-      toGeom = await this.resolveElementGeometry(target.toElementId);
+      const toGeom = await this.resolveElementGeometry(target.toElementId);
       toX = toGeom.x;
       toY = toGeom.y;
     }
@@ -596,9 +823,9 @@ export class CdpDriver {
         y,
         modifiers: ['leftButtonDown'],
       });
-      await this.webContents
-        .executeJavaScript(`window.__koraCursor?.move(${x}, ${y}, 'Slepen…')`, true)
-        .catch(() => undefined);
+      await this.evalJs(`window.__koraCursor?.move(${x}, ${y}, 'Slepen…')`, 'dragCursorMove').catch(
+        () => undefined
+      );
       await sleep(stepMs);
     }
 
@@ -609,9 +836,9 @@ export class CdpDriver {
       button: 'left',
       clickCount: 1,
     });
-    await this.webContents
-      .executeJavaScript(`window.__koraCursor?.pulse(${toX}, ${toY})`, true)
-      .catch(() => undefined);
+    await this.evalJs(`window.__koraCursor?.pulse(${toX}, ${toY})`, 'dragPulse').catch(
+      () => undefined
+    );
     this.cursorX = toX;
     this.cursorY = toY;
     await sleep(speedMode === 'fast' ? 45 : 100);
@@ -641,21 +868,71 @@ export class CdpDriver {
   }
 
   async scroll(direction: 'up' | 'down' | 'top' | 'bottom', amount = 450): Promise<void> {
-    await this.webContents.executeJavaScript(
+    await this.evalJs(
       `(() => {
         if (${JSON.stringify(direction)} === 'top') window.scrollTo({ top: 0, behavior: 'smooth' });
         else if (${JSON.stringify(direction)} === 'bottom') window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
         else if (${JSON.stringify(direction)} === 'up') window.scrollBy({ top: -${Math.abs(amount)}, behavior: 'smooth' });
         else window.scrollBy({ top: ${Math.abs(amount)}, behavior: 'smooth' });
       })()`,
-      true
+      'scrollPage'
     );
     await sleep(220);
   }
 
+  private async detectLoginElementIds(): Promise<{
+    usernameId?: number;
+    passwordId?: number;
+    submitId?: number;
+  }> {
+    return await this.evalJs<{ usernameId?: number; passwordId?: number; submitId?: number }>(
+      `(() => {
+        const els = Array.from(document.querySelectorAll('[data-kora-id]'));
+        let passwordEl = els.find((el) => el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password');
+        let usernameEl = els.find((el) => {
+          if (el.tagName !== 'INPUT') return false;
+          const t = (el.type || 'text').toLowerCase();
+          if (t === 'email') return true;
+          if (t !== 'text' && t !== 'tel') return false;
+          const meta = [
+            el.getAttribute('autocomplete') || '',
+            el.name || '',
+            el.id || '',
+            el.placeholder || '',
+            el.getAttribute('aria-label') || ''
+          ].join(' ').toLowerCase();
+          return /email|e-mail|user|login|inlog|account|naam/.test(meta);
+        });
+        // Fallback: first visible text input if password field exists nearby
+        if (!usernameEl && passwordEl) {
+          usernameEl = els.find((el) => el.tagName === 'INPUT' && (el.type || 'text').toLowerCase() === 'text');
+        }
+        let submitEl = els.find((el) => {
+          if (el.tagName === 'BUTTON' && (el.type || '').toLowerCase() === 'submit') return true;
+          if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'submit') return true;
+          return false;
+        });
+        if (!submitEl) {
+          submitEl = els.find((el) => {
+            if (el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button') return false;
+            const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+            return /log\\s*in|sign\\s*in|inloggen|aanmelden|verder|volgende|continue|next|submit/.test(txt);
+          });
+        }
+        return {
+          usernameId: usernameEl ? Number(usernameEl.getAttribute('data-kora-id')) : undefined,
+          passwordId: passwordEl ? Number(passwordEl.getAttribute('data-kora-id')) : undefined,
+          submitId: submitEl ? Number(submitEl.getAttribute('data-kora-id')) : undefined,
+        };
+      })()`,
+      'detectLoginElementIds'
+    );
+  }
+
   /**
    * STRICT ZERO-LEAK credential injection:
-   * Fills username & password directly inside the page via CDP without ever returning or logging the password.
+   * Fills username & password directly inside the page via CDP (with focus-proof local setter fallback)
+   * without ever returning or logging the password. Supports auto-detecting fields when IDs are omitted.
    */
   async fillCredentialLocally(opts: {
     usernameElementId?: number;
@@ -666,12 +943,23 @@ export class CdpDriver {
     speedMode?: AgentSpeedMode;
   }): Promise<{ filledUsername: boolean; filledPassword: boolean; submitted: boolean }> {
     const speedMode = opts.speedMode ?? 'fast';
+    let usernameElId = opts.usernameElementId;
+    let passwordElId = opts.passwordElementId;
+    let submitElId = opts.submitElementId;
+
+    if (usernameElId === undefined || passwordElId === undefined || submitElId === undefined) {
+      const detected = await this.detectLoginElementIds();
+      if (usernameElId === undefined) usernameElId = detected.usernameId;
+      if (passwordElId === undefined) passwordElId = detected.passwordId;
+      if (submitElId === undefined) submitElId = detected.submitId;
+    }
+
     let filledUsername = false;
     let filledPassword = false;
     let submitted = false;
 
-    if (typeof opts.usernameElementId === 'number') {
-      await this.typeElement(opts.usernameElementId, opts.username, {
+    if (typeof usernameElId === 'number') {
+      await this.typeElement(usernameElId, opts.username, {
         clear: true,
         speedMode,
         visualLabel: 'Gebruikersnaam invullen',
@@ -679,28 +967,74 @@ export class CdpDriver {
       filledUsername = true;
     }
 
-    if (typeof opts.passwordElementId === 'number') {
-      const geom = await this.resolveElementGeometry(opts.passwordElementId);
+    if (typeof passwordElId === 'number') {
+      const geom = await this.resolveElementGeometry(passwordElId);
       await this.clickCoords(geom.x, geom.y, speedMode, 'Wachtwoord invullen (Vault)', geom);
 
-      await this.webContents.executeJavaScript(
+      await this.evalJs(
         `(() => {
-          const el = document.querySelector('[data-kora-id="${opts.passwordElementId}"]');
-          if (!el) return;
+          ${FIND_KORA_EL_HELPER}
+          const hit = findKoraElement(${passwordElId});
+          if (!hit) return;
+          const el = hit.el;
           el.focus();
-          const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+          const proto = (el.ownerDocument.defaultView?.HTMLInputElement || HTMLInputElement).prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
           if (desc && desc.set) desc.set.call(el, '');
           else el.value = '';
           el.dispatchEvent(new Event('input', { bubbles: true }));
         })()`,
-        true
+        'focusAndClearPassword'
       );
       await this.cdp('Input.insertText', { text: opts.password });
+
+      // Verify length > 0 locally without ever returning the plaintext password!
+      const pwEmpty = await this.evalJs<boolean>(
+        `(() => {
+          ${FIND_KORA_EL_HELPER}
+          const hit = findKoraElement(${passwordElId});
+          return Boolean(hit && (!hit.el.value || hit.el.value.length === 0));
+        })()`,
+        'checkPasswordPopulated'
+      );
+
+      if (pwEmpty) {
+        await this.evalJs(
+          `(() => {
+            ${FIND_KORA_EL_HELPER}
+            const hit = findKoraElement(${passwordElId});
+            if (!hit) return;
+            const el = hit.el;
+            el.focus();
+            const pw = ${JSON.stringify(opts.password)};
+            const proto = (el.ownerDocument.defaultView?.HTMLInputElement || HTMLInputElement).prototype;
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) desc.set.call(el, pw);
+            else el.value = pw;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: pw }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new Event('blur', { bubbles: true }));
+          })()`,
+          'fallbackSetPasswordLocally'
+        );
+      } else {
+        await this.evalJs(
+          `(() => {
+            ${FIND_KORA_EL_HELPER}
+            const hit = findKoraElement(${passwordElId});
+            if (!hit) return;
+            hit.el.dispatchEvent(new Event('change', { bubbles: true }));
+            hit.el.dispatchEvent(new Event('blur', { bubbles: true }));
+          })()`,
+          'dispatchPasswordChange'
+        );
+      }
       filledPassword = true;
     }
 
-    if (typeof opts.submitElementId === 'number') {
-      await this.clickElement(opts.submitElementId, speedMode, 'Inloggen');
+    if (typeof submitElId === 'number') {
+      await sleep(60);
+      await this.clickElement(submitElId, speedMode, 'Inloggen');
       submitted = true;
     }
 
@@ -713,7 +1047,7 @@ export class CdpDriver {
     }
     try {
       if (withSom) {
-        await this.webContents.executeJavaScript(SOM_OVERLAY_SCRIPT, true);
+        await this.evalJs(SOM_OVERLAY_SCRIPT, 'addSomOverlay').catch(() => undefined);
         await sleep(30);
       }
       try {
@@ -723,14 +1057,18 @@ export class CdpDriver {
         });
         return res.data;
       } catch {
-        const image = await this.webContents.capturePage();
+        const image = await withTimeout(
+          this.webContents.capturePage(),
+          10_000,
+          'capturePage'
+        );
         return image.toJPEG(quality).toString('base64');
       }
     } finally {
       if (withSom) {
-        await this.webContents
-          .executeJavaScript(REMOVE_SOM_OVERLAY_SCRIPT, true)
-          .catch(() => undefined);
+        await this.evalJs(REMOVE_SOM_OVERLAY_SCRIPT, 'removeSomOverlay').catch(
+          () => undefined
+        );
       }
     }
   }

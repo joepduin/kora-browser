@@ -214,6 +214,9 @@ export class AgentBrowserManager {
       }
       return { action: 'deny' };
     });
+    wc.on('will-prevent-unload', (e) => {
+      e.preventDefault();
+    });
 
     wc.on('did-start-loading', () => {
       entry.loading = true;

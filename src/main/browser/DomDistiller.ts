@@ -52,6 +52,7 @@ export interface DomSnapshot {
   textBlocks: string[];
   matrixGroups: MatrixGroup[];
   elements: DistilledElement[];
+  hasLoginForm: boolean;
   blockers: BlockerSignals;
   fingerprint: string;
   capturedAt: number;
@@ -64,9 +65,14 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     return c.length > n ? c.slice(0, n - 1) + '…' : c;
   };
 
+  function getDocWin(el) {
+    return (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
+  }
+
   function isVisible(el) {
     if (!el || el.nodeType !== 1) return false;
-    const style = window.getComputedStyle(el);
+    const win = getDocWin(el);
+    const style = win.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
       return false;
     }
@@ -76,33 +82,45 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     return true;
   }
 
-  function collectAllElements(root, out = []) {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  // Collect elements across main document, open shadow roots, and same-origin iframes
+  function collectAllEntries(root, offsetX = 0, offsetY = 0, out = []) {
+    const walker = (root.ownerDocument || document).createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
     let node = walker.currentNode;
     while (node) {
-      out.push(node);
+      out.push({ node, offsetX, offsetY });
       if (node.shadowRoot) {
-        collectAllElements(node.shadowRoot, out);
+        collectAllEntries(node.shadowRoot, offsetX, offsetY, out);
+      }
+      if (node.tagName === 'IFRAME' && isVisible(node)) {
+        try {
+          const iDoc = node.contentDocument;
+          if (iDoc && iDoc.documentElement) {
+            const ir = node.getBoundingClientRect();
+            collectAllEntries(iDoc.documentElement, offsetX + ir.left, offsetY + ir.top, out);
+          }
+        } catch {
+          // Cross-origin iframe — skip cleanly
+        }
       }
       node = walker.nextNode();
     }
     return out;
   }
 
-  // Clear stale tags
-  const allNodes = collectAllElements(document.documentElement);
-  for (const n of allNodes) {
-    if (n.hasAttribute && n.hasAttribute('data-kora-id')) {
-      n.removeAttribute('data-kora-id');
+  const allEntries = collectAllEntries(document.documentElement);
+  for (const entry of allEntries) {
+    if (entry.node.hasAttribute && entry.node.hasAttribute('data-kora-id')) {
+      entry.node.removeAttribute('data-kora-id');
     }
   }
 
-  const interactiveSelector = [
+  const standardSelector = [
     'a[href]',
     'button',
     'input:not([type="hidden"])',
     'select',
     'textarea',
+    'summary',
     '[role="button"]',
     '[role="link"]',
     '[role="radio"]',
@@ -113,31 +131,54 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     '[role="slider"]',
     '[role="switch"]',
     '[role="tab"]',
+    '[role="menuitem"]',
     '[contenteditable="true"]',
     '[draggable="true"]',
-    '[data-draggable="true"]'
+    '[data-draggable="true"]',
+    '[tabindex]:not([tabindex="-1"])',
+    '[onclick]'
   ].join(',');
 
-  function isInteractive(el) {
-    if (!el.matches || !isVisible(el)) return false;
-    if (el.matches(interactiveSelector)) return true;
+  function findHiddenLabelInput(labelEl) {
+    if (!labelEl || labelEl.tagName !== 'LABEL') return null;
+    const doc = labelEl.ownerDocument || document;
+    let target = null;
+    const forId = labelEl.getAttribute('for');
+    if (forId) {
+      target = doc.getElementById(forId);
+    }
+    if (!target) {
+      target = labelEl.querySelector('input[type="radio"], input[type="checkbox"]');
+    }
+    if (!target || (target.type !== 'radio' && target.type !== 'checkbox')) return null;
+    if (isVisible(target)) return null; // Visible input is tagged directly
+    return target;
+  }
+
+  function hasTaggedAncestor(el) {
+    let cur = el.parentElement;
+    while (cur) {
+      if (cur.hasAttribute && cur.hasAttribute('data-kora-candidate')) return true;
+      cur = cur.parentElement;
+    }
     return false;
   }
 
   function resolveLabel(el) {
+    const doc = el.ownerDocument || document;
     const aria = el.getAttribute('aria-label');
     if (aria) return trunc(aria, 100);
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
       const texts = labelledBy
         .split(/\\s+/)
-        .map((id) => document.getElementById(id)?.innerText || '')
+        .map((id) => doc.getElementById(id)?.innerText || '')
         .filter(Boolean)
         .join(' ');
       if (texts) return trunc(texts, 100);
     }
     if (el.id) {
-      const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      const lbl = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
       if (lbl && lbl.innerText) return trunc(lbl.innerText, 100);
     }
     const parentLabel = el.closest('label');
@@ -184,21 +225,77 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     return undefined;
   }
 
+  function classifyInteractive(el) {
+    if (!el.matches || !isVisible(el)) return null;
+    if (el.matches(standardSelector)) return { mode: 'standard' };
+    const hiddenInput = findHiddenLabelInput(el);
+    if (hiddenInput) return { mode: 'hidden-label', hiddenInput };
+
+    const tag = el.tagName;
+    if (tag === 'DIV' || tag === 'SPAN' || tag === 'LI' || tag === 'ARTICLE' || tag === 'SECTION' || tag === 'P' || tag === 'A') {
+      const win = getDocWin(el);
+      const style = win.getComputedStyle(el);
+      if (style.cursor !== 'pointer') return null;
+      const r = el.getBoundingClientRect();
+      if (r.width < 16 || r.height < 16 || r.width > window.innerWidth * 0.96 || r.height > 380) {
+        return null;
+      }
+      if (hasTaggedAncestor(el)) return null;
+      if (el.querySelector('a,button,input,select,textarea,[role="button"],[role="radio"],[role="checkbox"]')) {
+        return null;
+      }
+      const txt = clean(el.innerText || el.getAttribute('aria-label') || '');
+      if (!txt || txt.length > 140) return null;
+      return { mode: 'pointer-clickable' };
+    }
+    return null;
+  }
+
+  // Pass 1: gather candidate interactive entries
+  const rawCandidates = [];
+  for (const entry of allEntries) {
+    const kind = classifyInteractive(entry.node);
+    if (!kind) continue;
+    entry.node.setAttribute('data-kora-candidate', '1');
+    const r = entry.node.getBoundingClientRect();
+    const absTop = r.top + entry.offsetY;
+    const absBottom = r.bottom + entry.offsetY;
+    const inViewport = absBottom >= 0 && absTop <= window.innerHeight;
+    const tag = entry.node.tagName.toLowerCase();
+    const isFormOrAction = tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button' || kind.mode === 'hidden-label';
+    rawCandidates.push({
+      ...entry,
+      kind,
+      priority: (isFormOrAction ? 2 : 0) + (inViewport ? 1 : 0)
+    });
+  }
+
+  for (const c of rawCandidates) {
+    c.node.removeAttribute('data-kora-candidate');
+  }
+
+  // Cap at 160 elements to keep huge pages compact while prioritizing forms & viewport controls
+  let selectedCandidates = rawCandidates;
+  if (rawCandidates.length > 160) {
+    const sortedByPrio = [...rawCandidates].sort((a, b) => b.priority - a.priority);
+    const keepSet = new Set(sortedByPrio.slice(0, 160));
+    selectedCandidates = rawCandidates.filter((c) => keepSet.has(c));
+  }
+
   const elements = [];
   const nodeToId = new WeakMap();
   let nextId = 1;
 
-  for (const node of allNodes) {
-    if (!isInteractive(node)) continue;
-    // Skip nested interactive child when parent already interactive button/link unless form input
+  for (const item of selectedCandidates) {
+    const node = item.node;
     const tag = node.tagName.toLowerCase();
     const id = nextId++;
     node.setAttribute('data-kora-id', String(id));
     nodeToId.set(node, id);
 
     const rect = node.getBoundingClientRect();
-    const type = tag === 'input' ? (node.getAttribute('type') || 'text').toLowerCase() : undefined;
-    const role = node.getAttribute('role') || undefined;
+    let type = tag === 'input' ? (node.getAttribute('type') || 'text').toLowerCase() : undefined;
+    const role = node.getAttribute('role') || (item.kind.mode === 'pointer-clickable' ? 'button' : undefined);
     const label = resolveLabel(node);
     const questionContext = resolveQuestionContext(node);
 
@@ -206,7 +303,10 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     let checked = undefined;
     let options = undefined;
 
-    if (tag === 'input') {
+    if (item.kind.mode === 'hidden-label' && item.kind.hiddenInput) {
+      type = item.kind.hiddenInput.type;
+      checked = Boolean(item.kind.hiddenInput.checked);
+    } else if (tag === 'input') {
       if (type === 'checkbox' || type === 'radio') {
         checked = Boolean(node.checked);
       } else if (type === 'password') {
@@ -251,8 +351,8 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
       disabled: Boolean(node.disabled || node.getAttribute('aria-disabled') === 'true') || undefined,
       questionContext: questionContext && questionContext !== label ? questionContext : undefined,
       rect: {
-        x: Math.round(rect.left + rect.width / 2),
-        y: Math.round(rect.top + rect.height / 2),
+        x: Math.round(item.offsetX + rect.left + rect.width / 2),
+        y: Math.round(item.offsetY + rect.top + rect.height / 2),
         w: Math.round(rect.width),
         h: Math.round(rect.height)
       }
@@ -320,18 +420,51 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     }
   }
 
-  // Blocker heuristics (CAPTCHA / 2FA / Payment)
+  // Login form signal for Vault prompting
+  const hasPasswordInput = elements.some((e) => e.tag === 'input' && e.type === 'password');
+  const hasEmailOrUserInput = elements.some(
+    (e) =>
+      e.tag === 'input' &&
+      (e.type === 'email' ||
+        /e-?mail|user(name)?|gebruikersnaam|inlog/i.test((e.label || '') + ' ' + (e.placeholder || '')))
+  );
+  const hasLoginCue =
+    /log\s*in|sign\s*in|inloggen|aanmelden|wachtwoord/i.test(headings.join(' ')) ||
+    elements.some(
+      (e) =>
+        (e.tag === 'button' || e.role === 'button' || e.type === 'submit') &&
+        /log\s*in|sign\s*in|inloggen|aanmelden/i.test(e.label || '')
+    );
+  const hasLoginForm = hasPasswordInput || (hasEmailOrUserInput && hasLoginCue);
+
+  // Blocker heuristics (ignore invisible reCAPTCHA v3 badges!)
   const bodyText = (document.body?.innerText || '').toLowerCase();
   const reasons = [];
   let captchaDetected = false;
   let twoFactorDetected = false;
   let paymentFormDetected = false;
 
-  const captchaEl = document.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]');
-  if (captchaEl && isVisible(captchaEl)) {
+  const isInvisibleRecaptcha = (el) => {
+    if (!el) return false;
+    if (el.closest('.grecaptcha-badge')) return true;
+    if (el.getAttribute('data-size') === 'invisible') return true;
+    const src = (el.getAttribute('src') || '').toLowerCase();
+    if (src.includes('size=invisible') || (src.includes('recaptcha/api2/anchor') && src.includes('badge='))) {
+      return true;
+    }
+    return false;
+  };
+
+  const captchaCandidates = Array.from(
+    document.querySelectorAll(
+      '.g-recaptcha, .h-captcha, .cf-turnstile, iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/api2/anchor"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]'
+    )
+  ).filter((el) => isVisible(el) && !isInvisibleRecaptcha(el));
+
+  if (captchaCandidates.length > 0) {
     captchaDetected = true;
     reasons.push('Zichtbare CAPTCHA widget gedetecteerd');
-  } else if (/verify you are human|ik ben geen robot|bevestig dat u een mens bent|solve.*captcha/i.test(bodyText)) {
+  } else if (/verify you are human|ik ben geen robot|bevestig dat u een mens bent|solve.*captcha|checking your browser|just a moment\\.\\.\\./i.test(bodyText)) {
     captchaDetected = true;
     reasons.push('Menselijke verificatie / CAPTCHA tekst gedetecteerd');
   }
@@ -350,10 +483,16 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     reasons.push('Betaalformulier gedetecteerd');
   }
 
+  // Full-page fingerprint including scroll and ALL elements (prevents false loop triggers!)
   const fingerprintParts = [
     location.href,
-    headings.slice(0, 4).join('|'),
-    elements.slice(0, 30).map((e) => e.id + ':' + e.tag + ':' + e.label + ':' + (e.value || '') + ':' + (e.checked ?? '')).join(';')
+    String(Math.round(window.scrollY / 50)),
+    headings.slice(0, 6).join('|'),
+    alerts.join('|'),
+    textBlocks.slice(0, 8).join('|'),
+    elements
+      .map((e) => e.id + ':' + e.tag + ':' + e.label + ':' + (e.value || '') + ':' + (e.checked ?? '') + ':' + (e.disabled ?? ''))
+      .join(';')
   ];
   const fpStr = fingerprintParts.join('||');
   let hash = 0;
@@ -375,6 +514,7 @@ export const DISTILL_PAGE_SCRIPT = `(() => {
     textBlocks,
     matrixGroups,
     elements,
+    hasLoginForm,
     blockers: {
       captchaDetected,
       twoFactorDetected,
@@ -519,12 +659,7 @@ export function computeSnapshotDiff(
       old.disabled !== e.disabled ||
       old.id !== e.id
     ) {
-      // If only ID didn't change and values match -> truly unchanged; if ID changed but value same we still note or check match ratio
-      if (old.value === e.value && old.checked === e.checked && old.disabled === e.disabled) {
-        unchanged++;
-      } else {
-        changed.push(e);
-      }
+      changed.push(e);
     } else {
       unchanged++;
     }

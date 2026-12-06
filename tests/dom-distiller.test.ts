@@ -81,6 +81,7 @@ function makeSnapshot(overrides: Partial<DomSnapshot> = {}): DomSnapshot {
       paymentFormDetected: false,
       reasons: [],
     },
+    hasLoginForm: false,
     fingerprint: 'fp-1',
     capturedAt: Date.now(),
     ...overrides,
@@ -121,7 +122,24 @@ describe('DomDistiller', () => {
     expect(diffNewUrl.text).toContain('[PAGE]');
   });
 
-  it('highlights blocker alerts when CAPTCHA is detected', () => {
+  it('catches element ID shifts in computeSnapshotDiff instead of dropping elements', () => {
+    const prev = makeSnapshot();
+    const nextShifted = makeSnapshot({
+      elements: prev.elements.map((el) =>
+        el.id === 20 ? { ...el, id: 25 } : el
+      ),
+      fingerprint: 'fp-id-shift',
+    });
+
+    const diff = computeSnapshotDiff(prev, nextShifted);
+    expect(diff.isDiff).toBe(true);
+    expect(diff.text).toContain('[25] button "Volgende"');
+  });
+
+  it('highlights blocker alerts when CAPTCHA is detected and omits blockers when none are visible', () => {
+    const cleanText = formatDomSnapshot(makeSnapshot(), 'compact');
+    expect(cleanText).not.toContain('[BLOCKER]');
+
     const snap = makeSnapshot({
       blockers: {
         captchaDetected: true,

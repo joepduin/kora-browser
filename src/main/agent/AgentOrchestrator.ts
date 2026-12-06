@@ -36,6 +36,13 @@ import { VaultStore } from '../storage/VaultStore';
 export interface CdpDriverLike {
   captureSnapshot(): Promise<DomSnapshot>;
   clickElement(elementId: number, speedMode?: AgentSpeedMode, label?: string): Promise<void>;
+  clickByText?(text: string, speedMode?: AgentSpeedMode): Promise<string>;
+  clickCoords?(
+    x: number,
+    y: number,
+    speedMode?: AgentSpeedMode,
+    label?: string
+  ): Promise<void>;
   typeElement(
     elementId: number,
     text: string,
@@ -112,7 +119,7 @@ const BROWSER_TOOLS: OpenAIToolDefinition[] = [
     function: {
       name: 'batch_actions',
       description:
-        'Voer meerdere browser-acties in één beurt uit (bijv. alle survey-vragen op de pagina invullen + op Volgende klikken). Stopt automatisch zodra de URL verandert of een actie faalt.',
+        'Voer meerdere browser-acties in één beurt uit (bijv. alle survey-vragen op de pagina invullen + op Volgende klikken). Gebruik click met element_id, of click_text met zichtbare tekst als element_id niet werkt. Stopt automatisch zodra de URL verandert of een actie faalt.',
       parameters: {
         type: 'object',
         properties: {
@@ -126,6 +133,8 @@ const BROWSER_TOOLS: OpenAIToolDefinition[] = [
                   type: 'string',
                   enum: [
                     'click',
+                    'click_text',
+                    'click_coords',
                     'type',
                     'select',
                     'check',
@@ -144,6 +153,8 @@ const BROWSER_TOOLS: OpenAIToolDefinition[] = [
                 clear: { type: 'boolean' },
                 press_enter: { type: 'boolean' },
                 to_element_id: { type: 'integer' },
+                x: { type: 'number' },
+                y: { type: 'number' },
                 offset_x: { type: 'number' },
                 offset_y: { type: 'number' },
                 key: { type: 'string' },
@@ -211,14 +222,14 @@ const BROWSER_TOOLS: OpenAIToolDefinition[] = [
     function: {
       name: 'fill_credential',
       description:
-        'Vul veilig gebruikersnaam en wachtwoord uit de Password Vault lokaal in de browser in, zonder dat wachtwoorden naar de API gaan.',
+        'Vul veilig gebruikersnaam en wachtwoord uit de Password Vault lokaal in de browser in (ook bij 2-staps logins). Element-IDs zijn optioneel: als je ze weglaat detecteert Kora zelf automatisch het e-mail-, wachtwoord- en inlogknop-veld.',
       parameters: {
         type: 'object',
         properties: {
           vault_id: { type: 'string' },
-          username_element_id: { type: 'integer' },
-          password_element_id: { type: 'integer' },
-          submit_element_id: { type: 'integer' },
+          username_element_id: { type: 'integer', description: 'Optioneel: element_id van e-mail/gebruikersnaam-veld.' },
+          password_element_id: { type: 'integer', description: 'Optioneel: element_id van wachtwoord-veld.' },
+          submit_element_id: { type: 'integer', description: 'Optioneel: element_id van de inlog/verder-knop.' },
         },
         required: ['vault_id'],
       },
@@ -522,11 +533,73 @@ export class AgentOrchestrator {
       }));
   }
 
+  private buildVaultContextBlock(
+    agentId: string,
+    snapshot: DomSnapshot | null
+  ): string {
+    let hostname: string | undefined;
+    try {
+      if (snapshot?.url && snapshot.url !== 'about:blank') {
+        hostname = new URL(snapshot.url).hostname;
+      }
+    } catch {
+      hostname = undefined;
+    }
+
+    const { matched, allAuthorized } = this.vaultStore.matchCredentialsForPage(
+      agentId,
+      hostname,
+      snapshot?.title
+    );
+    const hasLoginForm = Boolean(snapshot?.hasLoginForm);
+
+    if (!hasLoginForm && matched.length === 0) {
+      return '';
+    }
+
+    const vaultStatus = this.vaultStore.getStatus();
+    if (!vaultStatus.unlocked) {
+      return '[VAULT LET OP] Er staat een inlogformulier op deze pagina, maar de Password Vault is vergrendeld. Roep request_user_help(blocker_type="login", reason="Ontgrendel de Password Vault zodat ik kan inloggen.") aan.';
+    }
+
+    if (matched.length > 0) {
+      const lines = [
+        '[VAULT LOGIN BESCHIKBAAR — GEBRUIK fill_credential!]',
+        'Er zijn opgeslagen inloggegevens voor deze site (gebruik fill_credential met het juiste vault_id; typ NOOIT zelf een verzonnen wachtwoord!):',
+      ];
+      for (const c of matched) {
+        lines.push(
+          `- vault_id="${c.id}" | titel="${c.title}" | domeinen=[${c.domains.join(', ')}] | gebruiker="${c.username}"`
+        );
+      }
+      lines.push(
+        `Tip: roep fill_credential(vault_id="${matched[0].id}") aan. Je mag username_element_id/password_element_id/submit_element_id weglaten voor automatische detectie.`
+      );
+      return lines.join('\n');
+    }
+
+    if (allAuthorized.length > 0) {
+      const lines = [
+        '[VAULT ACCOUNTS BESCHIKBAAR VOOR INLOGGEN]',
+        'Er zijn inlogvelden zichtbaar. Controleer of een van deze Vault-accounts bedoeld is en gebruik dan fill_credential(vault_id=...):',
+      ];
+      for (const c of allAuthorized) {
+        lines.push(
+          `- vault_id="${c.id}" | titel="${c.title}" | domeinen=[${c.domains.join(', ')}] | gebruiker="${c.username}"`
+        );
+      }
+      return lines.join('\n');
+    }
+
+    return '[GEEN VAULT-ACCOUNT] Er staan inlogvelden op de pagina maar geen gekoppeld account in de Password Vault. Roep request_user_help(blocker_type="login") aan als inloggen vereist is.';
+  }
+
   private buildWindowedAgentMessages(opts: {
     staticSystem: string;
     priorChatMessages: OpenAIMessage[];
     userPrompt: string;
     initialObservation: string;
+    currentObservationBlock?: string;
     turns: HistoryTurn[];
     compressedDigest: string[];
     taskPlan?: TaskPlanState;
@@ -538,13 +611,29 @@ export class AgentOrchestrator {
       messages.push(m);
     }
 
-    messages.push({
-      role: 'user',
-      content:
-        opts.turns.length === 0
-          ? `${opts.userPrompt}\n\n[HUIDIGE PAGINA]\n${opts.initialObservation}`
-          : opts.userPrompt,
-    });
+    if (opts.turns.length === 0) {
+      const text = `${opts.userPrompt}\n\n[HUIDIGE PAGINA]\n${opts.currentObservationBlock || opts.initialObservation}`;
+      if (opts.pendingScreenshot) {
+        messages.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: `${text}\n\n${opts.pendingScreenshot.note}` },
+            {
+              type: 'image_url',
+              image_url: {
+                url: `data:image/jpeg;base64,${opts.pendingScreenshot.base64}`,
+                detail: opts.pendingScreenshot.detail,
+              },
+            },
+          ],
+        });
+      } else {
+        messages.push({ role: 'user', content: text });
+      }
+      return messages;
+    }
+
+    messages.push({ role: 'user', content: opts.userPrompt });
 
     if (opts.taskPlan || opts.compressedDigest.length > 0) {
       const memParts: string[] = [];
@@ -563,29 +652,27 @@ export class AgentOrchestrator {
     }
 
     const recent = opts.turns.slice(-MAX_RECENT_TURNS);
-    recent.forEach((turn, idx) => {
-      const isLatestTurn = idx === recent.length - 1;
+    recent.forEach((turn) => {
       messages.push(turn.assistantMsg);
       for (const tm of turn.toolMsgs) {
-        if (isLatestTurn) {
-          messages.push(tm);
-        } else {
-          // Prune stale DOM snapshots from older turns to minimize token usage
-          const txt = typeof tm.content === 'string' ? tm.content : '';
-          const pruned = txt.replace(
-            /(\[PAGE(?: DIFF)?\][\s\S]*)$/,
-            '[oude pagina-observatie opgeschoond om tokens te besparen]'
-          );
-          messages.push({ ...tm, content: pruned });
-        }
+        // Strip verbose DOM snapshots from past tool responses; fresh full state is always provided at the end!
+        const txt = typeof tm.content === 'string' ? tm.content : '';
+        const pruned = txt.replace(
+          /(\[PAGE(?: DIFF)?\][\s\S]*)$/,
+          '[oude pagina-observatie opgeschoond om tokens te besparen]'
+        );
+        messages.push({ ...tm, content: pruned });
       }
     });
 
+    const liveText = `[HUIDIGE PAGINA — ACTUELE STAAT VOOR VOLGENDE ACTIE]\n${
+      opts.currentObservationBlock || opts.initialObservation
+    }`;
     if (opts.pendingScreenshot) {
       messages.push({
         role: 'user',
         content: [
-          { type: 'text', text: opts.pendingScreenshot.note },
+          { type: 'text', text: `${liveText}\n\n${opts.pendingScreenshot.note}` },
           {
             type: 'image_url',
             image_url: {
@@ -595,6 +682,8 @@ export class AgentOrchestrator {
           },
         ],
       });
+    } else {
+      messages.push({ role: 'user', content: liveText });
     }
 
     return messages;
@@ -1011,6 +1100,9 @@ export class AgentOrchestrator {
 
     let prevSnapshot: DomSnapshot | null = null;
     let initialObsText = '(Leeg tabblad about:blank — gebruik navigate om een website te openen.)';
+    let lastDiffNote = '';
+    let forceFullTextNext = false;
+
     if (currentUrl !== 'about:blank') {
       const cap = await this.captureAndCheckBlockers(agentId, driver);
       prevSnapshot = cap.snapshot;
@@ -1024,6 +1116,30 @@ export class AgentOrchestrator {
           (note ? `[Opmerking gebruiker: ${note}]\n` : '') + formatDomSnapshot(afterCap, 'compact');
       }
     }
+
+    const buildCurrentObservationBlock = (): string => {
+      const parts: string[] = [];
+      const vaultBlock = this.buildVaultContextBlock(agentId, prevSnapshot);
+      if (vaultBlock) parts.push(vaultBlock);
+
+      const tabs = this.browser.listTabs(agentId);
+      if (tabs.length > 1) {
+        parts.push(
+          `[TABBLADEN (${tabs.length})] ${tabs.map((t) => `${t.id}: "${t.title}" (${t.url})`).join(' | ')}`
+        );
+      }
+
+      if (lastDiffNote) {
+        parts.push(`[LAATSTE WIJZIGINGEN]\n${lastDiffNote}`);
+      }
+
+      if (prevSnapshot) {
+        parts.push(formatDomSnapshot(prevSnapshot, forceFullTextNext ? 'full_text' : 'compact'));
+      } else {
+        parts.push(initialObsText);
+      }
+      return parts.join('\n\n');
+    };
 
     const turns: HistoryTurn[] = [];
     const compressedDigest: string[] = [];
@@ -1047,11 +1163,16 @@ export class AgentOrchestrator {
       );
       opts.assistantMsg.modelUsed = endpoint.model;
 
+      const currentObservationBlock = buildCurrentObservationBlock();
+      forceFullTextNext = false;
+      lastDiffNote = '';
+
       const messages = this.buildWindowedAgentMessages({
         staticSystem,
         priorChatMessages: opts.priorChatMessages,
         userPrompt: opts.userContent,
         initialObservation: initialObsText,
+        currentObservationBlock,
         turns,
         compressedDigest,
         taskPlan: opts.chat.taskPlan,
@@ -1081,14 +1202,13 @@ export class AgentOrchestrator {
           driver = this.browser.getCdpDriver(agentId);
           const resumedSnap = await driver.captureSnapshot().catch(() => null);
           if (resumedSnap) {
-            const diff = computeSnapshotDiff(prevSnapshot, resumedSnap);
             prevSnapshot = resumedSnap;
+            lastFingerprint = resumedSnap.fingerprint;
+            sameFingerprintCount = 0;
             compressedDigest.push(
               `Gebruiker nam pauze en hervatte taak${note ? `: ${note}` : ''}`
             );
-            initialObsText =
-              (note ? `[Gebruiker na pauze: ${note}]\n` : '[Taak hervat door gebruiker]\n') +
-              diff.text;
+            lastDiffNote = note ? `[Gebruiker na pauze: ${note}]` : '[Taak hervat door gebruiker]';
           }
           continue;
         }
@@ -1115,6 +1235,12 @@ export class AgentOrchestrator {
       const toolResponseMsgs: OpenAIMessage[] = [];
       const turnSummaries: string[] = [];
       let finishedByTool = false;
+      const mutatingTurn = resp.toolCalls.some(
+        (tc) =>
+          tc.function.name === 'batch_actions' ||
+          tc.function.name === 'fill_credential' ||
+          tc.function.name === 'navigate'
+      );
 
       for (const tc of resp.toolCalls) {
         if (opts.ctrl.stopRequested) break;
@@ -1151,6 +1277,20 @@ export class AgentOrchestrator {
               if (actType === 'click' && elId !== undefined) {
                 await driver.clickElement(elId, opts.profile.speedMode);
                 results.push(`click[${elId}] ok`);
+              } else if (actType === 'click_text' && driver.clickByText) {
+                const clickedLabel = await driver.clickByText(
+                  String(act.text ?? act.value ?? ''),
+                  opts.profile.speedMode
+                );
+                results.push(`click_text("${clickedLabel}") ok`);
+              } else if (
+                actType === 'click_coords' &&
+                driver.clickCoords &&
+                typeof act.x === 'number' &&
+                typeof act.y === 'number'
+              ) {
+                await driver.clickCoords(act.x, act.y, opts.profile.speedMode);
+                results.push(`click_coords(${act.x},${act.y}) ok`);
               } else if (actType === 'type' && elId !== undefined) {
                 await driver.typeElement(elId, String(act.text ?? act.value ?? ''), {
                   clear: act.clear !== false,
@@ -1203,7 +1343,6 @@ export class AgentOrchestrator {
                 results.push(`onbekende actie ${actType}`);
               }
 
-              // Check if URL navigated mid-batch -> wait and stop remaining actions so agent observes new page
               await sleep(70);
               const urlNow = this.browser.getCurrentUrl(agentId);
               if (urlNow !== urlBefore) {
@@ -1219,8 +1358,9 @@ export class AgentOrchestrator {
             const cap = await this.captureAndCheckBlockers(agentId, driver);
             const diff = computeSnapshotDiff(prevSnapshot, cap.snapshot);
             prevSnapshot = cap.snapshot;
+            if (diff.isDiff) lastDiffNote = diff.text;
             stepSummary = note || `${results.length} acties (${results.slice(0, 3).join(', ')})`;
-            toolOutput = `Acties: ${results.join('; ')}\n\n${diff.text}`;
+            toolOutput = `Acties: ${results.join('; ')}`;
 
             if (cap.blocker) {
               const userNote = await this.pauseForUserHelp(
@@ -1231,9 +1371,9 @@ export class AgentOrchestrator {
               );
               driver = this.browser.getCdpDriver(agentId);
               const after = await driver.captureSnapshot();
-              const afterDiff = computeSnapshotDiff(prevSnapshot, after);
               prevSnapshot = after;
-              toolOutput += `\n\n[Gebruiker hervat${userNote ? `: ${userNote}` : ''}]\n${afterDiff.text}`;
+              lastDiffNote = userNote ? `[Gebruiker hervat: ${userNote}]` : '';
+              toolOutput += `\n[Gebruiker hervat${userNote ? `: ${userNote}` : ''}]`;
             }
           } else if (name === 'navigate') {
             const url = String(args.url ?? 'about:blank');
@@ -1242,8 +1382,9 @@ export class AgentOrchestrator {
             driver = this.browser.getCdpDriver(agentId);
             const cap = await this.captureAndCheckBlockers(agentId, driver);
             prevSnapshot = cap.snapshot;
+            lastDiffNote = '';
             stepSummary = `Open ${landed}`;
-            toolOutput = formatDomSnapshot(cap.snapshot, 'compact');
+            toolOutput = `Genavigeerd naar ${landed}.`;
 
             if (cap.blocker) {
               const userNote = await this.pauseForUserHelp(
@@ -1254,9 +1395,7 @@ export class AgentOrchestrator {
               );
               const after = await driver.captureSnapshot();
               prevSnapshot = after;
-              toolOutput =
-                `[Gebruiker hervat${userNote ? `: ${userNote}` : ''}]\n` +
-                formatDomSnapshot(after, 'compact');
+              toolOutput += ` [Gebruiker hervat${userNote ? `: ${userNote}` : ''}]`;
             }
           } else if (name === 'tab_manage') {
             const action = String(args.action ?? 'list');
@@ -1268,22 +1407,25 @@ export class AgentOrchestrator {
               driver = this.browser.getCdpDriver(agentId);
               const snap = await driver.captureSnapshot();
               prevSnapshot = snap;
+              lastDiffNote = '';
               stepSummary = `Nieuw tabblad geopend`;
-              toolOutput = `Tabs: ${JSON.stringify(opened.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url })))}\n\n${formatDomSnapshot(snap, 'compact')}`;
+              toolOutput = `Tabs: ${JSON.stringify(opened.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url })))}`;
             } else if (action === 'switch') {
               const sw = this.browser.switchTab(agentId, String(args.tab_id ?? ''));
               driver = this.browser.getCdpDriver(agentId);
               const snap = await driver.captureSnapshot();
               prevSnapshot = snap;
+              lastDiffNote = '';
               stepSummary = `Gewisseld naar tab ${sw.activeTabId}`;
-              toolOutput = `Actieve tab: ${sw.activeTabId}\n\n${formatDomSnapshot(snap, 'compact')}`;
+              toolOutput = `Actieve tab: ${sw.activeTabId}`;
             } else if (action === 'close') {
               const cl = this.browser.closeTab(agentId, String(args.tab_id ?? ''));
               driver = this.browser.getCdpDriver(agentId);
               const snap = await driver.captureSnapshot();
               prevSnapshot = snap;
+              lastDiffNote = '';
               stepSummary = `Tabblad gesloten`;
-              toolOutput = `Resterende tabs: ${cl.tabs.length}\n\n${formatDomSnapshot(snap, 'compact')}`;
+              toolOutput = `Resterende tabs: ${cl.tabs.length}`;
             } else {
               const tabs = this.browser.listTabs(agentId);
               stepSummary = `${tabs.length} tabbladen opgevraagd`;
@@ -1307,10 +1449,11 @@ export class AgentOrchestrator {
               };
               isScreenshotStep = true;
               stepSummary = `Screenshot vastgelegd (${detail})`;
-              toolOutput = formatDomSnapshot(snap, 'compact');
+              toolOutput = 'Screenshot vastgelegd en bijgevoegd.';
             } else {
+              forceFullTextNext = mode === 'full_text';
               stepSummary = `Pagina geïnspecteerd (${mode})`;
-              toolOutput = formatDomSnapshot(snap, mode === 'full_text' ? 'full_text' : 'compact');
+              toolOutput = `Pagina vernieuwd (${mode}).`;
             }
           } else if (name === 'fill_credential') {
             const vaultId = String(args.vault_id ?? '');
@@ -1338,8 +1481,9 @@ export class AgentOrchestrator {
             const snap = await driver.captureSnapshot();
             const diff = computeSnapshotDiff(prevSnapshot, snap);
             prevSnapshot = snap;
+            if (diff.isDiff) lastDiffNote = diff.text;
             stepSummary = `Vault login ingevuld (${secret.title})`;
-            toolOutput = `Ingevuld via Password Vault (${secret.title}): username=${res.filledUsername}, password=${res.filledPassword}, submitted=${res.submitted}.\n\n${diff.text}`;
+            toolOutput = `Ingevuld via Password Vault (${secret.title}): username=${res.filledUsername}, password=${res.filledPassword}, submitted=${res.submitted}.`;
           } else if (name === 'save_persona_fact') {
             const category = String(args.category ?? 'Overig');
             const fact = String(args.fact ?? '');
@@ -1386,7 +1530,8 @@ export class AgentOrchestrator {
             driver = this.browser.getCdpDriver(agentId);
             const snap = await driver.captureSnapshot();
             prevSnapshot = snap;
-            toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]\n${formatDomSnapshot(snap, 'compact')}`;
+            lastDiffNote = note ? `[Gebruiker hervat: ${note}]` : '';
+            toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]`;
           } else if (name === 'finish_task') {
             const summary = String(args.summary ?? 'Taak voltooid.');
             opts.assistantMsg.content = summary;
@@ -1453,41 +1598,43 @@ export class AgentOrchestrator {
         break;
       }
 
-      // Loop detection on unchanged fingerprint
-      const currentFp = prevSnapshot?.fingerprint ?? '';
-      if (currentFp && currentFp === lastFingerprint) {
-        sameFingerprintCount++;
-        if (sameFingerprintCount === 2 && !pendingScreenshot) {
-          escalateNextTurn = true;
-          try {
-            const b64 = await driver.captureScreenshot(true, 50);
-            pendingScreenshot = {
-              base64: b64,
-              detail: 'low',
-              note: 'Let op: pagina lijkt ongewijzigd na 2 stappen. Bekijk deze screenshot en kies een andere aanpak of vraag de gebruiker om hulp.',
-            };
-          } catch {
-            // ignore screenshot error
+      // Loop detection ONLY on page-mutating turns with unchanged full fingerprint
+      if (mutatingTurn) {
+        const currentFp = prevSnapshot?.fingerprint ?? '';
+        if (currentFp && currentFp === lastFingerprint) {
+          sameFingerprintCount++;
+          if (sameFingerprintCount === 2 && !pendingScreenshot) {
+            escalateNextTurn = true;
+            try {
+              const b64 = await driver.captureScreenshot(true, 50);
+              pendingScreenshot = {
+                base64: b64,
+                detail: 'low',
+                note: 'Let op: pagina lijkt ongewijzigd na 2 acties. Bekijk deze screenshot, probeer zo nodig click_text, scroll of inspect_page(mode="full_text"), of roep request_user_help aan.',
+              };
+            } catch {
+              // ignore screenshot error
+            }
+          } else if (sameFingerprintCount >= 4) {
+            const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
+              blockerType: 'loop',
+              reason:
+                'De agent komt op deze pagina al 4 pogingen niet verder. Neem de browser even over of geef een hint en klik op Hervat.',
+            });
+            sameFingerprintCount = 0;
+            if (note) {
+              compressedDigest.push(`Gebruiker hint na loop: ${note}`);
+            }
+            driver = this.browser.getCdpDriver(agentId);
+            const snap = await driver.captureSnapshot();
+            prevSnapshot = snap;
+            lastFingerprint = snap.fingerprint;
+            lastDiffNote = note ? `[Gebruiker hint: ${note}]` : '';
           }
-        } else if (sameFingerprintCount >= 3) {
-          const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
-            blockerType: 'loop',
-            reason:
-              'De agent komt op deze pagina al 3 stappen niet verder. Neem de browser even over of geef een hint en klik op Hervat.',
-          });
+        } else {
           sameFingerprintCount = 0;
-          if (note) {
-            compressedDigest.push(`Gebruiker hint na loop: ${note}`);
-          }
-          driver = this.browser.getCdpDriver(agentId);
-          const snap = await driver.captureSnapshot();
-          prevSnapshot = snap;
-          initialObsText =
-            (note ? `[Gebruiker hint: ${note}]\n` : '') + formatDomSnapshot(snap, 'compact');
+          lastFingerprint = currentFp;
         }
-      } else {
-        sameFingerprintCount = 0;
-        lastFingerprint = currentFp;
       }
     }
 

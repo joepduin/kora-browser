@@ -71,10 +71,31 @@ async function startSurveyServer() {
     }
 
     if (url.pathname === '/survey') {
+      const navLinks = Array.from({ length: 35 }, (_, i) => `<a href="#nav-${i}">Menu ${i}</a>`).join(' ');
       res.end(`<!doctype html>
       <html><body>
+        <nav aria-label="Hoofdmenu" style="font-size:12px;margin-bottom:8px;">${navLinks}</nav>
+        <div class="grecaptcha-badge" data-size="invisible" style="width:1px;height:1px;opacity:0;">reCAPTCHA v3</div>
         <h1>Klanttevredenheidsonderzoek</h1>
         <p id="logged-user"></p>
+
+        <div>
+          <p>Kies uw voorkeursplan:</p>
+          <div id="plan-card" role="button" tabindex="0" style="display:inline-block;padding:8px 14px;border:1px solid #444;cursor:pointer;background:#eef;">Kies Pro Plan</div>
+        </div>
+
+        <fieldset>
+          <legend>Abonnementstier</legend>
+          <label style="cursor:pointer;">
+            <input type="radio" id="tier-plus" name="tier" value="plus" style="position:absolute;width:1px;height:1px;opacity:0;" />
+            <span>Plus Pakket</span>
+          </label>
+          <label style="cursor:pointer;">
+            <input type="radio" id="tier-basic" name="tier" value="basic" style="position:absolute;width:1px;height:1px;opacity:0;" />
+            <span>Basis Pakket</span>
+          </label>
+        </fieldset>
+
         <fieldset>
           <legend>Hoe vaak winkelt u online?</legend>
           <label><input type="radio" name="freq" value="wekelijks" /> Wekelijks</label>
@@ -119,6 +140,11 @@ async function startSurveyServer() {
         <script>
           document.getElementById('logged-user').textContent =
             'Ingelogd als: ' + (localStorage.getItem('session_user') || 'gast');
+          let planSelected = false;
+          document.getElementById('plan-card').addEventListener('click', () => {
+            planSelected = true;
+            document.getElementById('plan-card').setAttribute('data-selected', 'true');
+          });
           let dragged = false;
           let dragging = false;
           const da = document.getElementById('drag-a');
@@ -138,6 +164,8 @@ async function startSurveyServer() {
             const payload = {
               user: localStorage.getItem('session_user'),
               cookie: document.cookie,
+              planSelected,
+              tier: document.querySelector('input[name="tier"]:checked')?.value || '',
               freq: document.querySelector('input[name="freq"]:checked')?.value || '',
               netflix: document.getElementById('svc-netflix').checked,
               prov: document.getElementById('prov').value,
@@ -195,7 +223,26 @@ async function startMockOpenAIServer(surveyBaseUrl) {
       const body = JSON.parse(raw);
       capturedPayloads.push(raw);
 
-      const sysMsg = String(body.messages?.[0]?.content || '');
+      const msgs = Array.isArray(body.messages) ? body.messages : [];
+      const sysMsg = String(msgs[0]?.content || '');
+      const allText = msgs
+        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')))
+        .join('\n');
+      const lastUserMsg = [...msgs].reverse().find((m) => m.role === 'user');
+      const pageText =
+        typeof lastUserMsg?.content === 'string'
+          ? lastUserMsg.content
+          : JSON.stringify(lastUserMsg?.content || '');
+      const findId = (regex) => {
+        for (const line of pageText.split('\n')) {
+          if (regex.test(line)) {
+            const m = line.match(/\[(\d+)\]/);
+            if (m) return Number(m[1]);
+          }
+        }
+        throw new Error(`Missing element matching ${regex} in:\n${pageText}`);
+      };
+
       const isAgent2 = sysMsg.includes('Agent E2E 2');
       const key = isAgent2 ? 'agent2' : 'agent1';
       const step = turnCounters[key]++;
@@ -219,9 +266,11 @@ async function startMockOpenAIServer(surveyBaseUrl) {
             ],
           };
         } else if (step === 1) {
-          // Find vault_id from system prompt
-          const m = sysMsg.match(/vault_id="([^"]+)"[^\n]*Agent1/);
+          // Verify dynamic Vault prompt is present and call fill_credential WITHOUT explicit element IDs (auto-detect!)
+          const m = allText.match(/vault_id="([^"]+)"[^\n]*Agent1/);
           const vaultId = m ? m[1] : '';
+          assert.ok(vaultId, 'Expected vault_id for Agent1 in LLM prompt');
+          assert.ok(pageText.includes('[VAULT LOGIN BESCHIKBAAR'), 'Expected dynamic [VAULT LOGIN BESCHIKBAAR] hint on login page');
           message = {
             role: 'assistant',
             content: '',
@@ -233,18 +282,13 @@ async function startMockOpenAIServer(surveyBaseUrl) {
                   name: 'fill_credential',
                   arguments: JSON.stringify({
                     vault_id: vaultId,
-                    username_element_id: 1,
-                    password_element_id: 2,
-                    submit_element_id: 3,
                   }),
                 },
               },
             ],
           };
         } else if (step === 2) {
-          // Element IDs on /survey:
-          // 1: radio Wekelijks, 2: radio Maandelijks, 3: chk Netflix, 4: chk Spotify,
-          // 5: select prov, 6: range score, 7: drag-a, 8: textarea notes, 9: link extra, 10: submit-survey
+          // On /survey (below 35 nav links + invisible grecaptcha badge): test click_text on React cursor:pointer div + save_persona_fact
           message = {
             role: 'assistant',
             content: '',
@@ -261,6 +305,33 @@ async function startMockOpenAIServer(surveyBaseUrl) {
                 },
               },
               {
+                id: 'a1_card',
+                type: 'function',
+                function: {
+                  name: 'batch_actions',
+                  arguments: JSON.stringify({
+                    note: 'Klik op React voorkeursplan kaart',
+                    actions: [{ type: 'click_text', text: 'Kies Pro Plan' }],
+                  }),
+                },
+              },
+            ],
+          };
+        } else if (step === 3) {
+          // Turn 3 on SAME /survey URL: full [PAGE] element IDs must still be visible below the 35-link navbar!
+          const tierPlusId = findId(/Plus Pakket/i);
+          const freqId = findId(/Wekelijks/i);
+          const netflixId = findId(/Netflix/i);
+          const provId = findId(/select.*Provincie|Provincie/i);
+          const scoreId = findId(/range|Tevredenheid/i);
+          const dragId = findId(/Prioriteit 1/i);
+          const notesId = findId(/textarea/i);
+          const submitId = findId(/Verstuur antwoorden/i);
+          message = {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
                 id: 'a1_batch',
                 type: 'function',
                 function: {
@@ -268,20 +339,21 @@ async function startMockOpenAIServer(surveyBaseUrl) {
                   arguments: JSON.stringify({
                     note: 'Complete survey in één batch invullen',
                     actions: [
-                      { type: 'check', element_id: 1, checked: true },
-                      { type: 'check', element_id: 3, checked: true },
-                      { type: 'select', element_id: 5, value: 'Utrecht' },
-                      { type: 'slider', element_id: 6, value: 9 },
-                      { type: 'drag', element_id: 7, offset_x: 0, offset_y: 44 },
-                      { type: 'type', element_id: 8, text: 'Zeer tevreden, heb ook een hond Bo.' },
-                      { type: 'click', element_id: 10 },
+                      { type: 'click', element_id: tierPlusId },
+                      { type: 'check', element_id: freqId, checked: true },
+                      { type: 'check', element_id: netflixId, checked: true },
+                      { type: 'select', element_id: provId, value: 'Utrecht' },
+                      { type: 'slider', element_id: scoreId, value: 9 },
+                      { type: 'drag', element_id: dragId, offset_x: 0, offset_y: 44 },
+                      { type: 'type', element_id: notesId, text: 'Zeer tevreden, heb ook een hond Bo.' },
+                      { type: 'click', element_id: submitId },
                     ],
                   }),
                 },
               },
             ],
           };
-        } else if (step === 3) {
+        } else if (step === 4) {
           message = {
             role: 'assistant',
             content: '',
@@ -330,8 +402,9 @@ async function startMockOpenAIServer(surveyBaseUrl) {
             ],
           };
         } else if (step === 1) {
-          const m = sysMsg.match(/vault_id="([^"]+)"[^\n]*Agent2/);
+          const m = allText.match(/vault_id="([^"]+)"[^\n]*Agent2/);
           const vaultId = m ? m[1] : '';
+          assert.ok(vaultId, 'Expected vault_id for Agent2 in LLM prompt');
           message = {
             role: 'assistant',
             content: '',
@@ -343,9 +416,6 @@ async function startMockOpenAIServer(surveyBaseUrl) {
                   name: 'fill_credential',
                   arguments: JSON.stringify({
                     vault_id: vaultId,
-                    username_element_id: 1,
-                    password_element_id: 2,
-                    submit_element_id: 3,
                   }),
                 },
               },
@@ -667,6 +737,8 @@ async function run() {
     assert.equal(survey.submissions.length, 1, 'Expected 1 survey submission from Agent 1');
     const sub = survey.submissions[0];
     assert.equal(sub.user, 'agent1@test.nl');
+    assert.equal(sub.planSelected, true, 'Expected React cursor:pointer div card to be clicked via click_text');
+    assert.equal(sub.tier, 'plus', 'Expected sr-only hidden radio inside <label> to be selected');
     assert.equal(sub.freq, 'wekelijks');
     assert.equal(sub.netflix, true);
     assert.equal(sub.prov, 'Utrecht');

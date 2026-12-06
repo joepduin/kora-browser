@@ -60,12 +60,16 @@ async function startMockOpenAIServer(
 function makeMockBrowser(): {
   backend: BrowserBackend;
   injectedSecrets: Array<{ username: string; password: string }>;
+  fillCredentialCalls: Array<Record<string, unknown>>;
+  clickTextLogs: string[];
   batchLogs: string[];
   setPage: (url: string, stepIndex: number) => void;
 } {
   let currentUrl = 'https://survey.local/login';
   let pageStep = 0;
   const injectedSecrets: Array<{ username: string; password: string }> = [];
+  const fillCredentialCalls: Array<Record<string, unknown>> = [];
+  const clickTextLogs: string[] = [];
   const batchLogs: string[] = [];
 
   const driver: CdpDriverLike = {
@@ -84,6 +88,7 @@ function makeMockBrowser(): {
           { id: 3, tag: 'button', label: 'Volgende', rect: { x: 50, y: 150, w: 120, h: 34 } },
         ],
         blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+        hasLoginForm: currentUrl.includes('login') || currentUrl.includes('signin'),
         fingerprint: `fp-${currentUrl}-${pageStep}`,
         capturedAt: Date.now(),
       };
@@ -91,6 +96,10 @@ function makeMockBrowser(): {
     async clickElement(id) {
       batchLogs.push(`click:${id}`);
       pageStep++;
+    },
+    async clickByText(text) {
+      clickTextLogs.push(text);
+      return text;
     },
     async typeElement(id, text) {
       batchLogs.push(`type:${id}:${text}`);
@@ -112,6 +121,11 @@ function makeMockBrowser(): {
     async pressKey() {},
     async scroll() {},
     async fillCredentialLocally(opts) {
+      fillCredentialCalls.push({
+        usernameElementId: opts.usernameElementId,
+        passwordElementId: opts.passwordElementId,
+        submitElementId: opts.submitElementId,
+      });
       injectedSecrets.push({ username: opts.username, password: opts.password });
       currentUrl = 'https://survey.local/questions';
       pageStep = 1;
@@ -146,6 +160,8 @@ function makeMockBrowser(): {
   return {
     backend,
     injectedSecrets,
+    fillCredentialCalls,
+    clickTextLogs,
     batchLogs,
     setPage: (url, step) => {
       currentUrl = url;
@@ -340,6 +356,7 @@ describe('AgentOrchestrator', () => {
     expect(mockBrowser.injectedSecrets).toEqual([
       { username: 'bram@survey.local', password: vaultPassword },
     ]);
+    expect(JSON.stringify(capturedPayloads[0])).toContain('[VAULT LOGIN BESCHIKBAAR');
     for (const reqPayload of capturedPayloads) {
       expect(JSON.stringify(reqPayload)).not.toContain(vaultPassword);
     }
@@ -352,10 +369,24 @@ describe('AgentOrchestrator', () => {
     const updatedInfo = dataStore.getAgentInfoMarkdown(profile.id);
     expect(updatedInfo).toContain('Heeft een labrador genaamd Rocco');
 
-    // 4. Rolling context pruning verified on later calls
+    // 4. Rolling context pruning verified on later calls while current [PAGE] stays complete
+    const getLastUserText = (payload: Record<string, unknown>) => {
+      const msgs = payload.messages as Array<{ role: string; content: unknown }>;
+      const last = msgs[msgs.length - 1];
+      return typeof last?.content === 'string' ? last.content : JSON.stringify(last?.content || '');
+    };
+    const turn2LiveText = getLastUserText(capturedPayloads[2]);
+    expect(turn2LiveText).toContain('[HUIDIGE PAGINA');
+    expect(turn2LiveText).toContain('[PAGE]');
+    expect(turn2LiveText).toContain('[3] button "Volgende"');
+
     const lastPayload = capturedPayloads[capturedPayloads.length - 1];
     const lastSerialized = JSON.stringify(lastPayload);
-    expect(lastSerialized).toContain('oude pagina-observatie opgeschoond');
+    const lastLiveText = getLastUserText(lastPayload);
+    expect(lastSerialized).toContain('[EERDERE STAPPEN]');
+    expect(lastSerialized).not.toContain('"id":"tc_1"');
+    expect(lastLiveText).toContain('[HUIDIGE PAGINA');
+    expect(lastLiveText).toContain('[3] button "Volgende"');
 
     // 5. Dual-model escalated to strong-vision when screenshot was attached (idx 6 after idx 5 inspect_page screenshot)
     expect(capturedPayloads[0].model).toBe('worker-mini');
@@ -363,5 +394,210 @@ describe('AgentOrchestrator', () => {
 
     // 6. Final summary recorded
     expect(doneEvents[0]).toBe('Survey succesvol ingevuld!');
+  });
+
+  it('prompts Vault dynamically after navigation, skips loop-pause on meta turns, and forwards click_text / auto-detected fill_credential', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const dynamicSecret = 'DynamicVaultSecret!456';
+    const cred = vaultStore.saveCredential({
+      title: 'Survey Portal',
+      domains: ['survey.local'],
+      username: 'bram@survey.local',
+      password: dynamicSecret,
+      scope: 'all',
+      allowedAgentIds: [],
+    });
+
+    const mockBrowser = makeMockBrowser();
+    mockBrowser.setPage('about:blank', 0);
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 25 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'dyn_0',
+                    type: 'function',
+                    function: {
+                      name: 'navigate',
+                      arguments: JSON.stringify({ url: 'https://survey.local/signin' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 250, completion_tokens: 25 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'dyn_1',
+                    type: 'function',
+                    function: {
+                      name: 'fill_credential',
+                      arguments: JSON.stringify({ vault_id: cred.id }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      // 5 consecutive non-mutating meta turns on static fingerprint -> must NOT trigger false loop pause
+      if (idx >= 2 && idx <= 6) {
+        const isFact = idx % 2 === 0;
+        return {
+          model,
+          usage: { prompt_tokens: 240, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: `dyn_meta_${idx}`,
+                    type: 'function',
+                    function: {
+                      name: isFact ? 'save_persona_fact' : 'update_task_plan',
+                      arguments: JSON.stringify(
+                        isFact
+                          ? { category: 'Werk', fact: `Logistiek coördinator stap ${idx}` }
+                          : { goal: 'Survey afronden', steps: ['Inloggen', 'Vragen invullen'] }
+                      ),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 7) {
+        return {
+          model,
+          usage: { prompt_tokens: 240, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'dyn_click_text',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Klik op Volgende via tekst',
+                        actions: [{ type: 'click_text', text: 'Volgende' }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 250, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'dyn_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Dynamische login en meta-stappen afgerond!' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock OpenAI',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'mock-key',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+
+    const { profile } = dataStore.createAgent({
+      name: 'Bram Dynamic',
+      providerId: prov.id,
+      workerModel: 'worker-mini',
+      dualModelEnabled: false,
+      autoSaveFacts: true,
+    });
+
+    const chats = dataStore.listChats(profile.id);
+    const doneEvents: string[] = [];
+
+    const orchestrator = new AgentOrchestrator(dataStore, vaultStore, mockBrowser.backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done') doneEvents.push(ev.message?.content || '');
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orchestrator.sendMessage({
+      agentId: profile.id,
+      chatId: chats[0].id,
+      content: 'Ga naar het portaal en log in.',
+      mode: 'browser',
+    });
+
+    // Dynamic Vault prompt surfaced on Turn 1 after navigating to /signin, without password leak
+    expect(JSON.stringify(capturedPayloads[1])).toContain('[VAULT LOGIN BESCHIKBAAR');
+    for (const reqPayload of capturedPayloads) {
+      expect(JSON.stringify(reqPayload)).not.toContain(dynamicSecret);
+    }
+
+    // fill_credential called without explicit element IDs
+    expect(mockBrowser.fillCredentialCalls).toHaveLength(1);
+    expect(mockBrowser.fillCredentialCalls[0]).toEqual({
+      usernameElementId: undefined,
+      passwordElementId: undefined,
+      submitElementId: undefined,
+    });
+
+    // click_text tool routed cleanly and meta turns did not trigger false loop pause
+    expect(mockBrowser.clickTextLogs).toContain('Volgende');
+    expect(doneEvents[0]).toBe('Dynamische login en meta-stappen afgerond!');
   });
 });

@@ -178,12 +178,19 @@ export async function requestChatCompletion(
       throw new Error('Geannuleerd door gebruiker.');
     }
 
+    const timeoutCtrl = new AbortController();
+    const timer = setTimeout(() => timeoutCtrl.abort(new Error('API timeout (90s)')), 90_000);
+    const onParentAbort = () => timeoutCtrl.abort(req.signal?.reason);
+    if (req.signal) {
+      req.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify(bodyObj),
-        signal: req.signal,
+        signal: timeoutCtrl.signal,
       });
 
       if (!res.ok) {
@@ -334,6 +341,11 @@ export async function requestChatCompletion(
       lastError = err instanceof Error ? err : new Error(String(err));
       if (attempt < maxAttempts - 1) {
         await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+      }
+    } finally {
+      clearTimeout(timer);
+      if (req.signal) {
+        req.signal.removeEventListener('abort', onParentAbort);
       }
     }
   }
