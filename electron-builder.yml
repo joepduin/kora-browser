@@ -16,8 +16,8 @@ win:
       arch:
         - x64
   icon: build/icon.ico
-  artifactName: "${productName}-${version}-win-${arch}-${target}.${ext}"
 nsis:
+  artifactName: "${productName}-${version}-win-${arch}-nsis.${ext}"
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
