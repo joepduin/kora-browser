@@ -1015,7 +1015,7 @@ export class AgentOrchestrator {
         '6. REALISTISCH BIJ MEERKEUZE: Selecteer bij checkboxes/meerdere tekstvakken ca. 2 tot 4 passende opties (niet alles, tenzij vereist).',
         '7. KORTE MENSELIJKE OPEN ANTWOORDEN: Schrijf bij open vragen één korte, natuurlijke zin of paar woorden (4-15 woorden, bijv. "Prima prijs-kwaliteit en snelle levering."), geen AI-opstel.',
         '8. CONSISTENTIE & REALISME: Kies normale, geloofwaardige consumentenaantallen (bijv. 2-4 paar schoenen), zeg Akkoord op eerlijkheidsbeloftes, geef aan (mede)beslisser te zijn en controleer altijd info.md + [EERDERE ANTWOORDEN IN DEZE ENQUÊTE].',
-        '9. WIDGETS, VAULT & ZELF LEREND: Gebruik batch_actions (ook in cross-origin iframes: drag, slider, click_text, scroll), tab_manage bij [NIEUW TABBLAD GEOPEND], fill_credential bij Vault-logins, save_persona_fact voor blijvende feiten, en save_survey_learning voor domeinpatronen.',
+        '9. WIDGETS, VAULT & ZELF LEREND: Gebruik batch_actions (ook in cross-origin iframes: drag, slider, click_text, scroll), tab_manage bij [NIEUW TABBLAD GEOPEND] of om tussen portaal-/enquêtetabs te wisselen (action="switch"/"close") en lege popup-tabs te sluiten, fill_credential bij Vault-logins, save_persona_fact voor blijvende feiten, en save_survey_learning voor domeinpatronen.',
         '10. HERSTEL & VOLTOOIEN: Gebruik request_user_help UITSLUITEND bij CAPTCHA, 2FA, betaalmuur, ontbrekende Vault-login of na 5 eigen pogingen (Escape/cookies sluiten/scroll/click_text/click_coords/screenshot). Stop nooit halverwege; roep finish_task pas aan op bedank-/eindpagina of officiële screenout.'
       );
 
@@ -1682,6 +1682,15 @@ export class AgentOrchestrator {
         initialObsText =
           (note ? `[Opmerking gebruiker: ${note}]\n` : '') + formatDomSnapshot(afterCap, 'compact');
       }
+    } else {
+      const openOtherTabs = this.browser
+        .listTabs(agentId)
+        .filter((t) => t.url && t.url !== 'about:blank');
+      if (openOtherTabs.length > 0) {
+        initialObsText = `(Huidig tabblad staat op about:blank, maar er staan nog ${openOtherTabs.length} andere tabbladen open: ${openOtherTabs
+          .map((t) => `${t.id} (${t.url})`)
+          .join(', ')}. Gebruik tab_manage(action="switch") om te wisselen of navigate om een URL te openen.)`;
+      }
     }
 
     const buildCurrentObservationBlock = (): string => {
@@ -1723,8 +1732,14 @@ export class AgentOrchestrator {
 
       const tabs = this.browser.listTabs(agentId);
       if (tabs.length > 1) {
+        const activeId = this.browser.getActiveTabId?.(agentId) ?? null;
         parts.push(
-          `[TABBLADEN (${tabs.length})] ${tabs.map((t) => `${t.id}: "${t.title}" (${t.url})`).join(' | ')}`
+          `[TABBLADEN (${tabs.length})] ${tabs
+            .map(
+              (t) =>
+                `${t.id}${t.id === activeId ? ' (ACTIEF)' : ''}${t.loading ? ' [laadt…]' : ''}: "${t.title}" (${t.url})`
+            )
+            .join(' | ')}`
         );
       }
 
@@ -1880,6 +1895,7 @@ export class AgentOrchestrator {
     let retryAfterGuard = false;
     let hasUserCorrection = false;
     let prematureStopNudges = 0;
+    let blankPopupStopNudges = 0;
     let prematureFinishRejects = 0;
     let lastFingerprint = prevSnapshot?.fingerprint ?? '';
     let lastUrl = prevSnapshot?.url ?? '';
@@ -1906,9 +1922,21 @@ export class AgentOrchestrator {
           const fpStarted = Date.now();
           this.setRunStatus(opts.ctrl, 'running', fpAction.reason);
           try {
+            const activeTabBeforeFast = this.browser.getActiveTabId?.(agentId) ?? null;
             await driver.clickElement(fpAction.elementId, opts.profile.speedMode, fpAction.reason);
             await sleep(160);
-            await this.browser.waitForLoad(agentId, undefined, 4000);
+            const activeTabAfterFast = this.browser.getActiveTabId?.(agentId) ?? null;
+            if (
+              activeTabAfterFast &&
+              activeTabBeforeFast &&
+              activeTabAfterFast !== activeTabBeforeFast
+            ) {
+              await this.browser.waitForLoad(agentId, undefined, 7000);
+              newTabNotice =
+                '[NIEUW TABBLAD GEOPEND] De actie opende een nieuw tabblad; Kora is automatisch naar dat nieuwe survey-tabblad overgeschakeld.';
+            } else {
+              await this.browser.waitForLoad(agentId, undefined, 4000);
+            }
             driver = this.browser.getCdpDriver(agentId);
             const cap = await this.captureAndCheckBlockers(agentId, driver);
             lastDiffResult = computeQuestionDiff(prevSnapshot, cap.snapshot);
@@ -2097,6 +2125,25 @@ export class AgentOrchestrator {
             '[NIET STOPPEN — ENQUÊTE LOOPT NOG!] Je stuurde alleen tekst zonder browser-actie terwijl er nog actieve enquêtevragen of een Volgende-knop op de pagina staan. Ga ZELFSTANDIG DOOR met batch_actions totdat de gehele enquête volledig is afgerond (bedank-/eindpagina of officiële screenout). Roep finish_task pas aan als alles écht klaar is.';
           continue;
         }
+        const activeIsBlank =
+          !prevSnapshot ||
+          !prevSnapshot.url ||
+          prevSnapshot.url === 'about:blank' ||
+          prevSnapshot.elements.length === 0;
+        const activeIdNow = this.browser.getActiveTabId?.(agentId) ?? null;
+        const hasOtherRealTab = this.browser
+          .listTabs(agentId)
+          .some((t) => t.id !== activeIdNow && t.url && t.url !== 'about:blank');
+        if (!allowEarlyStop && activeIsBlank && hasOtherRealTab && blankPopupStopNudges < 2) {
+          blankPopupStopNudges++;
+          escalateNextTurn = true;
+          olderSummaryLines.push(
+            `Tekst zonder tool-aanroep genegeerd op leeg tabblad terwijl andere tab open staat (poging ${blankPopupStopNudges}/2)`
+          );
+          recoveryHint =
+            '[NIET STOPPEN OP LEEG TABBLAD!] Dit tabblad is nog leeg (about:blank), maar er staat nog een ander tabblad open. Wacht kort met batch_actions(wait) of inspect_page(mode="compact"), of sluit dit lege tabblad met tab_manage(action="close") / wissel met tab_manage(action="switch") terug naar het portaal-tabblad om door te gaan.';
+          continue;
+        }
         if (resp.content) {
           opts.assistantMsg.content = resp.content;
         } else if (!opts.assistantMsg.content) {
@@ -2164,6 +2211,7 @@ export class AgentOrchestrator {
             let batchHadError = false;
             let hadAnswerInteraction = false;
             let lastAnswerElId: number | undefined;
+            let switchedToNewTab = false;
 
             for (let aIdx = 0; aIdx < actions.length; aIdx++) {
               if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
@@ -2179,7 +2227,14 @@ export class AgentOrchestrator {
                   (tabNowCheck && activeTabBefore && tabNowCheck !== activeTabBefore) ||
                   urlNowCheck !== urlBefore
                 ) {
-                  await this.browser.waitForLoad(agentId, undefined, 5000);
+                  if (tabNowCheck && activeTabBefore && tabNowCheck !== activeTabBefore) {
+                    switchedToNewTab = true;
+                    await this.browser.waitForLoad(agentId, undefined, 7000);
+                    newTabNotice =
+                      '[NIEUW TABBLAD GEOPEND] De actie opende een nieuw tabblad; Kora is automatisch naar dat nieuwe survey-tabblad overgeschakeld.';
+                  } else {
+                    await this.browser.waitForLoad(agentId, undefined, 5000);
+                  }
                   results.push('(pagina al genavigeerd, Volgende overgeslagen)');
                   break;
                 }
@@ -2439,6 +2494,7 @@ export class AgentOrchestrator {
 
               const activeTabNow = this.browser.getActiveTabId?.(agentId) ?? null;
               if (activeTabNow && activeTabBefore && activeTabNow !== activeTabBefore) {
+                switchedToNewTab = true;
                 await this.browser.waitForLoad(agentId, undefined, 7000);
                 driver = this.browser.getCdpDriver(agentId);
                 newTabNotice =
@@ -2456,10 +2512,53 @@ export class AgentOrchestrator {
             }
 
             await sleep(guardBlockedSubmit ? 100 : 280);
+            const activeTabPost = this.browser.getActiveTabId?.(agentId) ?? null;
+            if (
+              !switchedToNewTab &&
+              activeTabPost &&
+              activeTabBefore &&
+              activeTabPost !== activeTabBefore
+            ) {
+              switchedToNewTab = true;
+              await this.browser.waitForLoad(agentId, undefined, 7000);
+              newTabNotice =
+                '[NIEUW TABBLAD GEOPEND] De actie opende een nieuw tabblad; Kora is automatisch naar dat nieuwe survey-tabblad overgeschakeld.';
+              results.push('(nieuw tabblad vertraagd geopend en geactiveerd)');
+            }
             await this.browser.waitForLoad(agentId, undefined, 4000);
             await sleep(guardBlockedSubmit ? 40 : 120);
+            const activeTabPost2 = this.browser.getActiveTabId?.(agentId) ?? null;
+            if (
+              !switchedToNewTab &&
+              activeTabPost2 &&
+              activeTabBefore &&
+              activeTabPost2 !== activeTabBefore
+            ) {
+              switchedToNewTab = true;
+              await this.browser.waitForLoad(agentId, undefined, 7000);
+              newTabNotice =
+                '[NIEUW TABBLAD GEOPEND] De actie opende een nieuw tabblad; Kora is automatisch naar dat nieuwe survey-tabblad overgeschakeld.';
+              results.push('(nieuw tabblad na korte vertraging geopend en geactiveerd)');
+            }
             driver = this.browser.getCdpDriver(agentId);
-            const cap = await this.captureAndCheckBlockers(agentId, driver);
+            let cap = await this.captureAndCheckBlockers(agentId, driver);
+            if (
+              switchedToNewTab &&
+              (!cap.snapshot.url || cap.snapshot.url === 'about:blank') &&
+              cap.snapshot.elements.length === 0
+            ) {
+              await this.browser.waitForLoad(agentId, undefined, 3500);
+              driver = this.browser.getCdpDriver(agentId);
+              cap = await this.captureAndCheckBlockers(agentId, driver);
+              if (
+                (!cap.snapshot.url || cap.snapshot.url === 'about:blank') &&
+                cap.snapshot.elements.length === 0 &&
+                this.browser.listTabs(agentId).length > 1
+              ) {
+                recoveryHint =
+                  '[LEEG POPUP-TABBLAD] Het geopende tabblad staat nog op about:blank zonder elementen. Wacht nog even met batch_actions(wait) of inspect_page(mode="compact"), of sluit dit tabblad met tab_manage(action="close") om terug te keren naar het portaal-tabblad.';
+              }
+            }
             lastDiffResult = computeQuestionDiff(prevSnapshot, cap.snapshot);
             prevSnapshot = cap.snapshot;
             if (batchHadError) stepOk = false;
@@ -2497,6 +2596,7 @@ export class AgentOrchestrator {
             prevSnapshot = cap.snapshot;
             lastDiffResult = null;
             prematureStopNudges = 0;
+            blankPopupStopNudges = 0;
             prematureFinishRejects = 0;
             stepSummary = `Open ${landed}`;
             toolOutput = `Genavigeerd naar ${landed}.`;
@@ -2533,30 +2633,67 @@ export class AgentOrchestrator {
               driver = this.browser.getCdpDriver(agentId);
               const snap = await driver.captureSnapshot();
               prevSnapshot = snap;
+              lastFingerprint = snap.fingerprint;
+              lastUrl = snap.url;
               lastDiffResult = null;
+              stuckAttempts = 0;
+              prematureStopNudges = 0;
+              blankPopupStopNudges = 0;
               stepSummary = `Nieuw tabblad geopend`;
               toolOutput = `Tabs: ${JSON.stringify(opened.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url })))}`;
             } else if (action === 'switch') {
-              const sw = this.browser.switchTab(agentId, String(args.tab_id ?? ''));
+              const tabsBefore = this.browser.listTabs(agentId);
+              const activeId = this.browser.getActiveTabId?.(agentId) ?? null;
+              let targetId = String(args.tab_id ?? '').trim();
+              if (!targetId || !tabsBefore.some((t) => t.id === targetId)) {
+                const fallback = tabsBefore.find((t) => t.id !== activeId);
+                if (fallback) targetId = fallback.id;
+              }
+              const sw = this.browser.switchTab(agentId, targetId);
+              await this.browser.waitForLoad(agentId, sw.activeTabId ?? undefined, 5000);
               driver = this.browser.getCdpDriver(agentId);
               const snap = await driver.captureSnapshot();
               prevSnapshot = snap;
+              lastFingerprint = snap.fingerprint;
+              lastUrl = snap.url;
               lastDiffResult = null;
+              stuckAttempts = 0;
+              prematureStopNudges = 0;
+              blankPopupStopNudges = 0;
+              handleOutcomePostCapture(snap);
               stepSummary = `Gewisseld naar tab ${sw.activeTabId}`;
-              toolOutput = `Actieve tab: ${sw.activeTabId}`;
+              toolOutput = `Actieve tab: ${sw.activeTabId} (${snap.url})`;
             } else if (action === 'close') {
-              const cl = this.browser.closeTab(agentId, String(args.tab_id ?? ''));
+              const targetId =
+                String(args.tab_id ?? '').trim() ||
+                this.browser.getActiveTabId?.(agentId) ||
+                '';
+              const cl = this.browser.closeTab(agentId, targetId);
+              await this.browser.waitForLoad(agentId, cl.activeTabId ?? undefined, 4000);
               driver = this.browser.getCdpDriver(agentId);
               const snap = await driver.captureSnapshot();
               prevSnapshot = snap;
+              lastFingerprint = snap.fingerprint;
+              lastUrl = snap.url;
               lastDiffResult = null;
+              stuckAttempts = 0;
+              prematureStopNudges = 0;
+              blankPopupStopNudges = 0;
+              handleOutcomePostCapture(snap);
               stepSummary = `Tabblad gesloten`;
-              toolOutput = `Resterende tabs: ${cl.tabs.length}`;
+              toolOutput = `Actieve tab: ${cl.activeTabId} (${snap.url}) | Resterende tabs: ${cl.tabs.length}`;
             } else {
               const tabs = this.browser.listTabs(agentId);
+              const activeId = this.browser.getActiveTabId?.(agentId) ?? null;
               stepSummary = `${tabs.length} tabbladen opgevraagd`;
               toolOutput = JSON.stringify(
-                tabs.map((t) => ({ id: t.id, title: t.title, url: t.url }))
+                tabs.map((t) => ({
+                  id: t.id,
+                  active: t.id === activeId,
+                  loading: t.loading,
+                  title: t.title,
+                  url: t.url,
+                }))
               );
             }
           } else if (name === 'inspect_page') {
@@ -2896,6 +3033,7 @@ export class AgentOrchestrator {
         if (progressed) {
           stuckAttempts = 0;
           prematureStopNudges = 0;
+          blankPopupStopNudges = 0;
           prematureFinishRejects = 0;
           lastFingerprint = currentFp;
           lastUrl = currentPageUrl;

@@ -1497,6 +1497,7 @@ button {
 .browser-tab-pill {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 6px;
   max-width: 170px;
   padding: 4px 8px;

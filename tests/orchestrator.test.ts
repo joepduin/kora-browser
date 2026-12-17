@@ -2666,4 +2666,498 @@ describe('AgentOrchestrator', () => {
     expect(clickedIds).toContain(20);
     expect(clickedIds).not.toContain(21);
   });
+
+  it('detects delayed post-batch popup tabs, retries initial about:blank loads, and marks (ACTIEF) in [TABBLADEN]', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    interface SimTab {
+      id: string;
+      url: string;
+      title: string;
+      step: number;
+    }
+
+    const tabs: SimTab[] = [
+      { id: 'tab-portal', url: 'https://panel.local/offers', title: 'Panel Dashboard', step: 0 },
+    ];
+    let activeTabId = 'tab-portal';
+    let delayedResolveAt = 0;
+
+    const makeDriverFor = (tabId: string): CdpDriverLike => ({
+      async captureSnapshot(): Promise<DomSnapshot> {
+        const tab = tabs.find((t) => t.id === tabId) ?? tabs[0];
+        if (tab.url === 'about:blank') {
+          return {
+            url: 'about:blank',
+            title: 'Nieuw tabblad',
+            viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 800 },
+            headings: [],
+            alerts: [],
+            textBlocks: [],
+            matrixGroups: [],
+            elements: [],
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            hasLoginForm: false,
+            fingerprint: `fp-${tab.id}-blank`,
+            capturedAt: Date.now(),
+          };
+        }
+        if (tab.step >= 1 && tab.id === 'tab-survey') {
+          return {
+            url: 'https://survey-delayed.local/bedankt',
+            title: 'Bedankt voor je deelname!',
+            viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 800 },
+            headings: ['Bedankt voor het invullen!'],
+            alerts: [],
+            textBlocks: ['De enquête is afgerond.'],
+            matrixGroups: [],
+            elements: [],
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            hasLoginForm: false,
+            fingerprint: `fp-${tab.id}-done`,
+            capturedAt: Date.now(),
+          };
+        }
+        return {
+          url: tab.url,
+          title: tab.title,
+          viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 900 },
+          headings: [tab.id === 'tab-portal' ? 'Beschikbare Enquêtes' : 'Enquête Vraag 1'],
+          alerts: [],
+          textBlocks: [tab.id === 'tab-portal' ? 'Klik Start om een nieuwe tab te openen' : 'Bent u tevreden?'],
+          matrixGroups: [],
+          elements:
+            tab.id === 'tab-portal'
+              ? [{ id: 99, tag: 'button', label: 'Start Enquête', rect: { x: 50, y: 120, w: 140, h: 36 } }]
+              : [
+                  { id: 10, tag: 'input', type: 'radio', label: 'Zeer tevreden', rect: { x: 50, y: 100, w: 180, h: 28 } },
+                  { id: 11, tag: 'button', label: 'Volgende', rect: { x: 50, y: 160, w: 120, h: 36 } },
+                ],
+          blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+          hasLoginForm: false,
+          fingerprint: `fp-${tab.id}-${tab.url}-${tab.step}`,
+          capturedAt: Date.now(),
+        };
+      },
+      async clickElement(id) {
+        if (id === 99 && activeTabId === 'tab-portal') {
+          // Simulate delayed SPA window.open('about:blank') firing after pacing sleep inside post-batch settle
+          setTimeout(() => {
+            tabs.push({ id: 'tab-survey', url: 'about:blank', title: 'Nieuw tabblad', step: 0 });
+            activeTabId = 'tab-survey';
+            delayedResolveAt = Date.now() + 90;
+          }, 150);
+        } else {
+          const cur = tabs.find((t) => t.id === activeTabId);
+          if (cur) {
+            cur.step++;
+            if (cur.id === 'tab-survey' && id === 11) {
+              cur.url = 'https://survey-delayed.local/bedankt';
+              cur.title = 'Bedankt voor je deelname!';
+            }
+          }
+        }
+      },
+      async clickByText(t) {
+        return t;
+      },
+      async typeElement() {},
+      async selectOption(_i, v) {
+        return v;
+      },
+      async setChecked() {},
+      async setSliderValue() {},
+      async dragAndDrop() {},
+      async hoverElement() {},
+      async pressKey() {},
+      async scroll() {},
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async captureScreenshot() {
+        return Buffer.from('x').toString('base64');
+      },
+      async hideCursorOverlay() {},
+    });
+
+    const backend: BrowserBackend = {
+      ensureSession() {},
+      getCurrentUrl: () => tabs.find((t) => t.id === activeTabId)?.url ?? 'about:blank',
+      getActiveTabId: () => activeTabId,
+      listTabs: () =>
+        tabs.map((t) => ({
+          id: t.id,
+          title: t.title,
+          url: t.url,
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+        })),
+      openTab: async (_a, u = 'about:blank') => {
+        const id = `tab-${tabs.length + 1}`;
+        tabs.push({ id, url: u, title: u, step: 0 });
+        activeTabId = id;
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      switchTab: (_a, id) => {
+        activeTabId = id;
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      closeTab: (_a, id) => {
+        const idx = tabs.findIndex((t) => t.id === id);
+        if (idx >= 0) tabs.splice(idx, 1);
+        activeTabId = tabs[Math.max(0, idx - 1)]?.id ?? 'tab-portal';
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      navigate: async (_a, u) => u,
+      waitForLoad: async () => {
+        const cur = tabs.find((t) => t.id === activeTabId);
+        if (cur?.id === 'tab-survey' && cur.url === 'about:blank') {
+          const wait = Math.max(20, delayedResolveAt - Date.now());
+          await new Promise((r) => setTimeout(r, wait));
+          cur.url = 'https://survey-delayed.local/q1';
+          cur.title = 'Externe Enquête';
+        }
+      },
+      hideAllCursors: async () => {},
+      getCdpDriver: () => makeDriverFor(activeTabId),
+    };
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'delay_click',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Start externe enquête',
+                        actions: [{ type: 'click', element_id: 99 }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'delay_answer_q1',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Vraag 1 in nieuw tabblad beantwoorden',
+                        actions: [
+                          { type: 'click', element_id: 10 },
+                          { type: 'click', element_id: 11 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 2) {
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'delay_done',
+                    type: 'function',
+                    function: {
+                      name: 'finish_task',
+                      arguments: JSON.stringify({ summary: 'Vertraagde popup enquête afgerond!' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 200, completion_tokens: 15 },
+        choices: [{ message: { role: 'assistant', content: 'Klaar.' } }],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+    const created = dataStore.createAgent({ name: 'Delay Tab Agent', role: 'Tester', speedMode: 'fast' });
+    const chats = dataStore.listChats(created.profile.id);
+    const doneMsgs: string[] = [];
+
+    const orch = new AgentOrchestrator(dataStore, vaultStore, backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done' && ev.message?.content) doneMsgs.push(ev.message.content);
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orch.sendMessage({
+      agentId: created.profile.id,
+      chatId: chats[0].id,
+      content: 'Open de vertraagde enquête en rond af.',
+      mode: 'browser',
+    });
+
+    const turn1Str = JSON.stringify(capturedPayloads[1]);
+    expect(turn1Str).toContain('[NIEUW TABBLAD GEOPEND]');
+    expect(turn1Str).toContain('[TABBLADEN (2)]');
+    expect(turn1Str).toContain('tab-survey (ACTIEF)');
+    expect(turn1Str).toContain('https://survey-delayed.local/q1');
+    expect(doneMsgs[0]).toBe('Vertraagde popup enquête afgerond!');
+  });
+
+  it('prevents premature text-only stop on empty about:blank tab when portal tab is still open and supports tab_manage close without tab_id', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const tabs = [
+      { id: 'tab-portal', url: 'https://panel.local/dashboard', title: 'Panel Dashboard' },
+      { id: 'tab-blank', url: 'about:blank', title: 'Nieuw tabblad' },
+    ];
+    let activeTabId = 'tab-blank';
+    const closedIds: string[] = [];
+
+    const driverFor = (id: string): CdpDriverLike => ({
+      async captureSnapshot(): Promise<DomSnapshot> {
+        const cur = tabs.find((t) => t.id === id) ?? tabs[0];
+        if (cur.url === 'about:blank') {
+          return {
+            url: 'about:blank',
+            title: 'Nieuw tabblad',
+            viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 800 },
+            headings: [],
+            alerts: [],
+            textBlocks: [],
+            matrixGroups: [],
+            elements: [],
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            hasLoginForm: false,
+            fingerprint: `fp-${cur.id}-empty`,
+            capturedAt: Date.now(),
+          };
+        }
+        return {
+          url: cur.url,
+          title: cur.title,
+          viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 900 },
+          headings: ['Bedankt — Panel Overzicht'],
+          alerts: [],
+          textBlocks: ['Terug op het portaal.'],
+          matrixGroups: [],
+          elements: [],
+          blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+          hasLoginForm: false,
+          fingerprint: `fp-${cur.id}-portal`,
+          capturedAt: Date.now(),
+        };
+      },
+      async clickElement() {},
+      async clickByText(t) {
+        return t;
+      },
+      async typeElement() {},
+      async selectOption(_i, v) {
+        return v;
+      },
+      async setChecked() {},
+      async setSliderValue() {},
+      async dragAndDrop() {},
+      async hoverElement() {},
+      async pressKey() {},
+      async scroll() {},
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async captureScreenshot() {
+        return Buffer.from('x').toString('base64');
+      },
+      async hideCursorOverlay() {},
+    });
+
+    const backend: BrowserBackend = {
+      ensureSession() {},
+      getCurrentUrl: () => tabs.find((t) => t.id === activeTabId)?.url ?? 'about:blank',
+      getActiveTabId: () => activeTabId,
+      listTabs: () =>
+        tabs.map((t) => ({
+          id: t.id,
+          title: t.title,
+          url: t.url,
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+        })),
+      openTab: async (_a, u = 'about:blank') => {
+        const id = `tab-${tabs.length + 1}`;
+        tabs.push({ id, url: u, title: u });
+        activeTabId = id;
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      switchTab: (_a, id) => {
+        activeTabId = id;
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      closeTab: (_a, id) => {
+        closedIds.push(id);
+        const idx = tabs.findIndex((t) => t.id === id);
+        if (idx >= 0) tabs.splice(idx, 1);
+        activeTabId = tabs[Math.max(0, idx - 1)]?.id ?? 'tab-portal';
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      navigate: async (_a, u) => u,
+      waitForLoad: async () => {},
+      hideAllCursors: async () => {},
+      getCdpDriver: () => driverFor(activeTabId),
+    };
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        // LLM wrongly tries to give up with plain text because active tab is about:blank
+        return {
+          model,
+          usage: { prompt_tokens: 180, completion_tokens: 15 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: 'Het tabblad is about:blank en ik kan niet verder.',
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        // After nudge, LLM calls tab_manage(action="close") WITHOUT tab_id -> closes active blank tab
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 15 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'close_active_blank',
+                    type: 'function',
+                    function: {
+                      name: 'tab_manage',
+                      arguments: JSON.stringify({ action: 'close' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 200, completion_tokens: 15 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'back_on_portal_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Leeg tabblad gesloten en terug op portaal.' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+    const created = dataStore.createAgent({ name: 'Blank Guard Agent', role: 'Tester', speedMode: 'fast' });
+    const chats = dataStore.listChats(created.profile.id);
+    const doneMsgs: string[] = [];
+
+    const orch = new AgentOrchestrator(dataStore, vaultStore, backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done' && ev.message?.content) doneMsgs.push(ev.message.content);
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orch.sendMessage({
+      agentId: created.profile.id,
+      chatId: chats[0].id,
+      content: 'Ga verder op het portaal.',
+      mode: 'browser',
+    });
+
+    expect(JSON.stringify(capturedPayloads[1])).toContain('[NIET STOPPEN OP LEEG TABBLAD!]');
+    expect(closedIds).toEqual(['tab-blank']);
+    expect(JSON.stringify(capturedPayloads[2])).toContain('https://panel.local/dashboard');
+    expect(doneMsgs[0]).toBe('Leeg tabblad gesloten en terug op portaal.');
+  });
 });
+
