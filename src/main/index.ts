@@ -13,6 +13,7 @@ import type {
   VaultCredentialInput,
 } from '../shared/types';
 import { AgentOrchestrator } from './agent/AgentOrchestrator';
+import { SharedAndroidManager } from './android/SharedAndroidManager';
 import { AgentBrowserManager } from './browser/AgentBrowserManager';
 import { testOpenAIConnection } from './llm/OpenAIClient';
 import { DataStore } from './storage/DataStore';
@@ -27,6 +28,7 @@ import {
 let mainWindow: BrowserWindow | null = null;
 let browserManager: AgentBrowserManager | null = null;
 let orchestrator: AgentOrchestrator | null = null;
+let sharedAndroidManager: SharedAndroidManager | null = null;
 
 function sendToRenderer(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -38,6 +40,7 @@ function createWindow(dataDir: string): void {
   const secretBox = new SecretBox(dataDir, safeStorage);
   const dataStore = new DataStore(dataDir, secretBox);
   const vaultStore = new VaultStore(dataDir, secretBox);
+  const initialSettings = dataStore.getSettings();
 
   const iconPath = path.resolve(__dirname, '../../build/icon.png');
   const isWin = process.platform === 'win32';
@@ -77,13 +80,28 @@ function createWindow(dataDir: string): void {
     sendToRenderer(IPC.EVENT_TABS_CHANGED, ev);
   });
 
-  orchestrator = new AgentOrchestrator(dataStore, vaultStore, browserManager, {
-    onChatStream: (ev) => sendToRenderer(IPC.EVENT_CHAT_STREAM, ev),
-    onAgentStatus: (ev) => sendToRenderer(IPC.EVENT_AGENT_STATUS, ev),
-    onMemoryUpdated: (ev) => sendToRenderer(IPC.EVENT_MEMORY_UPDATED, ev),
-    onBrainUpdated: (ev) => sendToRenderer(IPC.EVENT_BRAIN_UPDATED, ev),
-    onTokenUsage: (ev) => sendToRenderer(IPC.EVENT_TOKEN_USAGE, ev),
+  sharedAndroidManager = new SharedAndroidManager({
+    dataDir,
+    initialShowWindow: initialSettings.androidShowWindow ?? false,
+    onStatusChanged: (st) => sendToRenderer(IPC.EVENT_ANDROID_STATUS, st),
+    onShowWindowChanged: (showWin) => {
+      dataStore.updateSettings({ androidShowWindow: showWin });
+    },
   });
+
+  orchestrator = new AgentOrchestrator(
+    dataStore,
+    vaultStore,
+    browserManager,
+    {
+      onChatStream: (ev) => sendToRenderer(IPC.EVENT_CHAT_STREAM, ev),
+      onAgentStatus: (ev) => sendToRenderer(IPC.EVENT_AGENT_STATUS, ev),
+      onMemoryUpdated: (ev) => sendToRenderer(IPC.EVENT_MEMORY_UPDATED, ev),
+      onBrainUpdated: (ev) => sendToRenderer(IPC.EVENT_BRAIN_UPDATED, ev),
+      onTokenUsage: (ev) => sendToRenderer(IPC.EVENT_TOKEN_USAGE, ev),
+    },
+    sharedAndroidManager
+  );
 
   // ---- Settings ----
   ipcMain.handle(IPC.SETTINGS_GET, () => dataStore.getSettings());
@@ -319,6 +337,44 @@ function createWindow(dataDir: string): void {
     }
   );
 
+  // ---- Shared Android Phone ----
+  ipcMain.handle(IPC.ANDROID_GET_STATUS, () => sharedAndroidManager?.getStatus());
+  ipcMain.handle(IPC.ANDROID_SETUP, () => sharedAndroidManager?.setupManagedPhone());
+  ipcMain.handle(IPC.ANDROID_START, () => sharedAndroidManager?.startPhone());
+  ipcMain.handle(IPC.ANDROID_STOP, () => sharedAndroidManager?.stopPhone());
+  ipcMain.handle(IPC.ANDROID_SET_SHOW_WINDOW, (_e, showWindow: boolean) =>
+    sharedAndroidManager?.setShowWindow(Boolean(showWindow))
+  );
+  ipcMain.handle(IPC.ANDROID_SCREENSHOT, () => sharedAndroidManager?.captureScreenFrame() ?? null);
+  ipcMain.handle(IPC.ANDROID_TAP, (_e, x: number, y: number) =>
+    sharedAndroidManager?.userTap(x, y)
+  );
+  ipcMain.handle(
+    IPC.ANDROID_SWIPE,
+    (_e, x1: number, y1: number, x2: number, y2: number, durationMs?: number) =>
+      sharedAndroidManager?.userSwipe(x1, y1, x2, y2, durationMs)
+  );
+  ipcMain.handle(
+    IPC.ANDROID_TYPE,
+    (_e, text: string, opts?: { clear?: boolean; pressEnter?: boolean }) =>
+      sharedAndroidManager?.userType(text, opts)
+  );
+  ipcMain.handle(IPC.ANDROID_KEY, (_e, key: string) => sharedAndroidManager?.userPressKey(key));
+  ipcMain.handle(IPC.ANDROID_OPEN_PLAY_STORE, (_e, queryOrPackage?: string) =>
+    sharedAndroidManager?.userOpenPlayStore(queryOrPackage)
+  );
+  ipcMain.handle(IPC.ANDROID_OPEN_APP, (_e, appOrPackage: string) =>
+    sharedAndroidManager?.userOpenApp(appOrPackage)
+  );
+  ipcMain.handle(IPC.ANDROID_OPEN_URL, (_e, url: string) =>
+    sharedAndroidManager?.userOpenUrl(url)
+  );
+  ipcMain.handle(IPC.ANDROID_LIST_APPS, () => sharedAndroidManager?.userListApps() ?? []);
+  ipcMain.handle(IPC.ANDROID_RELEASE_LEASE, (_e, agentId?: string) => {
+    sharedAndroidManager?.releaseLease(agentId);
+    return sharedAndroidManager?.getStatus();
+  });
+
   // ---- Vault ----
   ipcMain.handle(IPC.VAULT_STATUS, () => vaultStore.getStatus());
   ipcMain.handle(IPC.VAULT_UNLOCK, (_e, masterPassword: string) =>
@@ -355,6 +411,7 @@ function createWindow(dataDir: string): void {
     onOpenInstaller: (installerPath) => shell.openPath(installerPath),
     onRequestQuit: () => {
       browserManager?.destroyAll();
+      sharedAndroidManager?.destroy();
       app.quit();
       const forceTimer = setTimeout(() => app.exit(0), 2500);
       forceTimer.unref();
@@ -406,6 +463,8 @@ function createWindow(dataDir: string): void {
   mainWindow.on('closed', () => {
     browserManager?.destroyAll();
     browserManager = null;
+    sharedAndroidManager?.destroy();
+    sharedAndroidManager = null;
     mainWindow = null;
   });
 }

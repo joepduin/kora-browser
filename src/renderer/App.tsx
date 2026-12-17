@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Smartphone, X } from 'lucide-react';
 import type {
   AgentProfile,
   AgentBrainData,
   AgentStatus,
   AgentWithInfo,
+  AndroidPhoneStatus,
   AppSettings,
   BrowserBounds,
   ChatMode,
@@ -14,6 +16,7 @@ import type {
   ThemeId,
   VaultStatus,
 } from '../shared/types';
+import { AndroidPhonePane } from './components/AndroidPhonePane';
 import { BrowserPane } from './components/BrowserPane';
 import { ChatPanel } from './components/ChatPanel';
 import { NewAgentModal } from './components/NewAgentModal';
@@ -53,7 +56,8 @@ export default function App() {
   const [activeChat, setActiveChat] = useState<ChatSession | null>(null);
 
   const [browserPaneVisible, setBrowserPaneVisible] = useState(true);
-  const [rightTab, setRightTab] = useState<'browser' | 'profile' | 'brain'>('browser');
+  const [rightTab, setRightTab] = useState<'browser' | 'phone' | 'profile' | 'brain'>('browser');
+  const [androidStatus, setAndroidStatus] = useState<AndroidPhoneStatus | null>(null);
   const [browserWidthPx, setBrowserWidthPx] = useState(600);
   const [viewportBounds, setViewportBounds] = useState<BrowserBounds>({
     x: 800,
@@ -85,13 +89,14 @@ export default function App() {
   activeChatRef.current = { agentId: selectedAgentId, chatId: selectedChatId };
 
   const loadAll = useCallback(async () => {
-    const [st, provs, ags, gen, vst, updCfg] = await Promise.all([
+    const [st, provs, ags, gen, vst, updCfg, andSt] = await Promise.all([
       window.kora.settings.get(),
       window.kora.providers.list(),
       window.kora.agents.list(),
       window.kora.chats.list(null),
       window.kora.vault.getStatus(),
       window.kora.updater.getConfig(),
+      window.kora.android.getStatus().catch(() => null),
     ]);
 
     setSettings(st);
@@ -99,6 +104,7 @@ export default function App() {
     setAgents(ags);
     setGeneralChats(gen);
     setVaultStatus(vst);
+    if (andSt) setAndroidStatus(andSt);
 
     if (updCfg.autoCheckOnStartup && updCfg.hasGithubToken) {
       void window.kora.updater
@@ -256,6 +262,10 @@ export default function App() {
       }));
     });
 
+    const unsubAndroid = window.kora.on.androidStatus((st) => {
+      setAndroidStatus(st);
+    });
+
     const unsubMem = window.kora.on.memoryUpdated((ev) => {
       setAgents((prev) =>
         prev.map((a) =>
@@ -280,6 +290,7 @@ export default function App() {
       unsubStream();
       unsubStatus();
       unsubTabs();
+      unsubAndroid();
       unsubMem();
       unsubBrain();
       unsubTok();
@@ -394,6 +405,11 @@ export default function App() {
         onNewAgentChat={(aId) => void handleNewAgentChat(aId)}
         onOpenNewAgentModal={() => setNewAgentModalOpen(true)}
         onDeleteChat={(aId, cId) => void handleDeleteChat(aId, cId)}
+        onOpenPhone={() => {
+          setBrowserPaneVisible(true);
+          setRightTab('phone');
+        }}
+        androidStatus={androidStatus}
         onOpenVault={() => setVaultModalOpen(true)}
         onOpenProviders={() => setProvidersModalOpen(true)}
         onOpenUpdates={() => setUpdateModalOpen(true)}
@@ -497,6 +513,8 @@ export default function App() {
               widthPx={browserWidthPx}
               rightTab={rightTab}
               onChangeRightTab={setRightTab}
+              androidStatus={androidStatus}
+              onAndroidStatusChange={setAndroidStatus}
               profile={activeAgent.profile}
               infoMarkdown={activeAgent.infoMarkdown}
               brain={brainByAgent[activeAgent.profile.id] ?? activeAgent.brain}
@@ -588,6 +606,38 @@ export default function App() {
                 }
               }}
             />
+          </>
+        )}
+
+        {!activeAgent && browserPaneVisible && rightTab === 'phone' && (
+          <>
+            <div className="split-resizer" onMouseDown={startResizingSplit} />
+            <aside className="right-pane" style={{ width: browserWidthPx }}>
+              <div className="right-pane-header">
+                <div className="pane-tabs">
+                  <button type="button" className="pane-tab active">
+                    <Smartphone size={13} />
+                    <span>Telefoon</span>
+                    {androidStatus?.running && (
+                      <span className="status-dot running" style={{ width: 6, height: 6 }} />
+                    )}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Telefoonpaneel sluiten"
+                  onClick={() => setBrowserPaneVisible(false)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              <AndroidPhonePane
+                status={androidStatus}
+                active={true}
+                onStatusChange={setAndroidStatus}
+              />
+            </aside>
           </>
         )}
       </main>

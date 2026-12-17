@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import { IPC } from '../shared/ipc';
 import type {
   AgentStatusEvent,
+  AndroidPhoneStatus,
   BrainUpdatedEvent,
   ChatStreamEvent,
   KoraApi,
@@ -77,6 +78,25 @@ const api: KoraApi = {
     reload: (agentId) => ipcRenderer.invoke(IPC.BROWSER_RELOAD, agentId),
     setDisplayState: (state) => ipcRenderer.invoke(IPC.BROWSER_SET_DISPLAY_STATE, state),
   },
+  android: {
+    getStatus: () => ipcRenderer.invoke(IPC.ANDROID_GET_STATUS),
+    setup: () => ipcRenderer.invoke(IPC.ANDROID_SETUP),
+    start: () => ipcRenderer.invoke(IPC.ANDROID_START),
+    stop: () => ipcRenderer.invoke(IPC.ANDROID_STOP),
+    setShowWindow: (showWindow) => ipcRenderer.invoke(IPC.ANDROID_SET_SHOW_WINDOW, showWindow),
+    screenshot: () => ipcRenderer.invoke(IPC.ANDROID_SCREENSHOT),
+    tap: (x, y) => ipcRenderer.invoke(IPC.ANDROID_TAP, x, y),
+    swipe: (x1, y1, x2, y2, durationMs) =>
+      ipcRenderer.invoke(IPC.ANDROID_SWIPE, x1, y1, x2, y2, durationMs),
+    type: (text, opts) => ipcRenderer.invoke(IPC.ANDROID_TYPE, text, opts),
+    pressKey: (key) => ipcRenderer.invoke(IPC.ANDROID_KEY, key),
+    openPlayStore: (queryOrPackage) =>
+      ipcRenderer.invoke(IPC.ANDROID_OPEN_PLAY_STORE, queryOrPackage),
+    openApp: (appOrPackage) => ipcRenderer.invoke(IPC.ANDROID_OPEN_APP, appOrPackage),
+    openUrl: (url) => ipcRenderer.invoke(IPC.ANDROID_OPEN_URL, url),
+    listApps: () => ipcRenderer.invoke(IPC.ANDROID_LIST_APPS),
+    releaseLease: () => ipcRenderer.invoke(IPC.ANDROID_RELEASE_LEASE),
+  },
   vault: {
     getStatus: () => ipcRenderer.invoke(IPC.VAULT_STATUS),
     unlock: (masterPassword) => ipcRenderer.invoke(IPC.VAULT_UNLOCK, masterPassword),
@@ -104,6 +124,7 @@ const api: KoraApi = {
     chatStream: (cb) => subscribe<ChatStreamEvent>(IPC.EVENT_CHAT_STREAM, cb),
     agentStatus: (cb) => subscribe<AgentStatusEvent>(IPC.EVENT_AGENT_STATUS, cb),
     tabsChanged: (cb) => subscribe<TabsChangedEvent>(IPC.EVENT_TABS_CHANGED, cb),
+    androidStatus: (cb) => subscribe<AndroidPhoneStatus>(IPC.EVENT_ANDROID_STATUS, cb),
     memoryUpdated: (cb) => subscribe<MemoryUpdatedEvent>(IPC.EVENT_MEMORY_UPDATED, cb),
     brainUpdated: (cb) => subscribe<BrainUpdatedEvent>(IPC.EVENT_BRAIN_UPDATED, cb),
     tokenUsage: (cb) => subscribe<TokenUsageEvent>(IPC.EVENT_TOKEN_USAGE, cb),
