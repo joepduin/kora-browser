@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildDistillFrameScript,
   computeSnapshotDiff,
   formatDomSnapshot,
   mergeCrossOriginFrameSnapshots,
@@ -370,5 +371,83 @@ describe('DomDistiller', () => {
     expect(diff.isDiff).toBe(true);
     expect(diff.text).toContain('300px onder de vouw');
     expect(diff.text).toContain('[2] button "Verstuur"');
+  });
+
+  it('summarizes [ACCORDION-RIJEN] answered vs unanswered rows and detects accordion state changes in diffs', () => {
+    const before = makeSnapshot({
+      matrixGroups: [],
+      elements: [
+        {
+          id: 1,
+          tag: 'button',
+          label: 'KIA',
+          isAccordionRow: true,
+          expanded: false,
+          answeredValue: '7',
+          rect: { x: 40, y: 120, w: 320, h: 44 },
+        },
+        {
+          id: 2,
+          tag: 'button',
+          label: 'ASN Bank',
+          isAccordionRow: true,
+          expanded: true,
+          rect: { x: 40, y: 180, w: 320, h: 44 },
+        },
+        {
+          id: 3,
+          tag: 'button',
+          label: 'Rabobank',
+          isAccordionRow: true,
+          expanded: false,
+          rect: { x: 40, y: 360, w: 320, h: 44 },
+        },
+      ],
+    });
+
+    const formatted = formatDomSnapshot(before, 'compact');
+    expect(formatted).toContain('[ACCORDION-RIJEN] (1/3 beantwoord):');
+    expect(formatted).toContain('- [1] "KIA" -> beantwoord: "7"');
+    expect(formatted).toContain('- [2] "ASN Bank" -> ONBEANTWOORD [OPEN]');
+    expect(formatted).toContain('- [3] "Rabobank" -> ONBEANTWOORD');
+
+    const after = makeSnapshot({
+      matrixGroups: [],
+      elements: [
+        before.elements[0],
+        { ...before.elements[1], expanded: false, answeredValue: '5' },
+        { ...before.elements[2], expanded: true },
+      ],
+    });
+    const diff = computeSnapshotDiff(before, after);
+    expect(diff.isDiff).toBe(true);
+    expect(diff.text).toContain('[2] button "ASN Bank" (collapsed) (beantwoord: "5")');
+    expect(diff.text).toContain('[3] button "Rabobank" (expanded)');
+  });
+
+  it('compiles generated DomDistiller browser script cleanly and merges hasImageOnlyChoices across frames', () => {
+    const script = buildDistillFrameScript();
+    expect(() => new Function(script)).not.toThrow();
+    expect(script).toContain('hasImageOnlyChoices');
+    expect(script).toContain('isAccordionRow');
+
+    const host = makeSnapshot({ hasVisualChoices: false, hasImageOnlyChoices: undefined });
+    const child = makeSnapshot({
+      url: 'https://iframe.example.nl/q',
+      hasVisualChoices: true,
+      hasImageOnlyChoices: true,
+      elements: [
+        {
+          id: 10001,
+          tag: 'button',
+          label: '',
+          hasMedia: true,
+          rect: { x: 100, y: 100, w: 120, h: 120 },
+        },
+      ],
+    });
+    const merged = mergeCrossOriginFrameSnapshots(host, [child]);
+    expect(merged.hasVisualChoices).toBe(true);
+    expect(merged.hasImageOnlyChoices).toBe(true);
   });
 });

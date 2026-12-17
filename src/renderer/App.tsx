@@ -58,11 +58,13 @@ export default function App() {
   const [browserPaneVisible, setBrowserPaneVisible] = useState(true);
   const [rightTab, setRightTab] = useState<'browser' | 'phone' | 'profile' | 'brain'>('browser');
   const [androidStatus, setAndroidStatus] = useState<AndroidPhoneStatus | null>(null);
-  const [browserWidthPx, setBrowserWidthPx] = useState(600);
+  const [browserWidthPx, setBrowserWidthPx] = useState(() =>
+    typeof window !== 'undefined' ? Math.max(600, Math.min(820, window.innerWidth - 660)) : 785
+  );
   const [viewportBounds, setViewportBounds] = useState<BrowserBounds>({
     x: 800,
     y: 126,
-    width: 600,
+    width: 785,
     height: 760,
   });
 

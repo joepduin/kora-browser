@@ -981,21 +981,58 @@ export class CdpDriver {
           const r = hit.el.getBoundingClientRect();
           const left = Math.round(hit.ox + r.left);
           const top = Math.round(hit.oy + r.top);
-          const pts = [
-            [0.5, 0.5],
-            [0.25, 0.5],
-            [0.75, 0.5],
-            [0.5, 0.25],
-            [0.5, 0.75],
-            [0.25, 0.25],
-            [0.75, 0.25],
-            [0.25, 0.75],
-            [0.75, 0.75],
-          ];
+          const isLabelContainer = hit.el.tagName === 'LABEL';
+          const pts = isLabelContainer
+            ? [
+                [0.04, 0.5],
+                [0.08, 0.5],
+                [0.14, 0.5],
+                [0.08, 0.25],
+                [0.08, 0.75],
+                [0.25, 0.5],
+                [0.5, 0.5],
+                [0.75, 0.5],
+                [0.5, 0.25],
+                [0.5, 0.75],
+              ]
+            : [
+                [0.5, 0.5],
+                [0.25, 0.5],
+                [0.75, 0.5],
+                [0.5, 0.25],
+                [0.5, 0.75],
+                [0.25, 0.25],
+                [0.75, 0.25],
+                [0.25, 0.75],
+                [0.75, 0.75],
+              ];
 
           const containerTags = { LABEL: 1, DIV: 1, LI: 1, TD: 1, SPAN: 1 };
           let innerCtrl = null;
-          if (containerTags[hit.el.tagName] && hit.el.querySelectorAll) {
+          if (isLabelContainer) {
+            const doc = hit.el.ownerDocument || document;
+            const forId = hit.el.getAttribute('for');
+            const linkedCtrl = forId ? doc.getElementById(forId) : null;
+            const labelCtrlSelector = 'input:not([type="hidden"]), [role="radio"], [role="checkbox"]';
+            const labelCands = [];
+            if (linkedCtrl) labelCands.push(linkedCtrl);
+            if (hit.el.querySelectorAll) {
+              for (const c of Array.from(hit.el.querySelectorAll(labelCtrlSelector))) {
+                if (!labelCands.includes(c)) labelCands.push(c);
+              }
+            }
+            const visibleCtrl = labelCands.find((c) => {
+              try {
+                const st = window.getComputedStyle(c);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+                const cr = c.getBoundingClientRect();
+                return cr.width >= 6 && cr.height >= 6;
+              } catch {
+                return false;
+              }
+            });
+            if (visibleCtrl) innerCtrl = visibleCtrl;
+          } else if (containerTags[hit.el.tagName] && hit.el.querySelectorAll) {
             const cands = Array.from(
               hit.el.querySelectorAll('input:not([type="hidden"]), button, a[href], [role="radio"], [role="checkbox"]')
             ).filter((c) => {
@@ -1011,7 +1048,7 @@ export class CdpDriver {
             if (cands.length === 1) innerCtrl = cands[0];
           }
 
-          let chosenX = Math.round(left + r.width / 2);
+          let chosenX = Math.round(left + (isLabelContainer ? Math.min(r.width * 0.08, 20) : r.width / 2));
           let chosenY = Math.round(top + r.height / 2);
           let chosenRect = { left, top, width: Math.round(r.width), height: Math.round(r.height) };
           let unoccluded = false;
@@ -1020,11 +1057,18 @@ export class CdpDriver {
             const ir = innerCtrl.getBoundingClientRect();
             const iLeft = Math.round(hit.ox + ir.left);
             const iTop = Math.round(hit.oy + ir.top);
-            for (const [fx, fy] of pts) {
+            for (const [fx, fy] of [
+              [0.5, 0.5],
+              [0.25, 0.5],
+              [0.75, 0.5],
+              [0.5, 0.25],
+              [0.5, 0.75],
+            ]) {
               const cx = Math.round(iLeft + ir.width * fx);
               const cy = Math.round(iTop + ir.height * fy);
               if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) continue;
               const topEl = deepElementFromPoint(cx, cy);
+              if (isLabelContainer && topEl && topEl.closest && topEl.closest('a[href]')) continue;
               if (isHitForTarget(topEl, hit.el) || isHitForTarget(topEl, innerCtrl)) {
                 chosenX = cx;
                 chosenY = cy;
@@ -1046,6 +1090,7 @@ export class CdpDriver {
               const cy = Math.round(hit.oy + r.top + r.height * fy);
               if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) continue;
               const topEl = deepElementFromPoint(cx, cy);
+              if (isLabelContainer && topEl && topEl.closest && topEl.closest('a[href]')) continue;
               if (isHitForTarget(topEl, hit.el)) {
                 chosenX = cx;
                 chosenY = cy;
@@ -1770,6 +1815,39 @@ export class CdpDriver {
     }
     if (state.checked !== desired) {
       await this.clickElement(elementId, speedMode, desired ? 'Aanvinken' : 'Uitvinken');
+      await this.evalInFrame(
+        targetFrame,
+        `(() => {
+          ${FIND_KORA_EL_HELPER}
+          const hit = findKoraElement(${elementId});
+          const el = hit?.el;
+          if (!el) return;
+          const doc = el.ownerDocument || document;
+          let target = el;
+          if (el.tagName === 'LABEL') {
+            const forId = el.getAttribute('for');
+            target = (forId ? doc.getElementById(forId) : null) || el.querySelector('input[type="radio"],input[type="checkbox"]') || el;
+          } else if (['DIV', 'LI', 'TD', 'SPAN', 'ARTICLE', 'SECTION'].includes(el.tagName)) {
+            const nested = el.querySelector('input[type="radio"],input[type="checkbox"]');
+            if (nested) target = nested;
+          }
+          const curChecked = typeof target.checked === 'boolean'
+            ? target.checked
+            : target.getAttribute('aria-checked') === 'true';
+          if (curChecked === ${desired}) return;
+          if (typeof target.checked === 'boolean') {
+            target.click();
+            if (target.checked !== ${desired}) {
+              target.checked = ${desired};
+              target.dispatchEvent(new Event('input', { bubbles: true }));
+              target.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+          } else if (!el.querySelector || !el.querySelector('a[href]')) {
+            target.click();
+          }
+        })()`,
+        'verifyCheckedFallback'
+      );
     }
   }
 

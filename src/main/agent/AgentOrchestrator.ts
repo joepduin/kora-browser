@@ -892,6 +892,17 @@ export function findUnaddressedPageWork(
     }
   }
 
+  const addressedRadioGroups = new Set<string>();
+  const addressedQuestionContexts = new Set<string>();
+  let hasAnyAddressedRadio = false;
+  for (const e of snapshot.elements) {
+    if ((e.type === 'radio' || e.role === 'radio') && (actedIds.has(e.id) || e.checked || e.selected)) {
+      hasAnyAddressedRadio = true;
+      if (e.groupName) addressedRadioGroups.add(e.groupName);
+      if (e.questionContext) addressedQuestionContexts.add(e.questionContext);
+    }
+  }
+
   const clientH = snapshot.viewport.clientHeight ?? snapshot.viewport.height;
   const remBelow =
     snapshot.viewport.remainingBelowPx ??
@@ -906,12 +917,29 @@ export function findUnaddressedPageWork(
         e.region !== 'nav' &&
         e.region !== 'footer' &&
         e.region !== 'header' &&
+        !e.isAccordionRow &&
         !isNextOrSubmitAction({ type: 'click', element_id: e.id }, snapshot) &&
         !/\b(vorige|previous|terug|back)\b/i.test(e.label)
     );
     const taggedBelow = snapshot.elements.some((e) => e.viewportPos === 'below');
     if (taggedBelow) {
-      const unactedBelow = belowFormEls.filter((e) => !actedIds.has(e.id));
+      const unactedBelow = belowFormEls.filter((e) => {
+        if (actedIds.has(e.id) || e.checked || e.selected) return false;
+        if (e.type === 'radio' || e.role === 'radio') {
+          if (e.groupName && addressedRadioGroups.has(e.groupName)) return false;
+          if (e.questionContext && addressedQuestionContexts.has(e.questionContext)) return false;
+          if (
+            !e.inMatrix &&
+            !e.groupName &&
+            !e.questionContext &&
+            hasAnyAddressedRadio &&
+            (!snapshot.unansweredGroups || snapshot.unansweredGroups.length === 0)
+          ) {
+            return false;
+          }
+        }
+        return true;
+      });
       if (unactedBelow.length > 0) {
         return {
           reason: `Er staan nog ${unactedBelow.length} elementen ${remBelow}px onder de vouw die nog niet bekeken of ingevuld zijn.`,
@@ -931,14 +959,31 @@ export function findUnaddressedPageWork(
 
 export function shouldEnableDeepSeekThinking(
   snapshot: DomSnapshot | null,
-  opts: { stuckCount: number; hasUserCorrection?: boolean; retryAfterGuard?: boolean }
+  opts: {
+    stuckCount: number;
+    hasUserCorrection?: boolean;
+    retryAfterGuard?: boolean;
+    prevAlertsKey?: string;
+    seenMatrixKey?: string;
+  }
 ): boolean {
   if (opts.stuckCount >= 1 || opts.hasUserCorrection || opts.retryAfterGuard) {
     return true;
   }
   if (!snapshot) return false;
-  if (snapshot.alerts.length > 0) return true;
-  if (snapshot.matrixGroups.some((m) => m.rows.length >= 4)) return true;
+  if (snapshot.alerts.length > 0) {
+    const alertsKey = snapshot.alerts.join('|');
+    if (!opts.prevAlertsKey || alertsKey !== opts.prevAlertsKey) {
+      return true;
+    }
+  }
+  const bigMatrix = snapshot.matrixGroups.find((m) => m.rows.length >= 4);
+  if (bigMatrix) {
+    const matrixKey = `${bigMatrix.title}:${bigMatrix.rows.length}`;
+    if (!opts.seenMatrixKey || matrixKey !== opts.seenMatrixKey) {
+      return true;
+    }
+  }
   if (snapshot.elements.some((e) => !e.disabled && e.tag === 'textarea')) return true;
 
   const combined = `${snapshot.headings.join(' ')} ${snapshot.textBlocks.join(' ')} ${snapshot.elements
@@ -948,6 +993,29 @@ export function shouldEnableDeepSeekThinking(
   const trapOrAttentionRe =
     /\b(controle|aandacht|attention|opletten|valkuil|letterlijk|selecteer\s+(exact|het|de)|klik\s+(op\s+)?het\s+woord|nepwoord|bestaat\s+niet|past\s+niet\s+in|omgekeerde\s+schaal|hoeveel\s+is\s+\d|reken|som|kwaliteitsvraag|instructie\s+volgen|welk\s+van\s+deze\s+woorden)\b/i;
   return trapOrAttentionRe.test(combined);
+}
+
+export function isTransientLoadingSnapshot(snapshot: DomSnapshot | null): boolean {
+  if (!snapshot) return false;
+  if (classifySurveyPageOutcome(snapshot) !== null) return false;
+  if ((!snapshot.url || snapshot.url === 'about:blank') && snapshot.elements.length === 0) {
+    return true;
+  }
+  const interactiveCount = snapshot.elements.filter(
+    (e) => e.region !== 'nav' && e.region !== 'header' && e.region !== 'footer' && !e.disabled
+  ).length;
+  if (interactiveCount > 1) return false;
+  const bodyText = `${snapshot.title} ${snapshot.headings.join(' ')} ${snapshot.textBlocks.join(' ')}`.trim();
+  if (
+    interactiveCount === 0 &&
+    bodyText.length < 180 &&
+    !/\b(error|fout|niet gevonden|not found|blocked|geblokkeerd|toegang geweigerd|access denied)\b/i.test(bodyText)
+  ) {
+    return true;
+  }
+  return /\b(loading|bezig met laden|even geduld|please wait|redirecting|doorsturen|een moment|checking your browser|verifying)\b/i.test(
+    bodyText
+  );
 }
 
 export function computeAntiSpeederDelayMs(
@@ -1185,11 +1253,12 @@ export class AgentOrchestrator {
         '7. KORTE MENSELIJKE OPEN ANTWOORDEN: Schrijf bij open vragen één korte, natuurlijke zin of paar woorden (4-15 woorden, bijv. "Prima prijs-kwaliteit en snelle levering."), geen AI-opstel.',
         '8. CONSISTENTIE & REALISME: Kies normale, geloofwaardige consumentenaantallen (bijv. 2-4 paar schoenen), zeg Akkoord op eerlijkheidsbeloftes, geef aan (mede)beslisser te zijn en controleer altijd info.md + [EERDERE ANTWOORDEN IN DEZE ENQUÊTE].',
         '9. WIDGETS, VAULT & ZELF LEREND: Gebruik batch_actions (ook in cross-origin iframes: drag, slider, click_text, scroll), tab_manage bij [NIEUW TABBLAD GEOPEND] of om tussen portaal-/enquêtetabs te wisselen (action="switch"/"close") en lege popup-tabs te sluiten, fill_credential bij Vault-logins, save_persona_fact voor blijvende feiten, en save_survey_learning voor domeinpatronen.',
-        '10. HERSTEL & VOLTOOIEN: Gebruik request_user_help UITSLUITEND bij CAPTCHA, 2FA, betaalmuur, ontbrekende Vault-login of na 5 eigen pogingen (Escape/cookies sluiten/scroll/click_text/click_coords/screenshot). Stop nooit halverwege; roep finish_task pas aan op bedank-/eindpagina of officiële screenout.'
+        '10. ACCORDIONS, OVERZICHT & GEEN HERHALING: Vertrouw op [ACCORDION-RIJEN] en sla rijen met "beantwoord:" over (open alleen ONBEANTWOORD). Roep inspect_page niet onnodig direct na batch_actions aan (je krijgt de bijgewerkte DOM automatisch). Open nooit kaarten uit [AL GEPROBEERDE / AFGEWEZEN ENQUÊTES] opnieuw.',
+        '11. HERSTEL & VOLTOOIEN: Gebruik request_user_help UITSLUITEND bij CAPTCHA, 2FA, betaalmuur, ontbrekende Vault-login of na 5 eigen pogingen (Escape/cookies sluiten/scroll/click_text/click_coords/screenshot). Stop nooit halverwege; roep finish_task pas aan op bedank-/eindpagina of officiële screenout.'
       );
       if (this.android) {
         lines.push(
-          '11. GEDEELDE ANDROID TELEFOON (GOOGLE PLAY STORE): Alle agents delen 1 virtuele telefoon (automatisch vergrendeld tijdens gebruik). Gebruik android_screen / android_actions / android_fill_credential om apps via Google Play Store te installeren (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram) en mobiele enquêtes uit te voeren. Vraag de gebruiker pas om hulp als Google-inloggen/Play Store verificatie ontbreekt; geef de telefoon vrij met android_screen(action="release") of bij overstap naar de desktop-browser.'
+          '12. GEDEELDE ANDROID TELEFOON (GOOGLE PLAY STORE): Alle agents delen 1 virtuele telefoon (automatisch vergrendeld tijdens gebruik). Gebruik android_screen / android_actions / android_fill_credential om apps via Google Play Store te installeren (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram) en mobiele enquêtes uit te voeren. Vraag de gebruiker pas om hulp als Google-inloggen/Play Store verificatie ontbreekt; geef de telefoon vrij met android_screen(action="release") of bij overstap naar de desktop-browser.'
         );
       }
 
@@ -1951,6 +2020,15 @@ export class AgentOrchestrator {
         );
       }
 
+      if (attemptedSurveyCards.size > 0) {
+        parts.push(
+          `[AL GEPROBEERDE / AFGEWEZEN ENQUÊTES — SLA DEZE OVER]\n${Array.from(attemptedSurveyCards)
+            .slice(-10)
+            .map((c) => `- ${c}`)
+            .join('\n')}`
+        );
+      }
+
       if (opts.chat.taskPlan) {
         parts.push(
           `[TAKENPLAN] Doel: ${opts.chat.taskPlan.goal} | Nu: ${opts.chat.taskPlan.currentStep}` +
@@ -2066,7 +2144,40 @@ export class AgentOrchestrator {
     const fastPathFingerprints = new Set<string>();
     const completenessGuardFingerprints = new Set<string>();
     const pathAutoAdvance = new Map<string, 'auto' | 'manual'>();
+    const attemptedSurveyCards = new Set<string>();
+    let lastOpenedSurveyCardLabel = '';
+    let lastAlertsKey = '';
+    let lastMatrixKey = '';
+    let lastInspectCompactFp = '';
     let fastPathCount = 0;
+
+    const recordAttemptedSurveyCard = (reason: string) => {
+      if (!lastOpenedSurveyCardLabel) return;
+      attemptedSurveyCards.add(`${lastOpenedSurveyCardLabel} (${reason})`);
+      lastOpenedSurveyCardLabel = '';
+    };
+
+    const settleTransientPage = async (
+      initialCap: Awaited<ReturnType<AgentOrchestrator['captureAndCheckBlockers']>>
+    ) => {
+      let curCap = initialCap;
+      for (let poll = 0; poll < 2; poll++) {
+        if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
+        if (!isTransientLoadingSnapshot(curCap.snapshot)) break;
+        const beforeSig = `${curCap.snapshot.url}|${curCap.snapshot.fingerprint}`;
+        await this.browser.waitForLoad(agentId, undefined, 1600);
+        if (curCap.snapshot.url === 'about:blank' && curCap.snapshot.elements.length === 0) {
+          await sleep(120);
+        }
+        driver = this.browser.getCdpDriver(agentId);
+        const nextCap = await this.captureAndCheckBlockers(agentId, driver);
+        curCap = nextCap;
+        const afterSig = `${nextCap.snapshot.url}|${nextCap.snapshot.fingerprint}`;
+        if (!isTransientLoadingSnapshot(nextCap.snapshot)) break;
+        if (afterSig === beforeSig && (poll >= 1 || nextCap.snapshot.url !== 'about:blank')) break;
+      }
+      return curCap;
+    };
 
     const hasReadablePromptText = (snap: DomSnapshot | null): boolean => {
       if (!snap) return true;
@@ -2081,6 +2192,11 @@ export class AgentOrchestrator {
       const pageOutcome = classifySurveyPageOutcome(snap);
       if (!pageOutcome) return;
       recordOutcomeOnce(pageOutcome, snap);
+      if (pageOutcome === 'completed') {
+        lastOpenedSurveyCardLabel = '';
+      } else if (pageOutcome === 'screenout' || pageOutcome === 'quota_full') {
+        recordAttemptedSurveyCard(pageOutcome);
+      }
       if (pageOutcome === 'screenout' && lastAnsweredSummary) {
         const dom = normalizeDomain(snap?.url);
         if (dom !== 'global') {
@@ -2156,6 +2272,7 @@ export class AgentOrchestrator {
     let prematureStopNudges = 0;
     let blankPopupStopNudges = 0;
     let prematureFinishRejects = 0;
+    let exitedViaFinishOrStop = false;
     let lastFingerprint = prevSnapshot?.fingerprint ?? '';
     let lastUrl = prevSnapshot?.url ?? '';
 
@@ -2262,11 +2379,13 @@ export class AgentOrchestrator {
         !autoScreenshotFingerprints.has(prevSnapshot.fingerprint)
       ) {
         autoScreenshotFingerprints.add(prevSnapshot.fingerprint);
+        const readableText = hasReadablePromptText(prevSnapshot);
+        const needsHighRes = !readableText || prevSnapshot.hasImageOnlyChoices === true;
         try {
           await captureTiledVision({
-            detail: 'high',
+            detail: needsHighRes ? 'high' : 'low',
             withSom: true,
-            maxTiles: 3,
+            maxTiles: needsHighRes ? 3 : 1,
             note: prevSnapshot.hasVisualChoices
               ? 'De pagina bevat visuele keuzekaarten/afbeeldingen. Bekijk deze genummerde SoM-screenshots zorgvuldig voordat je kiest.'
               : 'Geen zichtbare vraagtekst gevonden in de DOM ([HEADINGS]/[TEXT] zijn leeg). Bekijk deze genummerde SoM-screenshot zorgvuldig om de exacte vraag of controlevraag te lezen voordat je een antwoord kiest!',
@@ -2297,10 +2416,17 @@ export class AgentOrchestrator {
             stuckCount: stuckAttempts,
             hasUserCorrection,
             retryAfterGuard,
+            prevAlertsKey: lastAlertsKey,
+            seenMatrixKey: lastMatrixKey,
           })
           ? 'enabled'
           : 'disabled'
         : undefined;
+      lastAlertsKey = prevSnapshot?.alerts?.length ? prevSnapshot.alerts.join('|') : '';
+      const bigMatrixForTurn = prevSnapshot?.matrixGroups?.find((m) => m.rows.length >= 4);
+      lastMatrixKey = bigMatrixForTurn
+        ? `${bigMatrixForTurn.title}:${bigMatrixForTurn.rows.length}`
+        : '';
 
       const currentObservationText = buildCurrentObservationBlock();
       isEpochStart = false;
@@ -2321,12 +2447,14 @@ export class AgentOrchestrator {
         screenshotNote: pendingScreenshotNote,
       });
 
-      // Consume one-shot screenshots right away
+      // Consume one-shot screenshots & escalation flags right away
       const turnTileCount = pendingTileCount;
       pendingScreenshots = null;
       pendingScreenshotNote = '';
       pendingTileCount = 0;
       escalateNextTurn = false;
+      retryAfterGuard = false;
+      hasUserCorrection = false;
       const turnUsedThinking = deepSeekThinking === 'enabled';
 
       const llmStartedAt = Date.now();
@@ -2415,6 +2543,7 @@ export class AgentOrchestrator {
         } else if (!opts.assistantMsg.content) {
           opts.assistantMsg.content = 'Taak afgerond.';
         }
+        exitedViaFinishOrStop = true;
         break;
       }
 
@@ -2482,21 +2611,30 @@ export class AgentOrchestrator {
             const urlBefore = this.browser.getCurrentUrl(agentId);
             const activeTabBefore = this.browser.getActiveTabId?.(agentId) ?? null;
             const results: string[] = [];
+            const parseElementId = (raw: unknown): number | undefined => {
+              if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+              if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+              return undefined;
+            };
             const normalizedBatchActions = actions.map((a) => ({
               type: String(a.type ?? ''),
-              elementId: typeof a.element_id === 'number' ? a.element_id : undefined,
+              elementId: parseElementId(a.element_id),
             }));
             let batchHadError = false;
             let hadAnswerInteraction = false;
             let lastAnswerElId: number | undefined;
             let switchedToNewTab = false;
+            let candidateCardLabel = '';
 
             for (let aIdx = 0; aIdx < actions.length; aIdx++) {
               if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
               const act = actions[aIdx];
               const actType = String(act.type ?? '');
-              const elId = typeof act.element_id === 'number' ? act.element_id : undefined;
-              const actionIsNext = isNextOrSubmitAction(act, prevSnapshot);
+              const elId = parseElementId(act.element_id);
+              const actionIsNext = isNextOrSubmitAction(
+                { type: actType, element_id: elId },
+                prevSnapshot
+              );
 
               if (actionIsNext) {
                 const tabNowCheck = this.browser.getActiveTabId?.(agentId) ?? null;
@@ -2613,6 +2751,13 @@ export class AgentOrchestrator {
               try {
                 if (actType === 'click' && elId !== undefined) {
                   const targetEl = prevSnapshot?.elements.find((e) => e.id === elId);
+                  if (
+                    targetEl?.label &&
+                    targetEl.label.length > 5 &&
+                    /(\$\d|[+]\d+%|earn|survey|enqu[eê]te|short\s+\d|long\s+\d)/i.test(targetEl.label)
+                  ) {
+                    candidateCardLabel = targetEl.label.replace(/\s+/g, ' ').trim().slice(0, 65);
+                  }
                   await driver.clickElement(elId, opts.profile.speedMode);
                   results.push(
                     targetEl?.label
@@ -2634,6 +2779,26 @@ export class AgentOrchestrator {
                       'Keuze';
                     recordSessionAnswer(q, targetEl.label);
                   }
+                } else if (
+                  actType === 'click' &&
+                  elId === undefined &&
+                  (act.text || act.label || act.value) &&
+                  driver.clickByText
+                ) {
+                  const clickedLabel = await driver.clickByText(
+                    String(act.text ?? act.label ?? act.value ?? ''),
+                    opts.profile.speedMode
+                  );
+                  results.push(`click("${clickedLabel}") ok`);
+                } else if (
+                  actType === 'click' &&
+                  elId === undefined &&
+                  typeof act.x === 'number' &&
+                  typeof act.y === 'number' &&
+                  driver.clickCoords
+                ) {
+                  await driver.clickCoords(act.x, act.y, opts.profile.speedMode);
+                  results.push(`click(${act.x},${act.y}) ok`);
                 } else if (actType === 'click_text' && driver.clickByText) {
                   const clickedLabel = await driver.clickByText(
                     String(act.text ?? act.value ?? ''),
@@ -2706,8 +2871,7 @@ export class AgentOrchestrator {
                   await driver.dragAndDrop(
                     elId,
                     {
-                      toElementId:
-                        typeof act.to_element_id === 'number' ? act.to_element_id : undefined,
+                      toElementId: parseElementId(act.to_element_id),
                       offsetX: typeof act.offset_x === 'number' ? act.offset_x : undefined,
                       offsetY: typeof act.offset_y === 'number' ? act.offset_y : undefined,
                     },
@@ -2730,6 +2894,7 @@ export class AgentOrchestrator {
                   await sleep(Math.min(3000, Number(act.ms ?? 350)));
                   results.push(`wait ok`);
                 } else {
+                  batchHadError = true;
                   results.push(`onbekende actie ${actType}`);
                 }
               } catch (actErr) {
@@ -2820,23 +2985,20 @@ export class AgentOrchestrator {
             }
             driver = this.browser.getCdpDriver(agentId);
             let cap = await this.captureAndCheckBlockers(agentId, driver);
+            cap = await settleTransientPage(cap);
+            if ((switchedToNewTab || cap.snapshot.url !== urlBefore) && candidateCardLabel) {
+              lastOpenedSurveyCardLabel = candidateCardLabel;
+            }
             if (
               switchedToNewTab &&
               (!cap.snapshot.url || cap.snapshot.url === 'about:blank') &&
-              cap.snapshot.elements.length === 0
+              cap.snapshot.elements.length === 0 &&
+              this.browser.listTabs(agentId).length > 1
             ) {
-              await this.browser.waitForLoad(agentId, undefined, 3500);
-              driver = this.browser.getCdpDriver(agentId);
-              cap = await this.captureAndCheckBlockers(agentId, driver);
-              if (
-                (!cap.snapshot.url || cap.snapshot.url === 'about:blank') &&
-                cap.snapshot.elements.length === 0 &&
-                this.browser.listTabs(agentId).length > 1
-              ) {
-                recoveryHint =
-                  '[LEEG POPUP-TABBLAD] Het geopende tabblad staat nog op about:blank zonder elementen. Wacht nog even met batch_actions(wait) of inspect_page(mode="compact"), of sluit dit tabblad met tab_manage(action="close") om terug te keren naar het portaal-tabblad.';
-              }
+              recoveryHint =
+                '[LEEG POPUP-TABBLAD] Het geopende tabblad staat nog op about:blank zonder elementen. Wacht nog even met batch_actions(wait) of inspect_page(mode="compact"), of sluit dit tabblad met tab_manage(action="close") om terug te keren naar het portaal-tabblad.';
             }
+            lastInspectCompactFp = '';
             lastDiffResult = computeQuestionDiff(prevSnapshot, cap.snapshot);
             prevSnapshot = cap.snapshot;
             if (batchHadError) stepOk = false;
@@ -2874,9 +3036,10 @@ export class AgentOrchestrator {
             this.setRunStatus(opts.ctrl, 'running', `Navigeren naar ${url}`);
             const landed = await this.browser.navigate(agentId, url);
             driver = this.browser.getCdpDriver(agentId);
-            const cap = await this.captureAndCheckBlockers(agentId, driver);
+            const cap = await settleTransientPage(await this.captureAndCheckBlockers(agentId, driver));
             prevSnapshot = cap.snapshot;
             lastDiffResult = null;
+            lastInspectCompactFp = '';
             prematureStopNudges = 0;
             blankPopupStopNudges = 0;
             prematureFinishRejects = 0;
@@ -2918,6 +3081,7 @@ export class AgentOrchestrator {
               lastFingerprint = snap.fingerprint;
               lastUrl = snap.url;
               lastDiffResult = null;
+              lastInspectCompactFp = '';
               stuckAttempts = 0;
               prematureStopNudges = 0;
               blankPopupStopNudges = 0;
@@ -2939,6 +3103,7 @@ export class AgentOrchestrator {
               lastFingerprint = snap.fingerprint;
               lastUrl = snap.url;
               lastDiffResult = null;
+              lastInspectCompactFp = '';
               stuckAttempts = 0;
               prematureStopNudges = 0;
               blankPopupStopNudges = 0;
@@ -2946,6 +3111,9 @@ export class AgentOrchestrator {
               stepSummary = `Gewisseld naar tab ${sw.activeTabId}`;
               toolOutput = `Actieve tab: ${sw.activeTabId} (${snap.url})`;
             } else if (action === 'close') {
+              if (lastOpenedSurveyCardLabel && classifySurveyPageOutcome(prevSnapshot) !== 'completed') {
+                recordAttemptedSurveyCard('gesloten');
+              }
               const targetId =
                 String(args.tab_id ?? '').trim() ||
                 this.browser.getActiveTabId?.(agentId) ||
@@ -2958,6 +3126,7 @@ export class AgentOrchestrator {
               lastFingerprint = snap.fingerprint;
               lastUrl = snap.url;
               lastDiffResult = null;
+              lastInspectCompactFp = '';
               stuckAttempts = 0;
               prematureStopNudges = 0;
               blankPopupStopNudges = 0;
@@ -3004,9 +3173,21 @@ export class AgentOrchestrator {
                   : 'Screenshot vastgelegd en bijgevoegd.';
             } else {
               forceFullTextNext = mode === 'full_text';
-              lastDiffResult = null;
-              stepSummary = `Pagina geïnspecteerd (${mode})`;
-              toolOutput = `Pagina vernieuwd (${mode}).`;
+              if (
+                mode !== 'full_text' &&
+                (snap.fingerprint === lastInspectCompactFp || snap.fingerprint === lastFingerprint)
+              ) {
+                stepSummary = `Pagina geïnspecteerd (${mode}, ongewijzigd)`;
+                toolOutput =
+                  'Pagina vernieuwd (compact). Let op: de pagina is ongewijzigd; je ontvangt na elke batch_actions automatisch de nieuwste DOM — voer direct de volgende actie uit (of gebruik mode="screenshot" bij ontbrekende visuele info).';
+              } else {
+                lastDiffResult = null;
+                stepSummary = `Pagina geïnspecteerd (${mode})`;
+                toolOutput = `Pagina vernieuwd (${mode}).`;
+              }
+              if (mode !== 'full_text') {
+                lastInspectCompactFp = snap.fingerprint;
+              }
             }
           } else if (name === 'fill_credential') {
             const vaultId = String(args.vault_id ?? '');
@@ -3034,9 +3215,16 @@ export class AgentOrchestrator {
               await sleep(100);
             }
             driver = this.browser.getCdpDriver(agentId);
-            const snap = await driver.captureSnapshot();
+            let snap: DomSnapshot;
+            if (res.submitted) {
+              const cap = await settleTransientPage(await this.captureAndCheckBlockers(agentId, driver));
+              snap = cap.snapshot;
+            } else {
+              snap = await driver.captureSnapshot();
+            }
             lastDiffResult = computeQuestionDiff(prevSnapshot, snap);
             prevSnapshot = snap;
+            lastInspectCompactFp = '';
             stepSummary = `Vault login ingevuld (${secret.title})`;
             toolOutput = `Ingevuld via Password Vault (${secret.title}): username=${res.filledUsername}, password=${res.filledPassword}, submitted=${res.submitted}.`;
           } else if (name === 'android_screen') {
@@ -3613,6 +3801,7 @@ export class AgentOrchestrator {
               stepSummary = 'Taak afgerond';
               toolOutput = JSON.stringify({ ok: true });
               finishedByTool = true;
+              exitedViaFinishOrStop = true;
             }
           } else {
             stepOk = false;
@@ -3839,7 +4028,13 @@ export class AgentOrchestrator {
     }
 
     if (!opts.assistantMsg.content) {
-      opts.assistantMsg.content = 'Browser-taak afgerond.';
+      if (opts.ctrl.stopRequested) {
+        opts.assistantMsg.content = 'Browser-taak gestopt door gebruiker.';
+      } else if (!exitedViaFinishOrStop) {
+        opts.assistantMsg.content = `Maximale stappengrens (${MAX_AGENT_ITERATIONS} stappen) bereikt voordat de taak volledig was afgerond. Zeg "ga verder" om door te gaan vanaf de huidige pagina.`;
+      } else {
+        opts.assistantMsg.content = 'Browser-taak afgerond.';
+      }
     }
     this.dataStore.saveChat(opts.chat);
     this.callbacks.onChatStream({
