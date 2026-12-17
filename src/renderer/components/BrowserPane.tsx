@@ -10,6 +10,7 @@ import {
   Plus,
   RotateCw,
   ShieldCheck,
+  Smartphone,
   UserCog,
   X,
   Zap,
@@ -19,6 +20,7 @@ import type {
   AgentProfile,
   AgentSpeedMode,
   AgentStatus,
+  AndroidPhoneStatus,
   BrowserBounds,
   LearnedLessonCategory,
   ProviderConfig,
@@ -26,11 +28,14 @@ import type {
 } from '../../shared/types';
 import { AgentBrainPanel } from './AgentBrainPanel';
 import { AgentProfileEditor } from './AgentProfileEditor';
+import { AndroidPhonePane } from './AndroidPhonePane';
 
 interface BrowserPaneProps {
   widthPx: number;
-  rightTab: 'browser' | 'profile' | 'brain';
-  onChangeRightTab: (tab: 'browser' | 'profile' | 'brain') => void;
+  rightTab: 'browser' | 'phone' | 'profile' | 'brain';
+  onChangeRightTab: (tab: 'browser' | 'phone' | 'profile' | 'brain') => void;
+  androidStatus?: AndroidPhoneStatus | null;
+  onAndroidStatusChange?: (status: AndroidPhoneStatus) => void;
   profile: AgentProfile;
   infoMarkdown: string;
   brain: AgentBrainData;
@@ -76,6 +81,8 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
   widthPx,
   rightTab,
   onChangeRightTab,
+  androidStatus,
+  onAndroidStatusChange,
   profile,
   infoMarkdown,
   brain,
@@ -146,6 +153,18 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           >
             <Globe size={13} />
             <span>Browser</span>
+          </button>
+          <button
+            type="button"
+            className={`pane-tab ${rightTab === 'phone' ? 'active' : ''}`}
+            onClick={() => onChangeRightTab('phone')}
+            title="Gedeelde Android telefoon (Google Play Store)"
+          >
+            <Smartphone size={13} />
+            <span>Telefoon</span>
+            {androidStatus?.running && (
+              <span className="status-dot running" style={{ width: 6, height: 6 }} />
+            )}
           </button>
           <button
             type="button"
@@ -300,6 +319,12 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
             )}
           </div>
         </>
+      ) : rightTab === 'phone' ? (
+        <AndroidPhonePane
+          status={androidStatus ?? null}
+          active={rightTab === 'phone'}
+          onStatusChange={onAndroidStatusChange}
+        />
       ) : rightTab === 'profile' ? (
         <AgentProfileEditor
           profile={profile}

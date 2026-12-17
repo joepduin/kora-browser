@@ -48,6 +48,61 @@ export interface AppSettings {
   language: 'nl' | 'en';
   sidebarCollapsed: boolean;
   browserSplitRatio: number;
+  androidShowWindow?: boolean;
+}
+
+export type AndroidPhoneState =
+  | 'not_installed'
+  | 'installing'
+  | 'stopped'
+  | 'starting'
+  | 'running'
+  | 'error';
+
+export type AndroidSetupStage =
+  | 'idle'
+  | 'checking'
+  | 'downloading_jre'
+  | 'downloading_tools'
+  | 'installing_sdk'
+  | 'creating_avd'
+  | 'ready'
+  | 'error';
+
+export interface AndroidPhoneStatus {
+  state: AndroidPhoneState;
+  installed: boolean;
+  running: boolean;
+  booted: boolean;
+  deviceSerial: string | null;
+  avdName: string;
+  showWindow: boolean;
+  screenWidth: number;
+  screenHeight: number;
+  currentPackage?: string;
+  playStoreReady: boolean;
+  leaseOwnerAgentId: string | null;
+  leaseOwnerAgentName: string | null;
+  leaseReason?: string;
+  queueLength: number;
+  setupStage: AndroidSetupStage;
+  setupPercent?: number;
+  setupMessage?: string;
+  lastError?: string;
+  managedSdkDir: string;
+  externalDeviceConnected?: boolean;
+}
+
+export interface AndroidScreenFrame {
+  dataUrl: string;
+  width: number;
+  height: number;
+  timestamp: number;
+}
+
+export interface AndroidAppInfo {
+  packageName: string;
+  label?: string;
 }
 
 export type AgentSpeedMode = 'fast' | 'balanced' | 'natural';
@@ -457,6 +512,23 @@ export interface KoraApi {
       overlayHidden: boolean;
     }): Promise<void>;
   };
+  android: {
+    getStatus(): Promise<AndroidPhoneStatus>;
+    setup(): Promise<AndroidPhoneStatus>;
+    start(): Promise<AndroidPhoneStatus>;
+    stop(): Promise<AndroidPhoneStatus>;
+    setShowWindow(showWindow: boolean): Promise<AndroidPhoneStatus>;
+    screenshot(): Promise<AndroidScreenFrame | null>;
+    tap(x: number, y: number): Promise<void>;
+    swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): Promise<void>;
+    type(text: string, opts?: { clear?: boolean; pressEnter?: boolean }): Promise<void>;
+    pressKey(key: string): Promise<void>;
+    openPlayStore(queryOrPackage?: string): Promise<void>;
+    openApp(appOrPackage: string): Promise<{ openedPlayStore?: boolean; packageName: string }>;
+    openUrl(url: string): Promise<void>;
+    listApps(): Promise<AndroidAppInfo[]>;
+    releaseLease(): Promise<AndroidPhoneStatus>;
+  };
   vault: {
     getStatus(): Promise<VaultStatus>;
     unlock(masterPassword: string): Promise<VaultStatus>;
@@ -482,6 +554,7 @@ export interface KoraApi {
     chatStream(cb: (ev: ChatStreamEvent) => void): () => void;
     agentStatus(cb: (ev: AgentStatusEvent) => void): () => void;
     tabsChanged(cb: (ev: TabsChangedEvent) => void): () => void;
+    androidStatus(cb: (ev: AndroidPhoneStatus) => void): () => void;
     memoryUpdated(cb: (ev: MemoryUpdatedEvent) => void): () => void;
     brainUpdated(cb: (ev: BrainUpdatedEvent) => void): () => void;
     tokenUsage(cb: (ev: TokenUsageEvent) => void): () => void;

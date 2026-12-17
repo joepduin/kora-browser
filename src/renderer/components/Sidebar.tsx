@@ -10,6 +10,7 @@ import {
   PanelLeftOpen,
   Plus,
   ServerCog,
+  Smartphone,
   SquarePen,
   Sun,
   Trash2,
@@ -17,6 +18,7 @@ import {
 import type {
   AgentStatus,
   AgentWithInfo,
+  AndroidPhoneStatus,
   ChatSummary,
   ThemeId,
 } from '../../shared/types';
@@ -37,6 +39,8 @@ interface SidebarProps {
   onNewAgentChat: (agentId: string) => void;
   onOpenNewAgentModal: () => void;
   onDeleteChat: (agentId: string | null, chatId: string) => void;
+  onOpenPhone?: () => void;
+  androidStatus?: AndroidPhoneStatus | null;
   onOpenVault: () => void;
   onOpenProviders: () => void;
   onOpenUpdates: () => void;
@@ -76,6 +80,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onNewAgentChat,
   onOpenNewAgentModal,
   onDeleteChat,
+  onOpenPhone,
+  androidStatus,
   onOpenVault,
   onOpenProviders,
   onOpenUpdates,
@@ -269,6 +275,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       <div className="sidebar-bottom">
+        {onOpenPhone && (
+          <button
+            type="button"
+            className="sidebar-tool-btn"
+            title="Gedeelde Android telefoon"
+            onClick={onOpenPhone}
+          >
+            <span className="sidebar-tool-left">
+              <Smartphone size={15} />
+              {!collapsed && <span>Telefoon</span>}
+            </span>
+            {!collapsed && (
+              <span
+                className="badge-dot"
+                style={{
+                  background: androidStatus?.running
+                    ? 'var(--success)'
+                    : androidStatus?.state === 'installing' || androidStatus?.state === 'starting'
+                      ? 'var(--warning)'
+                      : 'var(--border-strong)',
+                }}
+                title={
+                  androidStatus?.running
+                    ? 'Actief'
+                    : androidStatus?.state === 'installing'
+                      ? 'Installeren…'
+                      : androidStatus?.state === 'starting'
+                        ? 'Opstarten…'
+                        : 'Uit'
+                }
+              />
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           className="sidebar-tool-btn"

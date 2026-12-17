@@ -13,6 +13,9 @@ import {
   type BrowserBackend,
   type CdpDriverLike,
 } from '../src/main/agent/AgentOrchestrator';
+import type { AndroidDriver } from '../src/main/android/AndroidDriver';
+import type { AndroidUiSnapshot } from '../src/main/android/AndroidUiDistiller';
+import { SharedAndroidManager } from '../src/main/android/SharedAndroidManager';
 import type { DomSnapshot } from '../src/main/browser/DomDistiller';
 import {
   isDeepSeekEndpoint,
@@ -3158,6 +3161,726 @@ describe('AgentOrchestrator', () => {
     expect(closedIds).toEqual(['tab-blank']);
     expect(JSON.stringify(capturedPayloads[2])).toContain('https://panel.local/dashboard');
     expect(doneMsgs[0]).toBe('Leeg tabblad gesloten en terug op portaal.');
+  });
+
+  it('completes Pawns.app survey on shared Android phone with Zero-Leak Vault, auto-screenshot on visual WebView, active-survey finish guard, and lease release', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const pawnsSecretPw = 'SUPER_SECRET_PAWNS_PW_991';
+    const cred = vaultStore.saveCredential({
+      title: 'Pawns.app Account',
+      domains: ['com.iproyal.android', 'pawns.app'],
+      username: 'joep@pawns.local',
+      password: pawnsSecretPw,
+      scope: 'all',
+      allowedAgentIds: [],
+    });
+
+    const mkEl = (
+      id: number,
+      role: AndroidUiSnapshot['elements'][number]['role'],
+      label: string,
+      y: number,
+      isPassword = false
+    ): AndroidUiSnapshot['elements'][number] => ({
+      id,
+      role,
+      label,
+      text: label,
+      contentDesc: '',
+      resourceId: `com.iproyal.android:id/el_${id}`,
+      className: role === 'button' ? 'android.widget.Button' : 'android.widget.EditText',
+      packageName: 'com.iproyal.android',
+      bounds: { x: 80, y, w: 920, h: 100, cx: 540, cy: y + 50 },
+      clickable: true,
+      checked: false,
+      focused: false,
+      scrollable: false,
+      isPassword,
+      enabled: true,
+    });
+
+    type AndroidPhase = 'home' | 'login' | 'offer' | 'webview_visual' | 'question' | 'done';
+    let phase: AndroidPhase = 'home';
+    const injectedAndroidSecrets: Array<{ username: string; password: string }> = [];
+    const tappedCoords: Array<{ x: number; y: number }> = [];
+
+    const makeAndroidSnapshot = (): AndroidUiSnapshot => {
+      if (phase === 'login') {
+        return {
+          packageName: 'com.iproyal.android',
+          activityName: 'LoginActivity',
+          screenWidth: 1080,
+          screenHeight: 2400,
+          elements: [
+            mkEl(1, 'input', 'E-mail', 550, false),
+            mkEl(2, 'password', '••••••', 710, true),
+            mkEl(3, 'button', 'Inloggen', 880, false),
+          ],
+          textBlocks: ['Log in op Pawns.app'],
+          hasScrollable: false,
+          hasWebView: false,
+          visualOnly: false,
+          fingerprint: 'pawns-login',
+          capturedAt: Date.now(),
+        };
+      }
+      if (phase === 'offer') {
+        return {
+          packageName: 'com.iproyal.android',
+          activityName: 'SurveysActivity',
+          screenWidth: 1080,
+          screenHeight: 2400,
+          elements: [mkEl(1, 'button', 'Start Enquête €0,85', 900)],
+          textBlocks: ['Beschikbare enquêtes'],
+          hasScrollable: true,
+          hasWebView: false,
+          visualOnly: false,
+          fingerprint: 'pawns-offer',
+          capturedAt: Date.now(),
+        };
+      }
+      if (phase === 'webview_visual') {
+        return {
+          packageName: 'com.iproyal.android',
+          activityName: 'SurveyWebViewActivity',
+          screenWidth: 1080,
+          screenHeight: 2400,
+          elements: [],
+          textBlocks: [],
+          hasScrollable: true,
+          hasWebView: true,
+          visualOnly: true,
+          fingerprint: 'pawns-webview-visual',
+          capturedAt: Date.now(),
+        };
+      }
+      if (phase === 'question') {
+        return {
+          packageName: 'com.iproyal.android',
+          activityName: 'SurveyWebViewActivity',
+          screenWidth: 1080,
+          screenHeight: 2400,
+          elements: [
+            mkEl(1, 'radio', 'Spotify', 780),
+            mkEl(2, 'button', 'Volgende', 1360),
+          ],
+          textBlocks: ['Welke muziek stream je het meest?'],
+          hasScrollable: false,
+          hasWebView: false,
+          visualOnly: false,
+          fingerprint: 'pawns-question-1',
+          capturedAt: Date.now(),
+        };
+      }
+      if (phase === 'done') {
+        return {
+          packageName: 'com.iproyal.android',
+          activityName: 'RewardActivity',
+          screenWidth: 1080,
+          screenHeight: 2400,
+          elements: [mkEl(1, 'button', 'Sluiten', 1200)],
+          textBlocks: ['Bedankt voor het invullen! Je hebt €0,85 verdiend.'],
+          hasScrollable: false,
+          hasWebView: false,
+          visualOnly: false,
+          fingerprint: 'pawns-done',
+          capturedAt: Date.now(),
+        };
+      }
+      return {
+        packageName: 'com.google.android.apps.nexuslauncher',
+        screenWidth: 1080,
+        screenHeight: 2400,
+        elements: [],
+        textBlocks: ['Startscherm'],
+        hasScrollable: false,
+        hasWebView: false,
+        visualOnly: true,
+        fingerprint: 'android-home',
+        capturedAt: Date.now(),
+      };
+    };
+
+    const mockAndroidDriver = {
+      serial: 'emulator-5554',
+      async getScreenSize() {
+        return { width: 1080, height: 2400 };
+      },
+      async captureUiSnapshot() {
+        return makeAndroidSnapshot();
+      },
+      async captureScreenshot() {
+        return {
+          base64: Buffer.from('android-fake-jpeg').toString('base64'),
+          mimeType: 'image/jpeg' as const,
+          width: 640,
+          height: 1422,
+        };
+      },
+      async openApp(appOrPkg: string) {
+        if (/pawns/i.test(appOrPkg) || appOrPkg === 'com.iproyal.android') {
+          phase = 'login';
+          return { packageName: 'com.iproyal.android', openedPlayStore: false };
+        }
+        return { packageName: appOrPkg, openedPlayStore: false };
+      },
+      async openPlayStore() {},
+      async openUrl() {},
+      async listInstalledApps() {
+        return [{ packageName: 'com.iproyal.android', label: 'Pawns.app' }];
+      },
+      async readNotifications() {
+        return [];
+      },
+      async fillCredentialLocally(opts: { username: string; password: string }) {
+        injectedAndroidSecrets.push({ username: opts.username, password: opts.password });
+        phase = 'offer';
+        return { filledUsername: true, filledPassword: true, submitted: true };
+      },
+      async tap(x: number, y: number) {
+        tappedCoords.push({ x, y });
+        if (phase === 'offer') {
+          phase = 'webview_visual';
+        } else if (phase === 'webview_visual') {
+          phase = 'question';
+        } else if (phase === 'question' && y >= 1300) {
+          phase = 'done';
+        }
+      },
+      async longPress() {},
+      async swipe() {},
+      async scroll() {},
+      async typeText() {},
+      async pressKey() {},
+    } as unknown as AndroidDriver;
+
+    const androidManager = new SharedAndroidManager({
+      dataDir: dir,
+      mockDriver: mockAndroidDriver,
+    });
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 300, completion_tokens: 25 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'a_tc_0',
+                    type: 'function',
+                    function: {
+                      name: 'android_actions',
+                      arguments: JSON.stringify({
+                        note: 'Open Pawns.app op gedeelde telefoon',
+                        actions: [{ type: 'open_app', app: 'Pawns.app' }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 300, completion_tokens: 25 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'a_tc_1',
+                    type: 'function',
+                    function: {
+                      name: 'android_fill_credential',
+                      arguments: JSON.stringify({
+                        vault_id: cred.id,
+                        username_element_id: 1,
+                        password_element_id: 2,
+                        submit_element_id: 3,
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 2) {
+        return {
+          model,
+          usage: { prompt_tokens: 280, completion_tokens: 25 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'a_tc_2',
+                    type: 'function',
+                    function: {
+                      name: 'android_actions',
+                      arguments: JSON.stringify({
+                        note: 'Start beschikbare Pawns enquête',
+                        actions: [{ type: 'tap', element_id: 1 }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 3) {
+        return {
+          model,
+          usage: { prompt_tokens: 500, completion_tokens: 25 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'a_tc_3',
+                    type: 'function',
+                    function: {
+                      name: 'android_actions',
+                      arguments: JSON.stringify({
+                        note: 'Tik op visuele kaart in WebView',
+                        actions: [{ type: 'tap', x: 540, y: 900 }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 4) {
+        // Attempt premature finish while an active radio+Volgende survey question is visible
+        return {
+          model,
+          usage: { prompt_tokens: 250, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'a_tc_premature',
+                    type: 'function',
+                    function: {
+                      name: 'finish_task',
+                      arguments: JSON.stringify({ summary: 'Halverwege gestopt.' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 5) {
+        return {
+          model,
+          usage: { prompt_tokens: 280, completion_tokens: 30 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'a_tc_5',
+                    type: 'function',
+                    function: {
+                      name: 'android_actions',
+                      arguments: JSON.stringify({
+                        note: 'Kies Spotify en druk op Volgende',
+                        actions: [
+                          { type: 'tap_text', text: 'Spotify' },
+                          { type: 'tap_text', text: 'Volgende' },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 250, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'a_tc_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Pawns.app enquête afgerond voor €0,85.' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'MockVision',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['gpt-4o'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'gpt-4o' });
+    const created = dataStore.createAgent({
+      name: 'Mobiele Agent',
+      role: 'Pawns Survey Specialist',
+      speedMode: 'fast',
+      strongModel: 'gpt-4o',
+    });
+    const chats = dataStore.listChats(created.profile.id);
+    const mockBrowser = makeMockBrowser();
+    const doneMsgs: string[] = [];
+
+    const orch = new AgentOrchestrator(
+      dataStore,
+      vaultStore,
+      mockBrowser.backend,
+      {
+        onChatStream: (ev) => {
+          if (ev.type === 'done' && ev.message?.content) doneMsgs.push(ev.message.content);
+        },
+        onAgentStatus: () => {},
+        onMemoryUpdated: () => {},
+        onTokenUsage: () => {},
+      },
+      androidManager
+    );
+
+    await orch.sendMessage({
+      agentId: created.profile.id,
+      chatId: chats[0].id,
+      content: 'Open Pawns.app op de gedeelde telefoon, log in en maak een enquête af.',
+      mode: 'browser',
+    });
+
+    // Zero-Leak: secret never sent to LLM or emitted in reply
+    expect(JSON.stringify(capturedPayloads)).not.toContain(pawnsSecretPw);
+    expect(doneMsgs.join(' ')).not.toContain(pawnsSecretPw);
+    expect(injectedAndroidSecrets).toEqual([
+      { username: 'joep@pawns.local', password: pawnsSecretPw },
+    ]);
+
+    // Turn after visual-only WebView attached high-detail Android screenshot
+    expect(JSON.stringify(capturedPayloads[3])).toContain('image_url');
+    // Premature finish_task on active Android survey was rejected
+    expect(JSON.stringify(capturedPayloads[5])).toContain('STOPPEN GEWEIGERD');
+    // Final completion message & lease released
+    expect(doneMsgs[0]).toBe('Pawns.app enquête afgerond voor €0,85.');
+    expect(androidManager.getStatus().leaseOwnerAgentId).toBeNull();
+
+    androidManager.destroy();
+  });
+
+  it('serializes two concurrent agents sharing one virtual Android phone in FIFO lease order', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const timeline: string[] = [];
+    let androidManager!: SharedAndroidManager;
+
+    const makeScreenSnap = (pkg: string): AndroidUiSnapshot => ({
+      packageName: pkg,
+      screenWidth: 1080,
+      screenHeight: 2400,
+      elements: [
+        {
+          id: 1,
+          role: 'button',
+          label: 'OK',
+          text: 'OK',
+          contentDesc: '',
+          resourceId: `${pkg}:id/ok`,
+          className: 'android.widget.Button',
+          packageName: pkg,
+          bounds: { x: 400, y: 1200, w: 280, h: 90, cx: 540, cy: 1245 },
+          clickable: true,
+          checked: false,
+          focused: false,
+          scrollable: false,
+          isPassword: false,
+          enabled: true,
+        },
+      ],
+      textBlocks: [`App ${pkg}`],
+      hasScrollable: false,
+      hasWebView: false,
+      visualOnly: false,
+      fingerprint: `fp-${pkg}`,
+      capturedAt: Date.now(),
+    });
+
+    let activePkg = 'com.android.launcher';
+    const sharedDriver = {
+      serial: 'emulator-5554',
+      async getScreenSize() {
+        return { width: 1080, height: 2400 };
+      },
+      async captureUiSnapshot() {
+        return makeScreenSnap(activePkg);
+      },
+      async captureScreenshot() {
+        return {
+          base64: Buffer.from('jpeg').toString('base64'),
+          mimeType: 'image/jpeg' as const,
+          width: 480,
+          height: 1066,
+        };
+      },
+      async openApp(appOrPkg: string) {
+        const pkg = /pawns/i.test(appOrPkg) ? 'com.iproyal.android' : 'com.whatsapp';
+        const ownerAtStart = androidManager.getStatus().leaseOwnerAgentId;
+        timeline.push(`driver-start:${pkg}:${ownerAtStart}`);
+        activePkg = pkg;
+        if (pkg === 'com.iproyal.android') {
+          await new Promise((r) => setTimeout(r, 90));
+        }
+        const ownerAtEnd = androidManager.getStatus().leaseOwnerAgentId;
+        timeline.push(`driver-end:${pkg}:${ownerAtEnd}`);
+        return { packageName: pkg, openedPlayStore: false };
+      },
+      async openPlayStore() {},
+      async openUrl() {},
+      async listInstalledApps() {
+        return [];
+      },
+      async readNotifications() {
+        return [];
+      },
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async tap() {},
+      async longPress() {},
+      async swipe() {},
+      async scroll() {},
+      async typeText() {},
+      async pressKey() {},
+    } as unknown as AndroidDriver;
+
+    androidManager = new SharedAndroidManager({
+      dataDir: dir,
+      mockDriver: sharedDriver,
+    });
+
+    let alphaTurns = 0;
+    let betaTurns = 0;
+    const { url } = await startMockOpenAIServer((body) => {
+      const model = String(body.model);
+      const serialized = JSON.stringify(body.messages);
+      const isAlpha = serialized.includes('ALPHA_PHONE_TASK');
+
+      if (isAlpha) {
+        alphaTurns++;
+        if (alphaTurns === 1) {
+          return {
+            model,
+            usage: { prompt_tokens: 150, completion_tokens: 20 },
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'alpha_open',
+                      type: 'function',
+                      function: {
+                        name: 'android_actions',
+                        arguments: JSON.stringify({
+                          actions: [{ type: 'open_app', app: 'Pawns.app' }],
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        }
+        return {
+          model,
+          usage: { prompt_tokens: 120, completion_tokens: 15 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'alpha_done',
+                    type: 'function',
+                    function: {
+                      name: 'finish_task',
+                      arguments: JSON.stringify({ summary: 'Alpha klaar' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+
+      betaTurns++;
+      if (betaTurns === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 150, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'beta_open',
+                    type: 'function',
+                    function: {
+                      name: 'android_actions',
+                      arguments: JSON.stringify({
+                        actions: [{ type: 'open_app', app: 'WhatsApp' }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 120, completion_tokens: 15 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'beta_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Beta klaar' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+
+    const alpha = dataStore.createAgent({ name: 'Agent Alpha', role: 'Mobile 1', speedMode: 'fast' });
+    const beta = dataStore.createAgent({ name: 'Agent Beta', role: 'Mobile 2', speedMode: 'fast' });
+    const alphaChats = dataStore.listChats(alpha.profile.id);
+    const betaChats = dataStore.listChats(beta.profile.id);
+
+    const mockBrowser = makeMockBrowser();
+    const orch = new AgentOrchestrator(
+      dataStore,
+      vaultStore,
+      mockBrowser.backend,
+      {
+        onChatStream: (ev) => {
+          if (ev.type === 'done' && ev.agentId) {
+            timeline.push(`agent-done:${ev.agentId}`);
+          }
+        },
+        onAgentStatus: () => {},
+        onMemoryUpdated: () => {},
+        onTokenUsage: () => {},
+      },
+      androidManager
+    );
+
+    const runAlpha = orch.sendMessage({
+      agentId: alpha.profile.id,
+      chatId: alphaChats[0].id,
+      content: 'ALPHA_PHONE_TASK: Open Pawns.app op de gedeelde telefoon.',
+      mode: 'browser',
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    const runBeta = orch.sendMessage({
+      agentId: beta.profile.id,
+      chatId: betaChats[0].id,
+      content: 'BETA_PHONE_TASK: Open WhatsApp op de gedeelde telefoon.',
+      mode: 'browser',
+    });
+
+    await Promise.all([runAlpha, runBeta]);
+
+    const alphaStart = timeline.indexOf(`driver-start:com.iproyal.android:${alpha.profile.id}`);
+    const alphaEnd = timeline.indexOf(`driver-end:com.iproyal.android:${alpha.profile.id}`);
+    const alphaDone = timeline.indexOf(`agent-done:${alpha.profile.id}`);
+    const betaStart = timeline.indexOf(`driver-start:com.whatsapp:${beta.profile.id}`);
+    const betaEnd = timeline.indexOf(`driver-end:com.whatsapp:${beta.profile.id}`);
+
+    expect(alphaStart).toBeGreaterThanOrEqual(0);
+    expect(alphaEnd).toBeGreaterThan(alphaStart);
+    expect(alphaDone).toBeGreaterThan(alphaEnd);
+    expect(betaStart).toBeGreaterThan(alphaEnd);
+    expect(betaEnd).toBeGreaterThan(betaStart);
+    expect(androidManager.getStatus().leaseOwnerAgentId).toBeNull();
+
+    androidManager.destroy();
   });
 });
 

@@ -4,6 +4,7 @@ import type {
   AgentSpeedMode,
   AgentStatus,
   AgentStatusEvent,
+  AndroidPhoneStatus,
   AppSettings,
   BrainUpdatedEvent,
   ChatMessage,
@@ -21,6 +22,12 @@ import type {
   TokenUsageEvent,
   TokenUsageStats,
 } from '../../shared/types';
+import {
+  findAndroidNodeByText,
+  formatAndroidSnapshot,
+  isAndroidScreenVisualOnly,
+  type AndroidUiSnapshot,
+} from '../android/AndroidUiDistiller';
 import {
   computeSnapshotDiff,
   formatDomSnapshot,
@@ -109,6 +116,49 @@ export interface BrowserBackend {
   waitForLoad(agentId: string, tabId?: string, timeoutMs?: number): Promise<void>;
   hideAllCursors(agentId: string): Promise<void>;
   getCdpDriver(agentId: string): CdpDriverLike;
+}
+
+export interface AndroidDriverLike {
+  captureUiSnapshot(): Promise<AndroidUiSnapshot>;
+  captureScreenshot(opts?: {
+    maxWidth?: number;
+    quality?: number;
+  }): Promise<{
+    base64: string;
+    mimeType: 'image/jpeg' | 'image/png';
+    width: number;
+    height: number;
+  }>;
+  tap(x: number, y: number, speedMode?: AgentSpeedMode): Promise<void>;
+  longPress(x: number, y: number, durationMs?: number): Promise<void>;
+  swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): Promise<void>;
+  scroll(direction: 'up' | 'down' | 'left' | 'right', fraction?: number): Promise<void>;
+  typeText(text: string, opts?: { clear?: boolean; pressEnter?: boolean }): Promise<void>;
+  pressKey(key: string): Promise<void>;
+  openApp(appOrPackage: string): Promise<{ packageName: string; openedPlayStore?: boolean }>;
+  openPlayStore(queryOrPackage?: string): Promise<void>;
+  openUrl(url: string): Promise<void>;
+  listInstalledApps(): Promise<Array<{ packageName: string; label?: string }>>;
+  readNotifications(): Promise<Array<{ pkg: string; title: string; text: string }>>;
+  fillCredentialLocally(opts: {
+    username: string;
+    password: string;
+    usernameElementId?: number;
+    passwordElementId?: number;
+    submitElementId?: number;
+    snapshot?: AndroidUiSnapshot;
+  }): Promise<{ filledUsername: boolean; filledPassword: boolean; submitted: boolean }>;
+}
+
+export interface AndroidBackend {
+  getStatus(): AndroidPhoneStatus;
+  ensureRunningForAgent(
+    agentId: string,
+    agentName: string,
+    reason: string,
+    signal?: AbortSignal
+  ): Promise<AndroidDriverLike>;
+  releaseLease(agentId?: string): void;
 }
 
 export interface OrchestratorCallbacks {
@@ -365,10 +415,106 @@ const CHAT_PERSONA_TOOLS: OpenAIToolDefinition[] = [
   BROWSER_TOOLS.find((t) => t.function.name === 'save_persona_fact')!,
 ];
 
+const ANDROID_TOOLS: OpenAIToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'android_screen',
+      description:
+        'Inspecteer of beheer de gedeelde Android telefoon (Google Play Store): inspect, screenshot, status, list_apps, notifications, release.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['inspect', 'screenshot', 'status', 'list_apps', 'notifications', 'release'],
+          },
+        },
+        required: ['action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'android_actions',
+      description:
+        'Voer acties uit op de gedeelde Android telefoon (Play Store, Pawns.app, WhatsApp, Instagram, mobiele enquêtes).',
+      parameters: {
+        type: 'object',
+        properties: {
+          note: { type: 'string', description: 'Korte NL-toelichting.' },
+          actions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                type: {
+                  type: 'string',
+                  enum: [
+                    'tap',
+                    'tap_text',
+                    'long_press',
+                    'type',
+                    'swipe',
+                    'press_key',
+                    'open_app',
+                    'open_play_store',
+                    'open_url',
+                    'wait',
+                  ],
+                },
+                element_id: { type: 'integer' },
+                text: { type: 'string' },
+                app: { type: 'string' },
+                url: { type: 'string' },
+                key: { type: 'string' },
+                direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+                x: { type: 'number' },
+                y: { type: 'number' },
+                x2: { type: 'number' },
+                y2: { type: 'number' },
+                clear: { type: 'boolean' },
+                press_enter: { type: 'boolean' },
+                ms: { type: 'number' },
+              },
+              required: ['type'],
+            },
+          },
+        },
+        required: ['actions'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'android_fill_credential',
+      description:
+        'Vul Vault-inloggegevens lokaal in binnen een Android-app op de gedeelde telefoon (Zero-Leak).',
+      parameters: {
+        type: 'object',
+        properties: {
+          vault_id: { type: 'string' },
+          username_element_id: { type: 'integer' },
+          password_element_id: { type: 'integer' },
+          submit_element_id: { type: 'integer' },
+        },
+        required: ['vault_id'],
+      },
+    },
+  },
+];
+
 function looksLikeBrowserTask(content: string, currentUrl: string): boolean {
   const hasRealPage = Boolean(currentUrl && currentUrl !== 'about:blank');
   const urlMatch = /https?:\/\/|www\.|\.(nl|com|org|net|io|be|eu)\b/i.test(content);
   if (urlMatch) return true;
+  const phoneCue =
+    /\b(telefoon|phone|android|emulator|play\s*store|pawns|whatsapp|instagram|installeer|installeren|mobiel|mobiele)\b/i.test(
+      content
+    );
+  if (phoneCue) return true;
   const actionCue =
     /\b(open|bezoek|ga naar|surf|klik|vul.*in|invullen|survey|enqu[eê]te|vragenlijst|login|inloggen|tab|tabblad|pagina|website|browser|formulier|versleep|sleep|volgende|verder|doorgaan|score|beoordeel)\b/i.test(
       content
@@ -841,10 +987,29 @@ export function computeAntiSpeederDelayMs(
   return Math.max(0, Math.round(targetMs - Math.max(0, elapsedLlmMs)));
 }
 
+function isAndroidScreenActiveSurvey(snap: AndroidUiSnapshot | null): boolean {
+  if (!snap || snap.packageName === 'com.android.vending') return false;
+  const fullText = [
+    ...snap.textBlocks,
+    ...snap.elements.map((e) => e.label),
+  ].join(' ');
+  if (/\b(bedankt|thank\s*you|voltooid|completed|uitbetaald|screener\s*voltooid)\b/i.test(fullText)) {
+    return false;
+  }
+  const hasChoices = snap.elements.some((e) => e.role === 'radio' || e.role === 'checkbox');
+  const hasNext = snap.elements.some(
+    (e) =>
+      e.role === 'button' &&
+      /\b(volgende|next|continue|verstuur|submit|verder)\b/i.test(e.label)
+  );
+  return hasChoices && hasNext;
+}
+
 export class AgentOrchestrator {
   private readonly dataStore: DataStore;
   private readonly vaultStore: VaultStore;
   private readonly browser: BrowserBackend;
+  private readonly android?: AndroidBackend;
   private readonly callbacks: OrchestratorCallbacks;
   private readonly activeRuns = new Map<string, ActiveRunControl>();
 
@@ -852,12 +1017,14 @@ export class AgentOrchestrator {
     dataStore: DataStore,
     vaultStore: VaultStore,
     browser: BrowserBackend,
-    callbacks: OrchestratorCallbacks
+    callbacks: OrchestratorCallbacks,
+    android?: AndroidBackend
   ) {
     this.dataStore = dataStore;
     this.vaultStore = vaultStore;
     this.browser = browser;
     this.callbacks = callbacks;
+    this.android = android;
   }
 
   getAgentStatus(agentId: string): AgentStatus {
@@ -894,6 +1061,7 @@ export class AgentOrchestrator {
     ctrl.pauseRequested = true;
     ctrl.abortController.abort();
     await this.browser.hideAllCursors(agentId).catch(() => undefined);
+    this.android?.releaseLease(agentId);
     this.setRunStatus(ctrl, 'paused', 'Gepauzeerd — jij hebt nu controle over de browser');
   }
 
@@ -924,6 +1092,7 @@ export class AgentOrchestrator {
     }
     if (agentId) {
       await this.browser.hideAllCursors(agentId).catch(() => undefined);
+      this.android?.releaseLease(agentId);
     }
     this.setRunStatus(ctrl, 'idle');
     this.activeRuns.delete(key);
@@ -1018,6 +1187,11 @@ export class AgentOrchestrator {
         '9. WIDGETS, VAULT & ZELF LEREND: Gebruik batch_actions (ook in cross-origin iframes: drag, slider, click_text, scroll), tab_manage bij [NIEUW TABBLAD GEOPEND] of om tussen portaal-/enquêtetabs te wisselen (action="switch"/"close") en lege popup-tabs te sluiten, fill_credential bij Vault-logins, save_persona_fact voor blijvende feiten, en save_survey_learning voor domeinpatronen.',
         '10. HERSTEL & VOLTOOIEN: Gebruik request_user_help UITSLUITEND bij CAPTCHA, 2FA, betaalmuur, ontbrekende Vault-login of na 5 eigen pogingen (Escape/cookies sluiten/scroll/click_text/click_coords/screenshot). Stop nooit halverwege; roep finish_task pas aan op bedank-/eindpagina of officiële screenout.'
       );
+      if (this.android) {
+        lines.push(
+          '11. GEDEELDE ANDROID TELEFOON (GOOGLE PLAY STORE): Alle agents delen 1 virtuele telefoon (automatisch vergrendeld tijdens gebruik). Gebruik android_screen / android_actions / android_fill_credential om apps via Google Play Store te installeren (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram) en mobiele enquêtes uit te voeren. Vraag de gebruiker pas om hulp als Google-inloggen/Play Store verificatie ontbreekt; geef de telefoon vrij met android_screen(action="release") of bij overstap naar de desktop-browser.'
+        );
+      }
 
       if (creds.length > 0) {
         lines.push('', 'Beschikbare Password Vault logins (vul lokaal in met fill_credential):');
@@ -1051,7 +1225,8 @@ export class AgentOrchestrator {
 
   private buildVaultContextBlock(
     agentId: string,
-    snapshot: DomSnapshot | null
+    snapshot: DomSnapshot | null,
+    androidSnapshot?: AndroidUiSnapshot | null
   ): string {
     let hostname: string | undefined;
     try {
@@ -1062,12 +1237,39 @@ export class AgentOrchestrator {
       hostname = undefined;
     }
 
+    const androidPkg = androidSnapshot?.packageName;
+    const androidDomainMap: Record<string, string> = {
+      'com.iproyal.android': 'pawns.app',
+      'com.instagram.android': 'instagram.com',
+      'com.whatsapp': 'whatsapp.com',
+      'com.facebook.katana': 'facebook.com',
+      'com.zhiliaoapp.musically': 'tiktok.com',
+    };
+    const androidHost =
+      androidPkg && androidPkg !== 'unknown'
+        ? androidDomainMap[androidPkg] ?? androidPkg.split('.').pop()
+        : undefined;
+    const androidHasLogin = Boolean(
+      androidSnapshot &&
+        androidSnapshot.elements.some(
+          (e) =>
+            e.role === 'password' ||
+            e.isPassword ||
+            /\b(wachtwoord|password|inlog|log\s*in|sign\s*in)\b/i.test(e.label)
+        )
+    );
+
+    const lookupHost = androidSnapshot ? androidHost ?? hostname : hostname;
+    const lookupTitle = androidSnapshot
+      ? `${androidPkg ?? ''} ${androidSnapshot.textBlocks.slice(0, 3).join(' ')}`
+      : snapshot?.title;
+
     const { matched, allAuthorized } = this.vaultStore.matchCredentialsForPage(
       agentId,
-      hostname,
-      snapshot?.title
+      lookupHost,
+      lookupTitle
     );
-    const hasLoginForm = Boolean(snapshot?.hasLoginForm);
+    const hasLoginForm = Boolean(snapshot?.hasLoginForm) || androidHasLogin;
 
     if (!hasLoginForm && matched.length === 0) {
       return '';
@@ -1075,13 +1277,15 @@ export class AgentOrchestrator {
 
     const vaultStatus = this.vaultStore.getStatus();
     if (!vaultStatus.unlocked) {
-      return '[VAULT LET OP] Er staat een inlogformulier op deze pagina, maar de Password Vault is vergrendeld. Roep request_user_help(blocker_type="login", reason="Ontgrendel de Password Vault zodat ik kan inloggen.") aan.';
+      return '[VAULT LET OP] Er staat een inlogformulier op dit scherm, maar de Password Vault is vergrendeld. Roep request_user_help(blocker_type="login", reason="Ontgrendel de Password Vault zodat ik kan inloggen.") aan.';
     }
+
+    const toolHint = androidSnapshot ? 'android_fill_credential' : 'fill_credential';
 
     if (matched.length > 0) {
       const lines = [
-        '[VAULT LOGIN BESCHIKBAAR — GEBRUIK fill_credential!]',
-        'Er zijn opgeslagen inloggegevens voor deze site (gebruik fill_credential met het juiste vault_id; typ NOOIT zelf een verzonnen wachtwoord!):',
+        `[VAULT LOGIN BESCHIKBAAR — GEBRUIK ${toolHint}!]`,
+        `Er zijn opgeslagen inloggegevens gevonden (gebruik ${toolHint} met het juiste vault_id; typ NOOIT zelf een verzonnen wachtwoord!):`,
       ];
       for (const c of matched) {
         lines.push(
@@ -1089,7 +1293,7 @@ export class AgentOrchestrator {
         );
       }
       lines.push(
-        `Tip: roep fill_credential(vault_id="${matched[0].id}") aan. Je mag username_element_id/password_element_id/submit_element_id weglaten voor automatische detectie.`
+        `Tip: roep ${toolHint}(vault_id="${matched[0].id}") aan. Element-IDs zijn optioneel voor automatische detectie.`
       );
       return lines.join('\n');
     }
@@ -1097,7 +1301,7 @@ export class AgentOrchestrator {
     if (allAuthorized.length > 0) {
       const lines = [
         '[VAULT ACCOUNTS BESCHIKBAAR VOOR INLOGGEN]',
-        'Er zijn inlogvelden zichtbaar. Controleer of een van deze Vault-accounts bedoeld is en gebruik dan fill_credential(vault_id=...):',
+        `Er zijn inlogvelden zichtbaar. Controleer of een van deze Vault-accounts bedoeld is en gebruik dan ${toolHint}(vault_id=...):`,
       ];
       for (const c of allAuthorized) {
         lines.push(
@@ -1107,7 +1311,7 @@ export class AgentOrchestrator {
       return lines.join('\n');
     }
 
-    return '[GEEN VAULT-ACCOUNT] Er staan inlogvelden op de pagina maar geen gekoppeld account in de Password Vault. Roep request_user_help(blocker_type="login") aan als inloggen vereist is.';
+    return '[GEEN VAULT-ACCOUNT] Er staan inlogvelden maar geen gekoppeld account in de Password Vault. Roep request_user_help(blocker_type="login") aan als inloggen vereist is.';
   }
 
   private buildWindowedAgentMessages(opts: {
@@ -1312,6 +1516,7 @@ export class AgentOrchestrator {
     } finally {
       if (params.agentId) {
         await this.browser.hideAllCursors(params.agentId).catch(() => undefined);
+        this.android?.releaseLease(params.agentId);
       }
       if (this.activeRuns.get(runKey) === ctrl) {
         this.activeRuns.delete(runKey);
@@ -1537,6 +1742,7 @@ export class AgentOrchestrator {
 
     if (ctrl.agentId) {
       await this.browser.hideAllCursors(ctrl.agentId).catch(() => undefined);
+      this.android?.releaseLease(ctrl.agentId);
     }
     this.setRunStatus(ctrl, 'waiting_for_user', helpRequest.reason, helpRequest);
     this.callbacks.onChatStream({
@@ -1587,6 +1793,11 @@ export class AgentOrchestrator {
     );
 
     let prevSnapshot: DomSnapshot | null = null;
+    let lastAndroidSnapshot: AndroidUiSnapshot | null = null;
+    let lastAndroidDriver: AndroidDriverLike | null = null;
+    let usedAndroidInRun = false;
+    let lastAndroidFingerprint = '';
+    let lastTurnUsedAndroid = false;
     let initialObsText = '(Leeg tabblad about:blank — gebruik navigate om een website te openen.)';
     let lastDiffResult: { isDiff: boolean; text: string; questionChanged: boolean } | null = null;
     let lastStatusNote = '';
@@ -1634,14 +1845,22 @@ export class AgentOrchestrator {
       snap: DomSnapshot | null,
       note?: string
     ) => {
-      const dom = normalizeDomain(snap?.url || this.browser.getCurrentUrl(agentId));
+      let dom = normalizeDomain(snap?.url || this.browser.getCurrentUrl(agentId));
+      if (
+        dom === 'global' &&
+        usedAndroidInRun &&
+        lastAndroidSnapshot?.packageName &&
+        lastAndroidSnapshot.packageName !== 'unknown'
+      ) {
+        dom = lastAndroidSnapshot.packageName;
+      }
       if (!dom || dom === 'global') return;
       const key = `${dom}|${outcome}`;
       if (recordedOutcomeKeys.has(key)) return;
       recordedOutcomeKeys.add(key);
       const brain = this.dataStore.recordSurveyOutcome(agentId, {
         domain: dom,
-        title: snap?.title || dom,
+        title: snap?.title || lastAndroidSnapshot?.packageName || dom,
         outcome,
         stepsCount: stepCounter,
         durationMs: Math.max(0, Date.now() - runStartedAt),
@@ -1695,11 +1914,22 @@ export class AgentOrchestrator {
 
     const buildCurrentObservationBlock = (): string => {
       const parts: string[] = [];
-      const vaultBlock = this.buildVaultContextBlock(agentId, prevSnapshot);
+      const vaultBlock = this.buildVaultContextBlock(
+        agentId,
+        prevSnapshot,
+        usedAndroidInRun ? lastAndroidSnapshot : null
+      );
       if (vaultBlock) parts.push(vaultBlock);
 
       const liveUrl = prevSnapshot?.url || this.browser.getCurrentUrl(agentId);
-      const liveHost = liveUrl && liveUrl !== 'about:blank' ? normalizeDomain(liveUrl) : undefined;
+      const liveHost =
+        liveUrl && liveUrl !== 'about:blank'
+          ? normalizeDomain(liveUrl)
+          : usedAndroidInRun &&
+              lastAndroidSnapshot?.packageName &&
+              lastAndroidSnapshot.packageName !== 'unknown'
+            ? lastAndroidSnapshot.packageName
+            : undefined;
       const relevantLessons = this.dataStore.getRelevantLessons(agentId, liveHost, 8);
       if (relevantLessons.length > 0) {
         parts.push(
@@ -1755,6 +1985,10 @@ export class AgentOrchestrator {
         parts.push(recoveryHint);
       }
 
+      if (usedAndroidInRun && lastAndroidSnapshot) {
+        parts.push(formatAndroidSnapshot(lastAndroidSnapshot));
+      }
+
       const useCompactDiff = Boolean(
         prevSnapshot &&
           lastDiffResult?.isDiff &&
@@ -1769,7 +2003,7 @@ export class AgentOrchestrator {
         } else {
           parts.push(formatDomSnapshot(prevSnapshot, forceFullTextNext ? 'full_text' : 'compact'));
         }
-      } else {
+      } else if (!(usedAndroidInRun && lastAndroidSnapshot)) {
         parts.push(initialObsText);
       }
       return parts.join('\n\n');
@@ -1800,6 +2034,31 @@ export class AgentOrchestrator {
         );
       }
       return memParts.join('\n');
+    };
+
+    const ensureAndroidDriver = async (reason: string): Promise<AndroidDriverLike> => {
+      if (!this.android) {
+        throw new Error('De gedeelde Android telefoon is niet beschikbaar.');
+      }
+      const st = this.android.getStatus();
+      if (st.leaseOwnerAgentId && st.leaseOwnerAgentId !== agentId) {
+        this.setRunStatus(
+          opts.ctrl,
+          'running',
+          `Wachten op gedeelde telefoon (${st.leaseOwnerAgentName ?? 'andere agent'} is bezig)…`
+        );
+      } else if (!st.running) {
+        this.setRunStatus(opts.ctrl, 'running', 'Gedeelde Android telefoon voorbereiden…');
+      }
+      const aDrv = await this.android.ensureRunningForAgent(
+        agentId,
+        opts.profile.name,
+        reason,
+        opts.ctrl.abortController.signal
+      );
+      lastAndroidDriver = aDrv;
+      usedAndroidInRun = true;
+      return aDrv;
     };
 
     const triedVaultUrls = new Set<string>();
@@ -2071,6 +2330,7 @@ export class AgentOrchestrator {
       const turnUsedThinking = deepSeekThinking === 'enabled';
 
       const llmStartedAt = Date.now();
+      const toolsForTurn = this.android ? [...BROWSER_TOOLS, ...ANDROID_TOOLS] : BROWSER_TOOLS;
       let resp;
       try {
         resp = await requestChatCompletion({
@@ -2078,7 +2338,7 @@ export class AgentOrchestrator {
           apiKey: endpoint.apiKey,
           model: endpoint.model,
           messages,
-          tools: BROWSER_TOOLS,
+          tools: toolsForTurn,
           stream: false,
           thinking: deepSeekThinking,
           customPricing: endpoint.provider.pricing,
@@ -2115,14 +2375,20 @@ export class AgentOrchestrator {
 
       // No tool calls -> guard against premature mid-survey stops
       if (resp.toolCalls.length === 0) {
-        if (!allowEarlyStop && isPageActiveSurveyQuestion(prevSnapshot) && prematureStopNudges < 4) {
+        if (
+          !allowEarlyStop &&
+          (isPageActiveSurveyQuestion(prevSnapshot) ||
+            (usedAndroidInRun && isAndroidScreenActiveSurvey(lastAndroidSnapshot))) &&
+          prematureStopNudges < 4
+        ) {
           prematureStopNudges++;
           escalateNextTurn = true;
           olderSummaryLines.push(
-            `Tekst zonder tool-aanroep genegeerd op actieve enquêtepagina (poging ${prematureStopNudges}/4)`
+            `Tekst zonder tool-aanroep genegeerd op actieve enquête (poging ${prematureStopNudges}/4)`
           );
-          recoveryHint =
-            '[NIET STOPPEN — ENQUÊTE LOOPT NOG!] Je stuurde alleen tekst zonder browser-actie terwijl er nog actieve enquêtevragen of een Volgende-knop op de pagina staan. Ga ZELFSTANDIG DOOR met batch_actions totdat de gehele enquête volledig is afgerond (bedank-/eindpagina of officiële screenout). Roep finish_task pas aan als alles écht klaar is.';
+          recoveryHint = usedAndroidInRun
+            ? '[NIET STOPPEN — ENQUÊTE OP TELEFOON LOOPT NOG!] Je stuurde alleen tekst terwijl de mobiele enquête nog openstaat. Ga ZELFSTANDIG DOOR met android_actions totdat de enquête volledig is afgerond en roep dan finish_task aan.'
+            : '[NIET STOPPEN — ENQUÊTE LOOPT NOG!] Je stuurde alleen tekst zonder browser-actie terwijl er nog actieve enquêtevragen of een Volgende-knop op de pagina staan. Ga ZELFSTANDIG DOOR met batch_actions totdat de gehele enquête volledig is afgerond (bedank-/eindpagina of officiële screenout). Roep finish_task pas aan als alles écht klaar is.';
           continue;
         }
         const activeIsBlank =
@@ -2134,7 +2400,7 @@ export class AgentOrchestrator {
         const hasOtherRealTab = this.browser
           .listTabs(agentId)
           .some((t) => t.id !== activeIdNow && t.url && t.url !== 'about:blank');
-        if (!allowEarlyStop && activeIsBlank && hasOtherRealTab && blankPopupStopNudges < 2) {
+        if (!allowEarlyStop && !usedAndroidInRun && activeIsBlank && hasOtherRealTab && blankPopupStopNudges < 2) {
           blankPopupStopNudges++;
           escalateNextTurn = true;
           olderSummaryLines.push(
@@ -2171,7 +2437,15 @@ export class AgentOrchestrator {
         (tc) =>
           tc.function.name === 'batch_actions' ||
           tc.function.name === 'fill_credential' ||
-          tc.function.name === 'navigate'
+          tc.function.name === 'navigate' ||
+          tc.function.name === 'android_actions' ||
+          tc.function.name === 'android_fill_credential'
+      );
+      lastTurnUsedAndroid = resp.toolCalls.some(
+        (tc) =>
+          tc.function.name === 'android_screen' ||
+          tc.function.name === 'android_actions' ||
+          tc.function.name === 'android_fill_credential'
       );
 
       for (const tc of resp.toolCalls) {
@@ -2195,6 +2469,10 @@ export class AgentOrchestrator {
 
         try {
           if (name === 'batch_actions') {
+            if (usedAndroidInRun) {
+              this.android?.releaseLease(agentId);
+              usedAndroidInRun = false;
+            }
             const actions = Array.isArray(args.actions)
               ? (args.actions as Array<Record<string, unknown>>)
               : [];
@@ -2588,6 +2866,10 @@ export class AgentOrchestrator {
               toolOutput += `\n[Gebruiker hervat${userNote ? `: ${userNote}` : ''}]`;
             }
           } else if (name === 'navigate') {
+            if (usedAndroidInRun) {
+              this.android?.releaseLease(agentId);
+              usedAndroidInRun = false;
+            }
             const url = String(args.url ?? 'about:blank');
             this.setRunStatus(opts.ctrl, 'running', `Navigeren naar ${url}`);
             const landed = await this.browser.navigate(agentId, url);
@@ -2757,6 +3039,344 @@ export class AgentOrchestrator {
             prevSnapshot = snap;
             stepSummary = `Vault login ingevuld (${secret.title})`;
             toolOutput = `Ingevuld via Password Vault (${secret.title}): username=${res.filledUsername}, password=${res.filledPassword}, submitted=${res.submitted}.`;
+          } else if (name === 'android_screen') {
+            if (!this.android) {
+              stepOk = false;
+              stepSummary = 'Gedeelde Android telefoon niet beschikbaar';
+              toolOutput = 'FOUT: Gedeelde Android telefoon is niet geconfigureerd.';
+            } else {
+              const action = String(args.action ?? 'inspect');
+              if (action === 'status') {
+                const st = this.android.getStatus();
+                stepSummary = `Telefoonstatus (${st.state})`;
+                toolOutput = JSON.stringify(st);
+              } else if (action === 'release') {
+                this.android.releaseLease(agentId);
+                usedAndroidInRun = false;
+                stepSummary = 'Gedeelde telefoon vrijgegeven';
+                toolOutput = 'Gedeelde Android telefoon lease vrijgegeven voor andere agents.';
+              } else if (action === 'list_apps') {
+                this.setRunStatus(opts.ctrl, 'running', 'Geïnstalleerde Android-apps ophalen…');
+                const aDrv = await ensureAndroidDriver('Android apps ophalen');
+                lastAndroidDriver = aDrv;
+                const apps = await aDrv.listInstalledApps();
+                stepSummary = `${apps.length} Android-app(s) gevonden`;
+                toolOutput = JSON.stringify(apps.slice(0, 80));
+              } else if (action === 'notifications') {
+                this.setRunStatus(opts.ctrl, 'running', 'Android meldingen lezen…');
+                const aDrv = await ensureAndroidDriver('Android meldingen lezen');
+                lastAndroidDriver = aDrv;
+                const notifs = await aDrv.readNotifications();
+                stepSummary = `${notifs.length} Android melding(en)`;
+                toolOutput = JSON.stringify(notifs.slice(0, 20));
+              } else {
+                this.setRunStatus(
+                  opts.ctrl,
+                  'running',
+                  action === 'screenshot'
+                    ? 'Android screenshot maken…'
+                    : 'Android telefoonscherm inspecteren…'
+                );
+                const aDrv = await ensureAndroidDriver('Android scherm inspecteren');
+                lastAndroidDriver = aDrv;
+                const snap = await aDrv.captureUiSnapshot();
+                lastAndroidSnapshot = snap;
+                if (!lastAndroidFingerprint) {
+                  lastAndroidFingerprint = snap.fingerprint;
+                }
+                if (action === 'screenshot') {
+                  const shot = await aDrv.captureScreenshot({ maxWidth: 640, quality: 80 });
+                  pendingScreenshots = [
+                    {
+                      base64: shot.base64,
+                      label: `Android (${snap.packageName}, ${shot.width}x${shot.height})`,
+                    },
+                  ];
+                  pendingScreenshotDetail = 'high';
+                  pendingScreenshotNote =
+                    'Actueel Android telefoonscherm. Tik op basis van element_id of coördinaten (x, y).';
+                  pendingTileCount = 1;
+                  isScreenshotStep = true;
+                  stepTileCount = 1;
+                  stepSummary = `Android screenshot (${snap.packageName})`;
+                  toolOutput = `Android screenshot (${snap.packageName}, ${shot.width}x${shot.height}) vastgelegd en bijgevoegd.`;
+                } else {
+                  if (
+                    isAndroidScreenVisualOnly(snap) &&
+                    !autoScreenshotFingerprints.has(`android:${snap.fingerprint}`)
+                  ) {
+                    autoScreenshotFingerprints.add(`android:${snap.fingerprint}`);
+                    try {
+                      const shot = await aDrv.captureScreenshot({ maxWidth: 640, quality: 75 });
+                      pendingScreenshots = [
+                        { base64: shot.base64, label: `Android visueel scherm (${snap.packageName})` },
+                      ];
+                      pendingScreenshotDetail = 'high';
+                      pendingScreenshotNote =
+                        'Android-scherm bevat weinig/geen toegankelijkheidstekst of toont een WebView. Gebruik de screenshot om knoppen/opties te lezen.';
+                      pendingTileCount = 1;
+                    } catch {
+                      // ignore screenshot failure
+                    }
+                  }
+                  stepSummary = `Android UI geïnspecteerd (${snap.packageName})`;
+                  toolOutput = `Android scherm vernieuwd (${snap.packageName}, ${snap.elements.length} elementen).`;
+                }
+              }
+            }
+          } else if (name === 'android_actions') {
+            if (!this.android) {
+              stepOk = false;
+              stepSummary = 'Gedeelde Android telefoon niet beschikbaar';
+              toolOutput = 'FOUT: Gedeelde Android telefoon is niet geconfigureerd.';
+            } else {
+              const actions = Array.isArray(args.actions)
+                ? (args.actions as Array<Record<string, unknown>>)
+                : [];
+              const note = typeof args.note === 'string' ? args.note : '';
+              this.setRunStatus(
+                opts.ctrl,
+                'running',
+                note || `${actions.length} telefoon-actie(s) uitvoeren…`
+              );
+              const aDrv = await ensureAndroidDriver(note || `${actions.length} telefoon-acties`);
+              lastAndroidDriver = aDrv;
+              let curSnap: AndroidUiSnapshot | null = lastAndroidSnapshot;
+              const results: string[] = [];
+              let batchHadError = false;
+              let mutatesScreen = false;
+
+              for (const act of actions) {
+                if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
+                const actType = String(act.type ?? '');
+                try {
+                  if (actType === 'tap') {
+                    mutatesScreen = true;
+                    if (typeof act.element_id === 'number') {
+                      if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
+                      let el = curSnap.elements.find((e) => e.id === act.element_id);
+                      if (!el) {
+                        curSnap = await aDrv.captureUiSnapshot();
+                        el = curSnap.elements.find((e) => e.id === act.element_id);
+                      }
+                      if (!el) {
+                        throw new Error(`Android element [${act.element_id}] niet gevonden.`);
+                      }
+                      await aDrv.tap(el.bounds.cx, el.bounds.cy, opts.profile.speedMode);
+                      if (el.label) {
+                        recordSessionAnswer(curSnap.textBlocks[0] || curSnap.packageName, el.label);
+                      }
+                      results.push(`tap([${el.id}] "${el.label || el.resourceId || 'node'}")`);
+                    } else if (typeof act.x === 'number' && typeof act.y === 'number') {
+                      await aDrv.tap(act.x, act.y, opts.profile.speedMode);
+                      results.push(`tap(${Math.round(act.x)}, ${Math.round(act.y)})`);
+                    } else {
+                      throw new Error('tap vereist element_id of (x, y).');
+                    }
+                  } else if (actType === 'tap_text') {
+                    mutatesScreen = true;
+                    const needle = String(act.text ?? '').trim();
+                    if (!needle) throw new Error('tap_text vereist text.');
+                    if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
+                    let found = findAndroidNodeByText(curSnap, needle);
+                    if (!found) {
+                      curSnap = await aDrv.captureUiSnapshot();
+                      found = findAndroidNodeByText(curSnap, needle);
+                    }
+                    if (!found) {
+                      throw new Error(`Geen Android-element gevonden met tekst "${needle}".`);
+                    }
+                    await aDrv.tap(found.bounds.cx, found.bounds.cy, opts.profile.speedMode);
+                    if (found.label) {
+                      recordSessionAnswer(curSnap.textBlocks[0] || curSnap.packageName, found.label);
+                    }
+                    results.push(`tap_text("${found.label || needle}")`);
+                  } else if (actType === 'long_press') {
+                    mutatesScreen = true;
+                    let tx = typeof act.x === 'number' ? act.x : undefined;
+                    let ty = typeof act.y === 'number' ? act.y : undefined;
+                    if (typeof act.element_id === 'number') {
+                      if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
+                      const el = curSnap.elements.find((e) => e.id === act.element_id);
+                      if (!el) throw new Error(`Android element [${act.element_id}] niet gevonden.`);
+                      tx = el.bounds.cx;
+                      ty = el.bounds.cy;
+                    }
+                    if (tx === undefined || ty === undefined) {
+                      throw new Error('long_press vereist element_id of (x, y).');
+                    }
+                    await aDrv.longPress(tx, ty, typeof act.ms === 'number' ? act.ms : 700);
+                    results.push(`long_press(${Math.round(tx)}, ${Math.round(ty)})`);
+                  } else if (actType === 'type') {
+                    mutatesScreen = true;
+                    const text = String(act.text ?? '');
+                    let focusedLabel = 'Invoer';
+                    let isPw = false;
+                    if (typeof act.element_id === 'number') {
+                      if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
+                      let el = curSnap.elements.find((e) => e.id === act.element_id);
+                      if (!el) {
+                        curSnap = await aDrv.captureUiSnapshot();
+                        el = curSnap.elements.find((e) => e.id === act.element_id);
+                      }
+                      if (!el) throw new Error(`Android element [${act.element_id}] niet gevonden.`);
+                      focusedLabel = el.label || el.resourceId || focusedLabel;
+                      isPw = Boolean(el.isPassword);
+                      await aDrv.tap(el.bounds.cx, el.bounds.cy, opts.profile.speedMode);
+                      await sleep(160);
+                    } else if (typeof act.x === 'number' && typeof act.y === 'number') {
+                      await aDrv.tap(act.x, act.y, opts.profile.speedMode);
+                      await sleep(160);
+                    }
+                    await aDrv.typeText(text, {
+                      clear: act.clear === true,
+                      pressEnter: act.press_enter === true,
+                    });
+                    if (text && !isPw) {
+                      recordSessionAnswer(curSnap?.textBlocks[0] || focusedLabel, text);
+                    }
+                    results.push(`type("${isPw ? '••••••' : text.slice(0, 40)}")`);
+                  } else if (actType === 'swipe') {
+                    mutatesScreen = true;
+                    if (
+                      typeof act.x === 'number' &&
+                      typeof act.y === 'number' &&
+                      typeof act.x2 === 'number' &&
+                      typeof act.y2 === 'number'
+                    ) {
+                      await aDrv.swipe(
+                        act.x,
+                        act.y,
+                        act.x2,
+                        act.y2,
+                        typeof act.ms === 'number' ? act.ms : 320
+                      );
+                      results.push(`swipe(${Math.round(act.x)},${Math.round(act.y)}->${Math.round(act.x2)},${Math.round(act.y2)})`);
+                    } else {
+                      const dir =
+                        act.direction === 'up' ||
+                        act.direction === 'left' ||
+                        act.direction === 'right'
+                          ? act.direction
+                          : 'down';
+                      await aDrv.scroll(dir);
+                      results.push(`scroll(${dir})`);
+                    }
+                  } else if (actType === 'press_key') {
+                    mutatesScreen = true;
+                    const key = String(act.key ?? 'back');
+                    await aDrv.pressKey(key);
+                    results.push(`press_key(${key})`);
+                  } else if (actType === 'open_app') {
+                    mutatesScreen = true;
+                    const appName = String(act.app ?? act.text ?? '').trim();
+                    if (!appName) throw new Error('open_app vereist app.');
+                    const opened = await aDrv.openApp(appName);
+                    await sleep(600);
+                    results.push(
+                      opened.openedPlayStore
+                        ? `open_app(${opened.packageName} -> niet geïnstalleerd, Play Store geopend)`
+                        : `open_app(${opened.packageName})`
+                    );
+                  } else if (actType === 'open_play_store') {
+                    mutatesScreen = true;
+                    const query =
+                      typeof act.app === 'string'
+                        ? act.app
+                        : typeof act.text === 'string'
+                          ? act.text
+                          : undefined;
+                    await aDrv.openPlayStore(query);
+                    await sleep(650);
+                    results.push(`open_play_store(${query ?? 'home'})`);
+                  } else if (actType === 'open_url') {
+                    mutatesScreen = true;
+                    const targetUrl = String(act.url ?? act.text ?? 'about:blank');
+                    await aDrv.openUrl(targetUrl);
+                    await sleep(500);
+                    results.push(`open_url(${targetUrl})`);
+                  } else if (actType === 'wait') {
+                    const ms = Math.min(10_000, Math.max(100, Number(act.ms ?? 1000)));
+                    await sleep(ms);
+                    results.push(`wait(${ms}ms)`);
+                  } else {
+                    throw new Error(`Onbekende android actie: ${actType}`);
+                  }
+                } catch (actErr) {
+                  batchHadError = true;
+                  results.push(
+                    `FOUT(${actType}): ${actErr instanceof Error ? actErr.message : String(actErr)}`
+                  );
+                }
+              }
+
+              if (mutatesScreen) {
+                await sleep(320);
+              }
+              const freshSnap = await aDrv.captureUiSnapshot();
+              lastAndroidSnapshot = freshSnap;
+              if (
+                isAndroidScreenVisualOnly(freshSnap) &&
+                !autoScreenshotFingerprints.has(`android:${freshSnap.fingerprint}`)
+              ) {
+                autoScreenshotFingerprints.add(`android:${freshSnap.fingerprint}`);
+                try {
+                  const shot = await aDrv.captureScreenshot({ maxWidth: 640, quality: 75 });
+                  pendingScreenshots = [
+                    {
+                      base64: shot.base64,
+                      label: `Android visueel scherm (${freshSnap.packageName})`,
+                    },
+                  ];
+                  pendingScreenshotDetail = 'high';
+                  pendingScreenshotNote =
+                    'Android-scherm bevat weinig/geen toegankelijkheidstekst of toont een WebView. Bekijk deze screenshot om te zien wat er op het scherm staat.';
+                  pendingTileCount = 1;
+                } catch {
+                  // ignore screenshot error
+                }
+              }
+
+              if (batchHadError) stepOk = false;
+              stepSummary = note || `${results.length} telefoon-actie(s): ${freshSnap.packageName}`;
+              toolOutput = `Android acties (${freshSnap.packageName}): ${results.join('; ')}.`;
+            }
+          } else if (name === 'android_fill_credential') {
+            if (!this.android) {
+              stepOk = false;
+              stepSummary = 'Gedeelde Android telefoon niet beschikbaar';
+              toolOutput = 'FOUT: Gedeelde Android telefoon is niet geconfigureerd.';
+            } else {
+              const vaultId = String(args.vault_id ?? '');
+              const secret = this.vaultStore.getSecretForInjection(vaultId, agentId);
+              this.setRunStatus(opts.ctrl, 'running', `Android inloggen met Vault (${secret.title})`);
+              const aDrv = await ensureAndroidDriver(`Android Vault login (${secret.title})`);
+              lastAndroidDriver = aDrv;
+              const preSnap = lastAndroidSnapshot ?? (await aDrv.captureUiSnapshot());
+              if (preSnap.packageName && preSnap.packageName !== 'unknown') {
+                triedVaultUrls.add(`android://${preSnap.packageName}`);
+              }
+              const res = await aDrv.fillCredentialLocally({
+                usernameElementId:
+                  typeof args.username_element_id === 'number'
+                    ? args.username_element_id
+                    : undefined,
+                passwordElementId:
+                  typeof args.password_element_id === 'number'
+                    ? args.password_element_id
+                    : undefined,
+                submitElementId:
+                  typeof args.submit_element_id === 'number' ? args.submit_element_id : undefined,
+                username: secret.username,
+                password: secret.password,
+                snapshot: preSnap,
+              });
+              await sleep(res.submitted ? 800 : 300);
+              const afterSnap = await aDrv.captureUiSnapshot();
+              lastAndroidSnapshot = afterSnap;
+              stepSummary = `Android Vault login ingevuld (${secret.title})`;
+              toolOutput = `Lokaal ingevuld via Password Vault (${secret.title}) op Android: username=${res.filledUsername}, password=${res.filledPassword}, submitted=${res.submitted}.`;
+            }
           } else if (name === 'save_persona_fact') {
             const category = String(args.category ?? 'Overig');
             const fact = String(args.fact ?? '');
@@ -2824,6 +3444,23 @@ export class AgentOrchestrator {
             const reason = String(args.reason ?? 'Hulp van gebruiker nodig.');
             const blockerType = (args.blocker_type as HelpRequestInfo['blockerType']) ?? 'clarification';
 
+            const refreshStateAfterHelp = async () => {
+              if (usedAndroidInRun && lastAndroidDriver) {
+                const aSnap = await lastAndroidDriver.captureUiSnapshot().catch(() => null);
+                if (aSnap) {
+                  lastAndroidSnapshot = aSnap;
+                  lastAndroidFingerprint = aSnap.fingerprint;
+                }
+              } else {
+                driver = this.browser.getCdpDriver(agentId);
+                const snap = await driver.captureSnapshot();
+                prevSnapshot = snap;
+                lastFingerprint = snap.fingerprint;
+                lastUrl = snap.url;
+                lastDiffResult = null;
+              }
+            };
+
             if (blockerType === 'captcha' || blockerType === '2fa' || blockerType === 'payment') {
               stepSummary = `Wacht op gebruiker: ${reason}`;
               const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
@@ -2831,37 +3468,48 @@ export class AgentOrchestrator {
                 blockerType,
               });
               stuckAttempts = 0;
-              driver = this.browser.getCdpDriver(agentId);
-              const snap = await driver.captureSnapshot();
-              prevSnapshot = snap;
-              lastFingerprint = snap.fingerprint;
-              lastUrl = snap.url;
-              lastDiffResult = null;
+              await refreshStateAfterHelp();
               if (note) {
                 hasUserCorrection = true;
                 lastStatusNote = `[Gebruiker hervat: ${note}]`;
               }
               toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]`;
             } else if (blockerType === 'login') {
+              const isAndroidCtx = Boolean(usedAndroidInRun && lastAndroidSnapshot);
               let host: string | undefined;
-              try {
-                if (prevSnapshot?.url && prevSnapshot.url !== 'about:blank') {
-                  host = new URL(prevSnapshot.url).hostname;
+              let pageTitle: string | undefined;
+              let urlKey = '';
+              if (isAndroidCtx && lastAndroidSnapshot) {
+                host =
+                  lastAndroidSnapshot.packageName && lastAndroidSnapshot.packageName !== 'unknown'
+                    ? lastAndroidSnapshot.packageName
+                    : undefined;
+                pageTitle = lastAndroidSnapshot.textBlocks[0] || host;
+                urlKey = host ? `android://${host}` : '';
+              } else {
+                try {
+                  if (prevSnapshot?.url && prevSnapshot.url !== 'about:blank') {
+                    host = new URL(prevSnapshot.url).hostname;
+                  }
+                } catch {
+                  host = undefined;
                 }
-              } catch {
-                host = undefined;
+                pageTitle = prevSnapshot?.title;
+                urlKey = prevSnapshot?.url ?? '';
               }
               const vaultUnlocked = this.vaultStore.getStatus().unlocked;
               const { matched } = vaultUnlocked
-                ? this.vaultStore.matchCredentialsForPage(agentId, host, prevSnapshot?.title)
+                ? this.vaultStore.matchCredentialsForPage(agentId, host, pageTitle)
                 : { matched: [] };
-              const urlKey = prevSnapshot?.url ?? '';
 
               if (vaultUnlocked && matched.length > 0 && !triedVaultUrls.has(urlKey)) {
                 stepOk = false;
                 escalateNextTurn = true;
                 stepSummary = 'Vault login eerst zelf proberen';
-                toolOutput = `Hulp-verzoek geweigerd: er is al een passend Vault-account beschikbaar (vault_id="${matched[0].id}", gebruiker="${matched[0].username}"). Roep eerst zelf fill_credential(vault_id="${matched[0].id}") aan!`;
+                const suggestedTool = isAndroidCtx
+                  ? `android_fill_credential(vault_id="${matched[0].id}")`
+                  : `fill_credential(vault_id="${matched[0].id}")`;
+                toolOutput = `Hulp-verzoek geweigerd: er is al een passend Vault-account beschikbaar (vault_id="${matched[0].id}", gebruiker="${matched[0].username}"). Roep eerst zelf ${suggestedTool} aan!`;
               } else {
                 stepSummary = `Wacht op gebruiker: ${reason}`;
                 const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
@@ -2869,12 +3517,7 @@ export class AgentOrchestrator {
                   blockerType,
                 });
                 stuckAttempts = 0;
-                driver = this.browser.getCdpDriver(agentId);
-                const snap = await driver.captureSnapshot();
-                prevSnapshot = snap;
-                lastFingerprint = snap.fingerprint;
-                lastUrl = snap.url;
-                lastDiffResult = null;
+                await refreshStateAfterHelp();
                 if (note) {
                   hasUserCorrection = true;
                   lastStatusNote = `[Gebruiker hervat: ${note}]`;
@@ -2889,17 +3532,36 @@ export class AgentOrchestrator {
               stepSummary = `Zelf oplossen (poging ${stuckAttempts}/5)`;
               if (!pendingScreenshots) {
                 try {
-                  await captureTiledVision({
-                    detail: 'high',
-                    withSom: true,
-                    maxTiles: 3,
-                    note: `Autonome herstelpoging ${stuckAttempts}/5: bekijk de genummerde SoM-elementen op de screenshot en los het zelf op zonder de gebruiker te storen.`,
-                  });
+                  if (usedAndroidInRun && lastAndroidDriver) {
+                    const shot = await lastAndroidDriver.captureScreenshot({
+                      maxWidth: 640,
+                      quality: 75,
+                    });
+                    pendingScreenshots = [
+                      {
+                        base64: shot.base64,
+                        label: `Android autonome herstelpoging ${stuckAttempts}/5`,
+                      },
+                    ];
+                    pendingScreenshotDetail = 'high';
+                    pendingScreenshotNote = `Autonome Android herstelpoging ${stuckAttempts}/5: bekijk het scherm en probeer het zelf op te lossen met tap(x, y), tap_text of swipe.`;
+                    pendingTileCount = 1;
+                  } else {
+                    await captureTiledVision({
+                      detail: 'high',
+                      withSom: true,
+                      maxTiles: 3,
+                      note: `Autonome herstelpoging ${stuckAttempts}/5: bekijk de genummerde SoM-elementen op de screenshot en los het zelf op zonder de gebruiker te storen.`,
+                    });
+                  }
                 } catch {
                   // ignore screenshot error
                 }
               }
-              toolOutput = `Hulp-verzoek geweigerd (poging ${stuckAttempts}/5): val de gebruiker nog niet lastig en los dit ZELF op. Gebruik je persona/info.md voor keuzes, bekijk de bijgevoegde SoM-screenshot om de juiste knop of kaart te kiezen, sluit popups/overlays (Escape of sluit-/accepteerknop), scroll omlaag/omhoog of probeer click_text / click_coords. Pas na 5 eigen pogingen mag je om hulp vragen.`;
+              toolOutput =
+                usedAndroidInRun && lastAndroidSnapshot
+                  ? `Hulp-verzoek geweigerd (poging ${stuckAttempts}/5): los dit ZELF op de gedeelde Android telefoon op. Bekijk de bijgevoegde screenshot, gebruik android_actions (tap, tap_text, swipe, press_key back) of vraag eerst na 5 eigen pogingen om hulp.`
+                  : `Hulp-verzoek geweigerd (poging ${stuckAttempts}/5): val de gebruiker nog niet lastig en los dit ZELF op. Gebruik je persona/info.md voor keuzes, bekijk de bijgevoegde SoM-screenshot om de juiste knop of kaart te kiezen, sluit popups/overlays (Escape of sluit-/accepteerknop), scroll omlaag/omhoog of probeer click_text / click_coords. Pas na 5 eigen pogingen mag je om hulp vragen.`;
             } else {
               stepSummary = `Wacht op gebruiker: ${reason}`;
               const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
@@ -2907,12 +3569,7 @@ export class AgentOrchestrator {
                 blockerType,
               });
               stuckAttempts = 0;
-              driver = this.browser.getCdpDriver(agentId);
-              const snap = await driver.captureSnapshot();
-              prevSnapshot = snap;
-              lastFingerprint = snap.fingerprint;
-              lastUrl = snap.url;
-              lastDiffResult = null;
+              await refreshStateAfterHelp();
               if (note) {
                 hasUserCorrection = true;
                 lastStatusNote = `[Gebruiker hervat: ${note}]`;
@@ -2920,13 +3577,21 @@ export class AgentOrchestrator {
               toolOutput = `[Gebruiker hervat${note ? `: ${note}` : ''}]`;
             }
           } else if (name === 'finish_task') {
-            if (!allowEarlyStop && isPageActiveSurveyQuestion(prevSnapshot) && prematureFinishRejects < 2) {
+            const activeAndroidSurvey = Boolean(
+              usedAndroidInRun && isAndroidScreenActiveSurvey(lastAndroidSnapshot)
+            );
+            if (
+              !allowEarlyStop &&
+              (activeAndroidSurvey || isPageActiveSurveyQuestion(prevSnapshot)) &&
+              prematureFinishRejects < 2
+            ) {
               prematureFinishRejects++;
               stepOk = false;
               escalateNextTurn = true;
               stepSummary = 'Enquête loopt nog — ga door';
-              toolOutput =
-                'STOPPEN GEWEIGERD: de huidige pagina bevat nog actieve enquêtevragen en/of een Volgende-knop zonder afrondings- of bedankmelding. Je mag NIET halverwege een enquête stoppen (tenzij de gebruiker dat vroeg). Ga direct verder met batch_actions totdat de gehele enquête volledig is afgerond!';
+              toolOutput = activeAndroidSurvey
+                ? 'STOPPEN GEWEIGERD: het huidige Android-scherm toont nog een actieve enquête of Volgende-knop zonder afrondingsmelding. Ga direct verder met android_actions totdat de gehele enquête volledig is afgerond!'
+                : 'STOPPEN GEWEIGERD: de huidige pagina bevat nog actieve enquêtevragen en/of een Volgende-knop zonder afrondings- of bedankmelding. Je mag NIET halverwege een enquête stoppen (tenzij de gebruiker dat vroeg). Ga direct verder met batch_actions totdat de gehele enquête volledig is afgerond!';
             } else {
               const summary = String(args.summary ?? 'Taak voltooid.');
               const explicitOutcome = classifySurveyPageOutcome(prevSnapshot);
@@ -2939,6 +3604,10 @@ export class AgentOrchestrator {
                 )
               ) {
                 recordOutcomeOnce('completed', prevSnapshot, summary);
+              }
+              if (usedAndroidInRun) {
+                this.android?.releaseLease(agentId);
+                usedAndroidInRun = false;
               }
               opts.assistantMsg.content = summary;
               stepSummary = 'Taak afgerond';
@@ -3025,78 +3694,145 @@ export class AgentOrchestrator {
 
       // 5-attempt progressive recovery ladder on page-mutating turns
       if (mutatingTurn && !guardBlockedSubmit) {
-        const currentFp = prevSnapshot?.fingerprint ?? '';
-        const currentPageUrl = prevSnapshot?.url ?? '';
-        const urlChanged = Boolean(currentPageUrl && currentPageUrl !== lastUrl);
-        const progressed = urlChanged || (turnAllOk && currentFp !== '' && currentFp !== lastFingerprint);
+        if (lastTurnUsedAndroid && lastAndroidSnapshot) {
+          const curAndroidFp = lastAndroidSnapshot.fingerprint ?? '';
+          const progressed = Boolean(
+            turnAllOk && curAndroidFp !== '' && curAndroidFp !== lastAndroidFingerprint
+          );
 
-        if (progressed) {
-          stuckAttempts = 0;
-          prematureStopNudges = 0;
-          blankPopupStopNudges = 0;
-          prematureFinishRejects = 0;
-          lastFingerprint = currentFp;
-          lastUrl = currentPageUrl;
-        } else {
-          stuckAttempts++;
-          if (stuckAttempts === 1) {
-            recoveryHint =
-              '[HERSTELPOGING 1/5] De vorige actie veranderde de pagina niet of mislukte. Controleer [ALERTS] voor verplichte velden, let op (dialog)/(main) vs (nav) zodat je de juiste knop kiest, en probeer een ander element of click_text.';
-          } else if (stuckAttempts === 2) {
-            escalateNextTurn = true;
-            try {
-              await captureTiledVision({
-                detail: 'high',
-                withSom: true,
-                maxTiles: 3,
-                note: 'HERSTELPOGING 2/5: bekijk de genummerde vakjes op de SoM-screenshot en klik exact op het juiste element of sluit een zichtbare popup/cookiebanner.',
-              });
-            } catch {
-              // ignore screenshot error
-            }
-          } else if (stuckAttempts === 3) {
-            escalateNextTurn = true;
-            forceFullTextNext = true;
-            try {
-              await captureTiledVision({
-                detail: 'high',
-                withSom: true,
-                maxTiles: 3,
-                note: 'HERSTELPOGING 3/5: verander van strategie! Sluit popups/overlays (press_key Escape of klik sluiten/accepteren), scroll omlaag/omhoog om gemiste velden te zien, of gebruik click_text met de exacte zichtbare tekst.',
-              });
-            } catch {
-              // ignore screenshot error
-            }
-          } else if (stuckAttempts === 4) {
-            escalateNextTurn = true;
-            try {
-              await captureTiledVision({
-                detail: 'high',
-                withSom: true,
-                maxTiles: 3,
-                note: 'HERSTELPOGING 4/5 (laatste poging voor overleg): probeer click_coords(x, y) direct op het visuele doel op de screenshot, druk Enter/Tab, check tab_manage(action="list") op nieuw geopende tabs of scroll langs verplichte velden.',
-              });
-            } catch {
-              // ignore screenshot error
-            }
-          } else if (stuckAttempts >= 5) {
-            const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
-              blockerType: 'loop',
-              reason:
-                'De agent heeft 5 verschillende pogingen gedaan (inclusief screenshot-analyse, alternatieve klikmethodes en scrollen) maar komt op deze pagina niet verder. Neem even over of geef een korte aanwijzing en klik op Hervat.',
-            });
+          if (progressed) {
             stuckAttempts = 0;
-            if (note) {
-              hasUserCorrection = true;
-              olderSummaryLines.push(`Gebruiker hint na 5 pogingen: ${note}`);
+            prematureStopNudges = 0;
+            blankPopupStopNudges = 0;
+            prematureFinishRejects = 0;
+            lastAndroidFingerprint = curAndroidFp;
+          } else {
+            stuckAttempts++;
+            if (stuckAttempts === 1) {
+              recoveryHint =
+                '[HERSTELPOGING 1/5 (Android)] De vorige telefoon-actie veranderde het scherm niet of mislukte. Controleer element_id of probeer tap_text / swipe(direction="down").';
+            } else if (stuckAttempts >= 2 && stuckAttempts <= 4) {
+              escalateNextTurn = true;
+              try {
+                if (lastAndroidDriver) {
+                  const shot = await lastAndroidDriver.captureScreenshot({
+                    maxWidth: 640,
+                    quality: 75,
+                  });
+                  pendingScreenshots = [
+                    {
+                      base64: shot.base64,
+                      label: `Android herstelpoging ${stuckAttempts}/5`,
+                    },
+                  ];
+                  pendingScreenshotDetail = 'high';
+                  pendingScreenshotNote =
+                    stuckAttempts === 2
+                      ? 'HERSTELPOGING 2/5 (Android): bekijk de screenshot en tik exact op de juiste knop of coördinaten.'
+                      : stuckAttempts === 3
+                        ? 'HERSTELPOGING 3/5 (Android): verander van strategie! Sluit popups/overlays (press_key back), scroll omlaag of probeer tap_text.'
+                        : 'HERSTELPOGING 4/5 (Android, laatste poging voor overleg): tik direct met tap(x, y) op het visuele doel of open de juiste app opnieuw.';
+                  pendingTileCount = 1;
+                }
+              } catch {
+                // ignore screenshot error
+              }
+            } else if (stuckAttempts >= 5) {
+              const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
+                blockerType: 'loop',
+                reason:
+                  'De agent heeft 5 pogingen gedaan op de gedeelde Android telefoon maar komt op dit scherm niet verder. Kijk even mee in het Telefoon-tabblad en klik op Hervat.',
+              });
+              stuckAttempts = 0;
+              if (note) {
+                hasUserCorrection = true;
+                olderSummaryLines.push(`Gebruiker hint na 5 Android pogingen: ${note}`);
+              }
+              if (lastAndroidDriver) {
+                const aSnap = await lastAndroidDriver.captureUiSnapshot().catch(() => null);
+                if (aSnap) {
+                  lastAndroidSnapshot = aSnap;
+                  lastAndroidFingerprint = aSnap.fingerprint;
+                }
+              }
+              lastStatusNote = note ? `[Gebruiker hint: ${note}]` : '';
             }
-            driver = this.browser.getCdpDriver(agentId);
-            const snap = await driver.captureSnapshot();
-            prevSnapshot = snap;
-            lastFingerprint = snap.fingerprint;
-            lastUrl = snap.url;
-            lastDiffResult = null;
-            lastStatusNote = note ? `[Gebruiker hint: ${note}]` : '';
+          }
+        } else {
+          const currentFp = prevSnapshot?.fingerprint ?? '';
+          const currentPageUrl = prevSnapshot?.url ?? '';
+          const urlChanged = Boolean(currentPageUrl && currentPageUrl !== lastUrl);
+          const progressed =
+            urlChanged || (turnAllOk && currentFp !== '' && currentFp !== lastFingerprint);
+
+          if (progressed) {
+            stuckAttempts = 0;
+            prematureStopNudges = 0;
+            blankPopupStopNudges = 0;
+            prematureFinishRejects = 0;
+            lastFingerprint = currentFp;
+            lastUrl = currentPageUrl;
+          } else {
+            stuckAttempts++;
+            if (stuckAttempts === 1) {
+              recoveryHint =
+                '[HERSTELPOGING 1/5] De vorige actie veranderde de pagina niet of mislukte. Controleer [ALERTS] voor verplichte velden, let op (dialog)/(main) vs (nav) zodat je de juiste knop kiest, en probeer een ander element of click_text.';
+            } else if (stuckAttempts === 2) {
+              escalateNextTurn = true;
+              try {
+                await captureTiledVision({
+                  detail: 'high',
+                  withSom: true,
+                  maxTiles: 3,
+                  note: 'HERSTELPOGING 2/5: bekijk de genummerde vakjes op de SoM-screenshot en klik exact op het juiste element of sluit een zichtbare popup/cookiebanner.',
+                });
+              } catch {
+                // ignore screenshot error
+              }
+            } else if (stuckAttempts === 3) {
+              escalateNextTurn = true;
+              forceFullTextNext = true;
+              try {
+                await captureTiledVision({
+                  detail: 'high',
+                  withSom: true,
+                  maxTiles: 3,
+                  note: 'HERSTELPOGING 3/5: verander van strategie! Sluit popups/overlays (press_key Escape of klik sluiten/accepteren), scroll omlaag/omhoog om gemiste velden te zien, of gebruik click_text met de exacte zichtbare tekst.',
+                });
+              } catch {
+                // ignore screenshot error
+              }
+            } else if (stuckAttempts === 4) {
+              escalateNextTurn = true;
+              try {
+                await captureTiledVision({
+                  detail: 'high',
+                  withSom: true,
+                  maxTiles: 3,
+                  note: 'HERSTELPOGING 4/5 (laatste poging voor overleg): probeer click_coords(x, y) direct op het visuele doel op de screenshot, druk Enter/Tab, check tab_manage(action="list") op nieuw geopende tabs of scroll langs verplichte velden.',
+                });
+              } catch {
+                // ignore screenshot error
+              }
+            } else if (stuckAttempts >= 5) {
+              const note = await this.pauseForUserHelp(opts.ctrl, opts.chat, opts.assistantMsg, {
+                blockerType: 'loop',
+                reason:
+                  'De agent heeft 5 verschillende pogingen gedaan (inclusief screenshot-analyse, alternatieve klikmethodes en scrollen) maar komt op deze pagina niet verder. Neem even over of geef een korte aanwijzing en klik op Hervat.',
+              });
+              stuckAttempts = 0;
+              if (note) {
+                hasUserCorrection = true;
+                olderSummaryLines.push(`Gebruiker hint na 5 pogingen: ${note}`);
+              }
+              driver = this.browser.getCdpDriver(agentId);
+              const snap = await driver.captureSnapshot();
+              prevSnapshot = snap;
+              lastFingerprint = snap.fingerprint;
+              lastUrl = snap.url;
+              lastDiffResult = null;
+              lastStatusNote = note ? `[Gebruiker hint: ${note}]` : '';
+            }
           }
         }
       }
