@@ -35,6 +35,13 @@ function makeStubDriver(): AndroidDriver {
         height: 1066,
       };
     },
+    async ensureConnectivityAndAwake() {
+      return {
+        wifiConnected: true,
+        internetConnected: true,
+        wifiSsid: 'KoraCorpWiFi',
+      };
+    },
   } as unknown as AndroidDriver;
 }
 
@@ -137,6 +144,31 @@ describe('SharedAndroidManager', () => {
     const updated = await manager.setShowWindow(true);
     expect(updated.showWindow).toBe(true);
     expect(persistedWindowStates).toEqual([true]);
+
+    manager.destroy();
+  });
+
+  it('exposes Wi-Fi/internet connectivity status, ensures Wi-Fi reconnect, and supports touchLease', async () => {
+    const dir = makeTempDir();
+    const manager = new SharedAndroidManager({
+      dataDir: dir,
+      mockDriver: makeStubDriver(),
+    });
+
+    const initial = manager.getStatus();
+    expect(initial.wifiConnected).toBe(true);
+    expect(initial.internetConnected).toBe(true);
+    expect(initial.wifiSsid).toBe('AndroidWifi');
+
+    const refreshed = await manager.ensureWifi();
+    expect(refreshed.wifiConnected).toBe(true);
+    expect(refreshed.internetConnected).toBe(true);
+    expect(refreshed.wifiSsid).toBe('KoraCorpWiFi');
+
+    await manager.acquireLease('agent-1', 'Agent 1', 'Langlopende taak');
+    manager.touchLease('agent-1');
+    expect(manager.getStatus().leaseOwnerAgentId).toBe('agent-1');
+    manager.releaseLease('agent-1');
 
     manager.destroy();
   });

@@ -56,6 +56,7 @@ export const IPC = {
   ANDROID_OPEN_URL: 'android:openUrl',
   ANDROID_LIST_APPS: 'android:listApps',
   ANDROID_RELEASE_LEASE: 'android:releaseLease',
+  ANDROID_ENSURE_WIFI: 'android:ensure-wifi',
 
   VAULT_STATUS: 'vault:getStatus',
   VAULT_UNLOCK: 'vault:unlock',

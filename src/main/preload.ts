@@ -96,6 +96,7 @@ const api: KoraApi = {
     openUrl: (url) => ipcRenderer.invoke(IPC.ANDROID_OPEN_URL, url),
     listApps: () => ipcRenderer.invoke(IPC.ANDROID_LIST_APPS),
     releaseLease: () => ipcRenderer.invoke(IPC.ANDROID_RELEASE_LEASE),
+    ensureWifi: () => ipcRenderer.invoke(IPC.ANDROID_ENSURE_WIFI),
   },
   vault: {
     getStatus: () => ipcRenderer.invoke(IPC.VAULT_STATUS),

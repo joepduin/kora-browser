@@ -81,6 +81,9 @@ export interface AndroidPhoneStatus {
   screenHeight: number;
   currentPackage?: string;
   playStoreReady: boolean;
+  wifiConnected?: boolean;
+  internetConnected?: boolean;
+  wifiSsid?: string;
   leaseOwnerAgentId: string | null;
   leaseOwnerAgentName: string | null;
   leaseReason?: string;
@@ -528,6 +531,7 @@ export interface KoraApi {
     openUrl(url: string): Promise<void>;
     listApps(): Promise<AndroidAppInfo[]>;
     releaseLease(): Promise<AndroidPhoneStatus>;
+    ensureWifi(): Promise<AndroidPhoneStatus>;
   };
   vault: {
     getStatus(): Promise<VaultStatus>;

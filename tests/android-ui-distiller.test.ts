@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   escapeAdbInputText,
   parseNotificationsDump,
+  parseWifiStatus,
   resolveAndroidAppPackage,
+  resolveSettingsIntent,
 } from '../src/main/android/AndroidDriver';
 import {
   getTemurinJreUrl,
@@ -77,6 +79,19 @@ describe('AndroidUiDistiller & helpers', () => {
     expect(formatted).toContain('Dagelijkse voorkeur');
   });
 
+  it('parses long-clickable items and handles >110 elements without truncation', () => {
+    const nodes = Array.from({ length: 130 }, (_, idx) => {
+      const y1 = 100 + idx * 15;
+      const y2 = y1 + 12;
+      return `<node package="com.whatsapp" class="android.widget.TextView" text="Bericht ${idx + 1}" bounds="[40,${y1}][900,${y2}]" clickable="false" long-clickable="true" />`;
+    }).join('\n');
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">${nodes}</hierarchy>`;
+    const snap = parseAndroidUiXml(xml, { width: 1080, height: 2400 });
+    expect(snap.elements.length).toBe(130);
+    expect(snap.elements[0]?.longClickable).toBe(true);
+    expect(formatAndroidSnapshot(snap)).toContain('[long-click]');
+  });
+
   it('flags empty or WebView-only screens without readable text as visualOnly', () => {
     const webViewXml = `<?xml version="1.0" encoding="UTF-8"?>
 <hierarchy rotation="0">
@@ -90,17 +105,46 @@ describe('AndroidUiDistiller & helpers', () => {
     expect(isAndroidScreenVisualOnly(null)).toBe(true);
   });
 
-  it('resolves Play Store, Pawns.app, WhatsApp, Instagram packages and escapes ADB input text', () => {
+  it('resolves Play Store, Pawns.app, AttaPoll, Telegram, Freecash, TikTok packages and escapes ADB input text', () => {
     expect(resolveAndroidAppPackage('Pawns.app')).toBe('com.iproyal.android');
     expect(resolveAndroidAppPackage('pawns app')).toBe('com.iproyal.android');
     expect(resolveAndroidAppPackage('WhatsApp')).toBe('com.whatsapp');
     expect(resolveAndroidAppPackage('Instagram')).toBe('com.instagram.android');
+    expect(resolveAndroidAppPackage('AttaPoll')).toBe('com.requapp.attapoll');
+    expect(resolveAndroidAppPackage('Telegram')).toBe('org.telegram.messenger');
+    expect(resolveAndroidAppPackage('Freecash')).toBe('com.freecash.app2');
+    expect(resolveAndroidAppPackage('TikTok')).toBe('com.zhiliaoapp.musically');
     expect(resolveAndroidAppPackage('Play Store')).toBe('com.android.vending');
     expect(resolveAndroidAppPackage('com.custom.app')).toBe('com.custom.app');
 
     expect(escapeAdbInputText('Hallo wereld!')).toBe('Hallo%swereld\\!');
     expect(escapeAdbInputText('café@test.nl')).toBe('cafe@test.nl');
     expect(escapeAdbInputText('a&b;c')).toBe('a\\&b\\;c');
+  });
+
+  it('parses Wi-Fi status dumps and resolves Android settings intents', () => {
+    const wifiConnectedDump = `
+Wi-Fi is enabled
+CurState=ConnectedState
+mWifiInfo SSID: "AndroidWifi", BSSID: 02:00:00:00:00:00, Supplicant state: COMPLETED
+`;
+    expect(parseWifiStatus(wifiConnectedDump)).toEqual({
+      wifiConnected: true,
+      ssid: 'AndroidWifi',
+    });
+
+    const wifiDisabledDump = `
+Wi-Fi is disabled
+mWifiInfo SSID: <unknown ssid>
+`;
+    expect(parseWifiStatus(wifiDisabledDump)).toEqual({
+      wifiConnected: false,
+      ssid: undefined,
+    });
+
+    expect(resolveSettingsIntent('wifi')).toBe('android.settings.WIFI_SETTINGS');
+    expect(resolveSettingsIntent('apps')).toBe('android.settings.APPLICATION_SETTINGS');
+    expect(resolveSettingsIntent(undefined)).toBe('android.settings.SETTINGS');
   });
 
   it('parses Android notifications and excludes system packages', () => {
@@ -126,7 +170,7 @@ NotificationRecord(0x3 pkg=com.whatsapp id=12)
     });
   });
 
-  it('parses cmdline-tools XML URL, resolves Temurin/ABI, and patches AVD config.ini for Play Store', () => {
+  it('parses cmdline-tools XML URL, resolves Temurin/ABI, and patches AVD config.ini with 16GB & Play Store', () => {
     const repoXml = `
 <sdk:sdk-repository>
   <remotePackage path="cmdline-tools;latest">
@@ -160,6 +204,9 @@ NotificationRecord(0x3 pkg=com.whatsapp id=12)
     });
     expect(patched).toContain('PlayStore.enabled=true');
     expect(patched).toContain('hw.ramSize=4096');
+    expect(patched).toContain('disk.dataPartition.size=16384M');
+    expect(patched).toContain('sdcard.size=4096M');
+    expect(patched).toContain('hw.battery=yes');
     expect(patched).toContain('image.sysdir.1=system-images/android-34/google_apis_playstore/x86_64/');
   });
 });

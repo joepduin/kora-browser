@@ -24,6 +24,22 @@ const APP_PACKAGE_ALIASES: Record<string, { packageName: string; label: string }
   youtube: { packageName: 'com.google.android.youtube', label: 'YouTube' },
   tiktok: { packageName: 'com.zhiliaoapp.musically', label: 'TikTok' },
   facebook: { packageName: 'com.facebook.katana', label: 'Facebook' },
+  telegram: { packageName: 'org.telegram.messenger', label: 'Telegram' },
+  discord: { packageName: 'com.discord', label: 'Discord' },
+  twitter: { packageName: 'com.twitter.android', label: 'X (Twitter)' },
+  x: { packageName: 'com.twitter.android', label: 'X (Twitter)' },
+  reddit: { packageName: 'com.reddit.frontpage', label: 'Reddit' },
+  spotify: { packageName: 'com.spotify.music', label: 'Spotify' },
+  snapchat: { packageName: 'com.snapchat.android', label: 'Snapchat' },
+  attapoll: { packageName: 'com.requapp.attapoll', label: 'AttaPoll' },
+  'poll pay': { packageName: 'net.bitburst.pollpay', label: 'Poll Pay' },
+  pollpay: { packageName: 'net.bitburst.pollpay', label: 'Poll Pay' },
+  swagbucks: { packageName: 'com.prodege.swagbucksmobile', label: 'Swagbucks' },
+  freecash: { packageName: 'com.freecash.app2', label: 'Freecash' },
+  paypal: { packageName: 'com.paypal.android.p2pmobile', label: 'PayPal' },
+  'play games': { packageName: 'com.google.android.play.games', label: 'Google Play Games' },
+  files: { packageName: 'com.google.android.documentsui', label: 'Bestanden' },
+  bestanden: { packageName: 'com.google.android.documentsui', label: 'Bestanden' },
 };
 
 const KNOWN_LABELS_BY_PKG = new Map<string, string>(
@@ -51,10 +67,37 @@ const KEYCODE_MAP: Record<string, string> = {
   VOLUME_UP: 'KEYCODE_VOLUME_UP',
   VOLUME_DOWN: 'KEYCODE_VOLUME_DOWN',
   POWER: 'KEYCODE_POWER',
+  WAKEUP: 'KEYCODE_WAKEUP',
+  PASTE: 'KEYCODE_PASTE',
+  COPY: 'KEYCODE_COPY',
+  CUT: 'KEYCODE_CUT',
+  SEARCH: 'KEYCODE_SEARCH',
+  MEDIA_PLAY_PAUSE: 'KEYCODE_MEDIA_PLAY_PAUSE',
+  CLEAR: 'KEYCODE_CLEAR',
+  PAGE_UP: 'KEYCODE_PAGE_UP',
+  PAGE_DOWN: 'KEYCODE_PAGE_DOWN',
+  MOVE_HOME: 'KEYCODE_MOVE_HOME',
+  MOVE_END: 'KEYCODE_MOVE_END',
 };
+
+const DEFAULT_RUNTIME_PERMISSIONS = [
+  'android.permission.POST_NOTIFICATIONS',
+  'android.permission.ACCESS_FINE_LOCATION',
+  'android.permission.ACCESS_COARSE_LOCATION',
+  'android.permission.CAMERA',
+  'android.permission.RECORD_AUDIO',
+  'android.permission.READ_EXTERNAL_STORAGE',
+  'android.permission.WRITE_EXTERNAL_STORAGE',
+  'android.permission.READ_MEDIA_IMAGES',
+  'android.permission.READ_MEDIA_VIDEO',
+];
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function shellSingleQuote(raw: string): string {
+  return `'${raw.replace(/'/g, "'\\''")}'`;
 }
 
 export function resolveAndroidAppPackage(appOrAlias: string): string {
@@ -63,6 +106,51 @@ export function resolveAndroidAppPackage(appOrAlias: string): string {
   const alias = APP_PACKAGE_ALIASES[trimmed.toLowerCase()];
   if (alias) return alias.packageName;
   return trimmed;
+}
+
+export function resolveSettingsIntent(section?: string): string {
+  const key = (section ?? '').trim().toLowerCase();
+  const map: Record<string, string> = {
+    wifi: 'android.settings.WIFI_SETTINGS',
+    'wi-fi': 'android.settings.WIFI_SETTINGS',
+    network: 'android.settings.WIRELESS_SETTINGS',
+    internet: 'android.settings.WIRELESS_SETTINGS',
+    apps: 'android.settings.APPLICATION_SETTINGS',
+    accounts: 'android.settings.SYNC_SETTINGS',
+    battery: 'android.settings.BATTERY_SAVER_SETTINGS',
+    notifications: 'android.settings.ALL_APPS_NOTIFICATION_SETTINGS',
+    display: 'android.settings.DISPLAY_SETTINGS',
+    date: 'android.settings.DATE_SETTINGS',
+    location: 'android.settings.LOCATION_SOURCE_SETTINGS',
+    privacy: 'android.settings.PRIVACY_SETTINGS',
+  };
+  return map[key] ?? 'android.settings.SETTINGS';
+}
+
+export function parseWifiStatus(dumpsysWifiOut: string): {
+  wifiConnected: boolean;
+  ssid?: string;
+} {
+  const text = dumpsysWifiOut ?? '';
+  const disabled = /Wi-Fi is disabled/i.test(text);
+  const hasConnectedState =
+    /CONNECTED\/CONNECTED/i.test(text) ||
+    /mNetworkInfo\s*\[[^\]]*state:\s*CONNECTED\/CONNECTED/i.test(text) ||
+    /CurState=ConnectedState/i.test(text) ||
+    (/Wi-Fi is enabled/i.test(text) && /mWifiInfo\s+SSID:\s*["']?(?!<unknown ssid>)[^"',\r\n]+/i.test(text));
+
+  const ssidMatch =
+    text.match(/mWifiInfo\s+SSID:\s*"?([^",\r\n]+)"?/i) ??
+    text.match(/\bSSID:\s*"?([^",\r\n]+)"?/i);
+  let ssid = ssidMatch?.[1]?.trim();
+  if (!ssid || /<unknown\s*ssid>|none|null/i.test(ssid)) {
+    ssid = undefined;
+  }
+
+  return {
+    wifiConnected: !disabled && hasConnectedState,
+    ssid,
+  };
 }
 
 export function escapeAdbInputText(raw: string): string {
@@ -91,7 +179,7 @@ export function escapeAdbInputText(raw: string): string {
 
 export function parseNotificationsDump(
   raw: string,
-  limit = 10
+  limit = 50
 ): Array<{ pkg: string; title: string; text: string }> {
   const results: Array<{ pkg: string; title: string; text: string }> = [];
   const seen = new Set<string>();
@@ -114,7 +202,7 @@ export function parseNotificationsDump(
     const dedupe = `${pkg}|${title}|${text}`;
     if (seen.has(dedupe)) continue;
     seen.add(dedupe);
-    results.push({ pkg, title: title.slice(0, 120), text: text.slice(0, 240) });
+    results.push({ pkg, title: title.slice(0, 160), text: text.slice(0, 320) });
   }
 
   return results;
@@ -383,7 +471,7 @@ export class AndroidDriver {
     y2: number,
     durationMs = 300
   ): Promise<void> {
-    const dur = Math.max(80, Math.min(2500, Math.round(durationMs)));
+    const dur = Math.max(60, Math.min(5000, Math.round(durationMs)));
     await this.enqueue(() =>
       this.execAdbText(
         [
@@ -396,40 +484,41 @@ export class AndroidDriver {
           String(Math.round(y2)),
           String(dur),
         ],
-        10_000
+        12_000
       )
     );
   }
 
   async scroll(
     direction: 'up' | 'down' | 'left' | 'right',
-    fraction = 0.52
+    fraction = 0.55,
+    durationMs = 320
   ): Promise<void> {
     const { width, height } = await this.getScreenSize();
-    const frac = Math.max(0.15, Math.min(0.85, fraction));
+    const frac = Math.max(0.15, Math.min(0.95, fraction));
     const midX = Math.round(width * 0.5);
     const midY = Math.round(height * 0.5);
     const dy = Math.round(height * frac * 0.5);
     const dx = Math.round(width * frac * 0.5);
+    const dur = Math.max(80, Math.min(3000, Math.round(durationMs)));
 
     if (direction === 'down') {
-      await this.swipe(midX, Math.min(height - 120, midY + dy), midX, Math.max(140, midY - dy), 320);
+      await this.swipe(midX, Math.min(height - 90, midY + dy), midX, Math.max(110, midY - dy), dur);
     } else if (direction === 'up') {
-      await this.swipe(midX, Math.max(140, midY - dy), midX, Math.min(height - 120, midY + dy), 320);
+      await this.swipe(midX, Math.max(110, midY - dy), midX, Math.min(height - 90, midY + dy), dur);
     } else if (direction === 'right') {
-      await this.swipe(Math.min(width - 80, midX + dx), midY, Math.max(80, midX - dx), midY, 280);
+      await this.swipe(Math.min(width - 60, midX + dx), midY, Math.max(60, midX - dx), midY, dur);
     } else {
-      await this.swipe(Math.max(80, midX - dx), midY, Math.min(width - 80, midX + dx), midY, 280);
+      await this.swipe(Math.max(60, midX - dx), midY, Math.min(width - 60, midX + dx), midY, dur);
     }
   }
 
   async typeText(
     text: string,
-    opts?: { clear?: boolean; pressEnter?: boolean }
+    opts?: { clear?: boolean; pressEnter?: boolean; hideKeyboard?: boolean }
   ): Promise<void> {
     if (opts?.clear) {
       await this.enqueue(async () => {
-        // Move cursor to end, select all (Ctrl+A via keycombination on API 34), then delete
         await this.execAdbText(['shell', 'input', 'keyevent', 'KEYCODE_MOVE_END'], 5000).catch(
           () => undefined
         );
@@ -442,15 +531,41 @@ export class AndroidDriver {
       });
     }
 
-    const escaped = escapeAdbInputText(text);
-    if (escaped) {
-      await this.enqueue(() =>
-        this.execAdbText(['shell', 'input', 'text', escaped], 12_000)
-      );
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.length > 0) {
+        const needsClipboardPaste = /[^\x20-\x7e]/.test(line);
+        let pasted = false;
+        if (needsClipboardPaste) {
+          try {
+            await this.setClipboard(line);
+            await this.pressKey('PASTE');
+            pasted = true;
+          } catch {
+            pasted = false;
+          }
+        }
+        if (!pasted) {
+          const escaped = escapeAdbInputText(line);
+          if (escaped) {
+            await this.enqueue(() =>
+              this.execAdbText(['shell', 'input', 'text', escaped], 15_000)
+            );
+          }
+        }
+      }
+      if (i < lines.length - 1) {
+        await this.pressKey('ENTER');
+      }
     }
 
     if (opts?.pressEnter) {
       await this.pressKey('ENTER');
+    }
+
+    if (opts?.hideKeyboard) {
+      await this.hideKeyboard().catch(() => undefined);
     }
   }
 
@@ -544,8 +659,8 @@ export class AndroidDriver {
 
   async listInstalledApps(): Promise<AndroidAppInfo[]> {
     const [thirdPartyOut, systemOut] = await Promise.all([
-      this.execAdbText(['shell', 'pm', 'list', 'packages', '-3'], 10_000).catch(() => ''),
-      this.execAdbText(['shell', 'pm', 'list', 'packages', '-s'], 10_000).catch(() => ''),
+      this.execAdbText(['shell', 'pm', 'list', 'packages', '-3'], 12_000).catch(() => ''),
+      this.execAdbText(['shell', 'pm', 'list', 'packages', '-s'], 12_000).catch(() => ''),
     ]);
 
     const pkgs = new Set<string>();
@@ -559,6 +674,8 @@ export class AndroidDriver {
       'com.android.settings',
       'com.google.android.gm',
       'com.google.android.youtube',
+      'com.google.android.documentsui',
+      'com.google.android.apps.photos',
     ]) {
       if (systemOut.includes(`package:${core}`)) {
         pkgs.add(core);
@@ -573,14 +690,237 @@ export class AndroidDriver {
       }));
   }
 
-  async readNotifications(): Promise<
+  async readNotifications(limit = 50): Promise<
     Array<{ pkg: string; title: string; text: string }>
   > {
     const out = await this.execAdbText(
       ['shell', 'dumpsys', 'notification', '--noredact'],
-      10_000
+      12_000
     ).catch(() => '');
-    return parseNotificationsDump(out, 10);
+    return parseNotificationsDump(out, limit);
+  }
+
+  async doubleTap(x: number, y: number): Promise<void> {
+    const px = Math.max(0, Math.round(x));
+    const py = Math.max(0, Math.round(y));
+    await this.enqueue(async () => {
+      await this.execAdbText(['shell', 'input', 'tap', String(px), String(py)], 6000);
+      await sleep(70);
+      await this.execAdbText(['shell', 'input', 'tap', String(px), String(py)], 6000);
+    });
+  }
+
+  async drag(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    durationMs = 600
+  ): Promise<void> {
+    await this.swipe(x1, y1, x2, y2, Math.max(250, durationMs));
+  }
+
+  async hideKeyboard(): Promise<void> {
+    await this.enqueue(async () => {
+      const imOut = await this.execAdbText(['shell', 'dumpsys', 'input_method'], 5000).catch(
+        () => ''
+      );
+      if (/mInputShown\s*=\s*true/i.test(imOut)) {
+        await this.execAdbText(['shell', 'input', 'keyevent', 'KEYCODE_ESCAPE'], 5000).catch(
+          () => undefined
+        );
+      }
+    });
+  }
+
+  async setClipboard(text: string): Promise<void> {
+    await this.enqueue(() =>
+      this.execAdbText(['shell', 'cmd', 'clipboard', 'set', 'text', shellSingleQuote(text)], 6000)
+    );
+  }
+
+  async getClipboard(): Promise<string> {
+    return this.enqueue(async () => {
+      const out = await this.execAdbText(['shell', 'cmd', 'clipboard', 'get'], 6000).catch(
+        () => ''
+      );
+      return out.trim();
+    });
+  }
+
+  async closeApp(appOrPackage: string): Promise<string> {
+    const pkg = resolveAndroidAppPackage(appOrPackage);
+    if (!/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(pkg)) {
+      throw new Error(`Ongeldige app/package voor sluiten: "${appOrPackage}"`);
+    }
+    await this.enqueue(() =>
+      this.execAdbText(['shell', 'am', 'force-stop', pkg], 8000)
+    );
+    return pkg;
+  }
+
+  async grantPermissions(
+    appOrPackage: string,
+    permissions?: string[]
+  ): Promise<{ packageName: string; granted: string[] }> {
+    const pkg = resolveAndroidAppPackage(appOrPackage);
+    if (!/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(pkg)) {
+      throw new Error(`Ongeldige package voor permissies: "${appOrPackage}"`);
+    }
+    const candidates =
+      permissions && permissions.length > 0 ? permissions : DEFAULT_RUNTIME_PERMISSIONS;
+    const valid = candidates.filter((p) => /^android\.permission\.[A-Z0-9_]+$/.test(p.trim()));
+    const granted: string[] = [];
+
+    await this.enqueue(async () => {
+      for (const perm of valid) {
+        try {
+          await this.execAdbText(['shell', 'pm', 'grant', pkg, perm.trim()], 4000);
+          granted.push(perm.trim());
+        } catch {
+          // Ignore permissions not declared in the app manifest
+        }
+      }
+    });
+
+    return { packageName: pkg, granted };
+  }
+
+  async openSettings(section?: string): Promise<string> {
+    const action = resolveSettingsIntent(section);
+    await this.enqueue(() =>
+      this.execAdbText(['shell', 'am', 'start', '-a', action], 8000)
+    );
+    return action;
+  }
+
+  async setNotificationShade(open: boolean): Promise<void> {
+    await this.enqueue(() =>
+      this.execAdbText(
+        ['shell', 'cmd', 'statusbar', open ? 'expand-notifications' : 'collapse'],
+        6000
+      )
+    );
+  }
+
+  async setOrientation(mode: 'portrait' | 'landscape' | 'auto'): Promise<void> {
+    await this.enqueue(async () => {
+      if (mode === 'auto') {
+        await this.execAdbText(
+          ['shell', 'settings', 'put', 'system', 'accelerometer_rotation', '1'],
+          5000
+        );
+      } else {
+        await this.execAdbText(
+          ['shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0'],
+          5000
+        );
+        await this.execAdbText(
+          ['shell', 'settings', 'put', 'system', 'user_rotation', mode === 'landscape' ? '1' : '0'],
+          5000
+        );
+      }
+      this.cachedSize = null;
+    });
+  }
+
+  async getConnectivityStatus(): Promise<{
+    wifiConnected: boolean;
+    internetConnected: boolean;
+    wifiSsid?: string;
+  }> {
+    const [wifiDump, connDump] = await Promise.all([
+      this.execAdbText(['shell', 'dumpsys', 'wifi'], 6000).catch(() => ''),
+      this.execAdbText(['shell', 'dumpsys', 'connectivity'], 6000).catch(() => ''),
+    ]);
+
+    const parsedWifi = parseWifiStatus(wifiDump);
+    let internetConnected =
+      /\bVALIDATED\b/i.test(connDump) ||
+      /NetworkAgentInfo\{[^\}]*CONNECTED[^\}]*VALIDATED/i.test(connDump) ||
+      (parsedWifi.wifiConnected && /type:\s*WIFI[^\n]*state:\s*CONNECTED\/CONNECTED/i.test(connDump));
+
+    if (!internetConnected) {
+      try {
+        await this.execAdbText(['shell', 'ping', '-c', '1', '-W', '2', '8.8.8.8'], 4500);
+        internetConnected = true;
+      } catch {
+        internetConnected = false;
+      }
+    }
+
+    return {
+      wifiConnected: parsedWifi.wifiConnected,
+      internetConnected,
+      wifiSsid: parsedWifi.ssid,
+    };
+  }
+
+  async ensureConnectivityAndAwake(): Promise<{
+    wifiConnected: boolean;
+    internetConnected: boolean;
+    wifiSsid?: string;
+  }> {
+    const cmds: string[][] = [
+      ['shell', 'settings', 'put', 'global', 'airplane_mode_on', '0'],
+      ['shell', 'am', 'broadcast', '-a', 'android.intent.action.AIRPLANE_MODE', '--ez', 'state', 'false'],
+      ['shell', 'svc', 'wifi', 'enable'],
+      ['shell', 'svc', 'data', 'enable'],
+      ['shell', 'cmd', 'wifi', 'set-wifi-enabled', 'enabled'],
+      ['shell', 'cmd', 'wifi', 'connect-network', 'AndroidWifi', 'open'],
+      ['shell', 'settings', 'put', 'global', 'wifi_sleep_policy', '2'],
+      ['shell', 'settings', 'put', 'global', 'wifi_scan_always_enabled', '1'],
+      ['shell', 'settings', 'put', 'global', 'captive_portal_mode', '0'],
+      ['shell', 'settings', 'put', 'global', 'captive_portal_detection_enabled', '0'],
+      ['shell', 'svc', 'power', 'stayon', 'true'],
+      ['shell', 'settings', 'put', 'global', 'stay_on_while_plugged_in', '7'],
+      ['shell', 'settings', 'put', 'system', 'screen_off_timeout', '2147483647'],
+      ['shell', 'dumpsys', 'battery', 'set', 'ac', '1'],
+      ['shell', 'dumpsys', 'battery', 'set', 'usb', '1'],
+      ['shell', 'dumpsys', 'battery', 'set', 'status', '2'],
+      ['shell', 'dumpsys', 'battery', 'set', 'level', '100'],
+      ['shell', 'dumpsys', 'deviceidle', 'disable'],
+      ['shell', 'locksettings', 'set-disabled', 'true'],
+      ['shell', 'input', 'keyevent', 'KEYCODE_WAKEUP'],
+      ['shell', 'wm', 'dismiss-keyguard'],
+      ['shell', 'settings', 'put', 'global', 'window_animation_scale', '0'],
+      ['shell', 'settings', 'put', 'global', 'transition_animation_scale', '0'],
+      ['shell', 'settings', 'put', 'global', 'animator_duration_scale', '0'],
+    ];
+
+    for (const args of cmds) {
+      await this.execAdbText(args, 4000).catch(() => undefined);
+    }
+
+    return this.getConnectivityStatus();
+  }
+
+  async getDeviceInfo(): Promise<{
+    packageName: string;
+    activityName?: string;
+    screenWidth: number;
+    screenHeight: number;
+    wifiConnected: boolean;
+    internetConnected: boolean;
+    wifiSsid?: string;
+    playStoreInstalled: boolean;
+  }> {
+    const [fg, size, conn, playStoreInstalled] = await Promise.all([
+      this.getForegroundApp(),
+      this.getScreenSize(true),
+      this.getConnectivityStatus(),
+      this.isPackageInstalled('com.android.vending'),
+    ]);
+    return {
+      packageName: fg.packageName,
+      activityName: fg.activityName,
+      screenWidth: size.width,
+      screenHeight: size.height,
+      wifiConnected: conn.wifiConnected,
+      internetConnected: conn.internetConnected,
+      wifiSsid: conn.wifiSsid,
+      playStoreInstalled,
+    };
   }
 
   async fillCredentialLocally(opts: {

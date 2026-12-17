@@ -3882,5 +3882,362 @@ describe('AgentOrchestrator', () => {
 
     androidManager.destroy();
   });
+
+  it('teaches full Android Playbook in system prompt and executes unrestricted actions (ensure_wifi, scroll_to_text, drag, hide_keyboard, grant_permissions, close_app, open_settings, set_orientation, clipboard, device_info)', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const actionLog: string[] = [];
+    let scrollCount = 0;
+
+    const makeListSnap = (scrolledEnough: boolean): AndroidUiSnapshot => ({
+      packageName: 'com.iproyal.android',
+      activityName: 'MainActivity',
+      screenWidth: 1080,
+      screenHeight: 2400,
+      elements: scrolledEnough
+        ? [
+            {
+              id: 1,
+              role: 'slider',
+              label: 'Budget slider',
+              text: '',
+              contentDesc: 'Budget',
+              resourceId: 'com.iproyal.android:id/slider',
+              className: 'android.widget.SeekBar',
+              packageName: 'com.iproyal.android',
+              bounds: { x: 100, y: 800, w: 880, h: 80, cx: 540, cy: 840 },
+              clickable: true,
+              checked: false,
+              focused: false,
+              scrollable: false,
+              isPassword: false,
+              enabled: true,
+            },
+            {
+              id: 2,
+              role: 'button',
+              label: 'Uitbetalen naar PayPal',
+              text: 'Uitbetalen naar PayPal',
+              contentDesc: '',
+              resourceId: 'com.iproyal.android:id/payout',
+              className: 'android.widget.Button',
+              packageName: 'com.iproyal.android',
+              bounds: { x: 100, y: 1200, w: 880, h: 100, cx: 540, cy: 1250 },
+              clickable: true,
+              checked: false,
+              focused: false,
+              scrollable: false,
+              isPassword: false,
+              enabled: true,
+            },
+          ]
+        : [
+            {
+              id: 1,
+              role: 'button',
+              label: 'Bovenste kaart',
+              text: 'Bovenste kaart',
+              contentDesc: '',
+              resourceId: 'com.iproyal.android:id/top',
+              className: 'android.widget.Button',
+              packageName: 'com.iproyal.android',
+              bounds: { x: 100, y: 400, w: 880, h: 100, cx: 540, cy: 450 },
+              clickable: true,
+              checked: false,
+              focused: false,
+              scrollable: false,
+              isPassword: false,
+              enabled: true,
+            },
+          ],
+      textBlocks: scrolledEnough ? ['Gevonden onderaan'] : ['Begin van lijst'],
+      hasScrollable: true,
+      hasWebView: false,
+      visualOnly: false,
+      fingerprint: scrolledEnough ? 'scrolled-2' : 'initial-1',
+      capturedAt: Date.now(),
+    });
+
+    let clipboardVal = '';
+    const driver = {
+      serial: 'emulator-5554',
+      async getScreenSize() {
+        return { width: 1080, height: 2400 };
+      },
+      async captureUiSnapshot() {
+        return makeListSnap(scrollCount >= 2);
+      },
+      async captureScreenshot() {
+        return {
+          base64: Buffer.from('jpeg').toString('base64'),
+          mimeType: 'image/jpeg' as const,
+          width: 480,
+          height: 1066,
+        };
+      },
+      async ensureConnectivityAndAwake() {
+        actionLog.push('ensure_wifi');
+        return { wifiConnected: true, internetConnected: true, wifiSsid: 'AndroidWifi' };
+      },
+      async getDeviceInfo() {
+        actionLog.push('device_info');
+        return {
+          packageName: 'com.iproyal.android',
+          activityName: 'MainActivity',
+          screenWidth: 1080,
+          screenHeight: 2400,
+          wifiConnected: true,
+          internetConnected: true,
+          wifiSsid: 'AndroidWifi',
+          playStoreInstalled: true,
+        };
+      },
+      async scroll(dir: string) {
+        scrollCount++;
+        actionLog.push(`scroll:${dir}:${scrollCount}`);
+      },
+      async tap(x: number, y: number) {
+        actionLog.push(`tap:${Math.round(x)},${Math.round(y)}`);
+      },
+      async drag(x1: number, y1: number, x2: number, y2: number) {
+        actionLog.push(`drag:${Math.round(x1)},${Math.round(y1)}->${Math.round(x2)},${Math.round(y2)}`);
+      },
+      async hideKeyboard() {
+        actionLog.push('hide_keyboard');
+      },
+      async setClipboard(text: string) {
+        clipboardVal = text;
+        actionLog.push(`set_clipboard:${text}`);
+      },
+      async getClipboard() {
+        actionLog.push(`get_clipboard:${clipboardVal}`);
+        return clipboardVal;
+      },
+      async grantPermissions(app: string) {
+        actionLog.push(`grant_permissions:${app}`);
+        return { packageName: 'com.iproyal.android', granted: ['android.permission.POST_NOTIFICATIONS'] };
+      },
+      async openSettings(section?: string) {
+        actionLog.push(`open_settings:${section ?? 'root'}`);
+        return 'android.settings.WIFI_SETTINGS';
+      },
+      async setOrientation(mode: string) {
+        actionLog.push(`orientation:${mode}`);
+      },
+      async closeApp(app: string) {
+        actionLog.push(`close_app:${app}`);
+        return 'com.iproyal.android';
+      },
+      async longPress() {},
+      async swipe() {},
+      async typeText() {},
+      async pressKey() {},
+      async openApp(app: string) {
+        actionLog.push(`open_app:${app}`);
+        return { packageName: 'com.iproyal.android', openedPlayStore: false };
+      },
+      async openPlayStore() {},
+      async openUrl() {},
+      async listInstalledApps() {
+        return [{ packageName: 'com.iproyal.android', label: 'Pawns.app' }];
+      },
+      async readNotifications() {
+        return [];
+      },
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+    } as unknown as AndroidDriver;
+
+    const androidManager = new SharedAndroidManager({
+      dataDir: dir,
+      mockDriver: driver,
+    });
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 25 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'u_wifi',
+                    type: 'function',
+                    function: {
+                      name: 'android_screen',
+                      arguments: JSON.stringify({ action: 'ensure_wifi' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 220, completion_tokens: 60 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'u_actions',
+                    type: 'function',
+                    function: {
+                      name: 'android_actions',
+                      arguments: JSON.stringify({
+                        note: 'Alle Android mogelijkheden uitvoeren',
+                        actions: [
+                          { type: 'grant_permissions', app: 'Pawns.app' },
+                          { type: 'scroll_to_text', text: 'Uitbetalen naar PayPal', max_scrolls: 5, tap: true },
+                          { type: 'drag', element_id: 1, x2: 880, y2: 840, ms: 500 },
+                          { type: 'hide_keyboard' },
+                          { type: 'set_clipboard', text: 'KORA-CODE-123' },
+                          { type: 'open_settings', section: 'wifi' },
+                          { type: 'set_orientation', orientation: 'landscape' },
+                          { type: 'close_app', app: 'Pawns.app' },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 2) {
+        return {
+          model,
+          usage: { prompt_tokens: 180, completion_tokens: 30 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'u_clip',
+                    type: 'function',
+                    function: {
+                      name: 'android_screen',
+                      arguments: JSON.stringify({ action: 'get_clipboard' }),
+                    },
+                  },
+                  {
+                    id: 'u_info',
+                    type: 'function',
+                    function: {
+                      name: 'android_screen',
+                      arguments: JSON.stringify({ action: 'device_info' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 150, completion_tokens: 20 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'u_done',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'Alle onbeperkte Android acties geslaagd.' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+    const created = dataStore.createAgent({ name: 'Power Android Agent', role: 'Android Master', speedMode: 'fast' });
+    const chats = dataStore.listChats(created.profile.id);
+    const mockBrowser = makeMockBrowser();
+    const doneMsgs: string[] = [];
+
+    const orch = new AgentOrchestrator(
+      dataStore,
+      vaultStore,
+      mockBrowser.backend,
+      {
+        onChatStream: (ev) => {
+          if (ev.type === 'done' && ev.message?.content) doneMsgs.push(ev.message.content);
+        },
+        onAgentStatus: () => {},
+        onMemoryUpdated: () => {},
+        onTokenUsage: () => {},
+      },
+      androidManager
+    );
+
+    await orch.sendMessage({
+      agentId: created.profile.id,
+      chatId: chats[0].id,
+      content: 'Controleer Wi-Fi, scroll naar uitbetalen en beheer app permissies en instellingen.',
+      mode: 'browser',
+    });
+
+    // Verify full Android Playbook in static system prompt
+    const sysPrompt = JSON.stringify(capturedPayloads[0]);
+    expect(sysPrompt).toContain('GEDEELDE ANDROID TELEFOON — VOLLEDIGE HANDLEIDING');
+    expect(sysPrompt).toContain('ensure_wifi');
+    expect(sysPrompt).toContain('scroll_to_text');
+    expect(sysPrompt).toContain('grant_permissions');
+    expect(sysPrompt).toContain('Play Store');
+    expect(sysPrompt).toContain('Pawns.app');
+
+    // Verify every unrestricted action ran cleanly
+    expect(actionLog).toContain('ensure_wifi');
+    expect(actionLog).toContain('grant_permissions:Pawns.app');
+    expect(actionLog).toContain('scroll:down:1');
+    expect(actionLog).toContain('scroll:down:2');
+    expect(actionLog).toContain('tap:540,1250');
+    expect(actionLog).toContain('drag:540,840->880,840');
+    expect(actionLog).toContain('hide_keyboard');
+    expect(actionLog).toContain('set_clipboard:KORA-CODE-123');
+    expect(actionLog).toContain('open_settings:wifi');
+    expect(actionLog).toContain('orientation:landscape');
+    expect(actionLog).toContain('close_app:Pawns.app');
+    expect(actionLog).toContain('get_clipboard:KORA-CODE-123');
+    expect(actionLog).toContain('device_info');
+    expect(doneMsgs[0]).toBe('Alle onbeperkte Android acties geslaagd.');
+    expect(androidManager.getStatus().leaseOwnerAgentId).toBeNull();
+
+    androidManager.destroy();
+  });
 });
 

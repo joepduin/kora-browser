@@ -105,6 +105,10 @@ export class SharedAndroidManager {
   private screenHeight = 2400;
   private currentPackage?: string;
   private playStoreReady = false;
+  private wifiConnected = false;
+  private internetConnected = false;
+  private wifiSsid?: string;
+  private healthTimer: ReturnType<typeof setInterval> | null = null;
 
   private setupPromise: Promise<AndroidPhoneStatus> | null = null;
   private startPromise: Promise<AndroidPhoneStatus> | null = null;
@@ -127,6 +131,9 @@ export class SharedAndroidManager {
       this.state = 'running';
       this.booted = true;
       this.playStoreReady = true;
+      this.wifiConnected = true;
+      this.internetConnected = true;
+      this.wifiSsid = 'AndroidWifi';
     } else {
       const paths = this.provisioner.inspectInstallation();
       this.state = paths.installed ? 'stopped' : 'not_installed';
@@ -159,6 +166,9 @@ export class SharedAndroidManager {
       screenHeight: this.screenHeight,
       currentPackage: this.currentPackage,
       playStoreReady: this.playStoreReady,
+      wifiConnected: running ? this.wifiConnected : false,
+      internetConnected: running ? this.internetConnected : false,
+      wifiSsid: running ? this.wifiSsid : undefined,
       leaseOwnerAgentId: this.leaseOwnerAgentId,
       leaseOwnerAgentName: this.leaseOwnerAgentName,
       leaseReason: this.leaseReason,
@@ -312,7 +322,12 @@ export class SharedAndroidManager {
           'auto',
           '-no-boot-anim',
           '-no-audio',
-          '-netfast',
+          '-dns-server',
+          '8.8.8.8,1.1.1.1',
+          '-netspeed',
+          'full',
+          '-netdelay',
+          'none',
           ...(this.showWindow ? [] : ['-no-window']),
         ];
 
@@ -336,12 +351,16 @@ export class SharedAndroidManager {
         child.on('exit', (code) => {
           const wasRunning = this.state === 'running';
           this.emulatorProc = null;
+          this.stopHealthWatchdog();
           if (this.state === 'starting') {
             earlyExitError = formatEmulatorBootError(stderrBuffer || `exit code ${code ?? -1}`);
           } else if (wasRunning) {
             this.driver = null;
             this.deviceSerial = null;
             this.booted = false;
+            this.wifiConnected = false;
+            this.internetConnected = false;
+            this.wifiSsid = undefined;
             this.state = 'stopped';
             this.releaseLease();
             this.emitStatus();
@@ -409,9 +428,13 @@ export class SharedAndroidManager {
           }
           this.emulatorProc = null;
         }
+        this.stopHealthWatchdog();
         this.driver = null;
         this.deviceSerial = null;
         this.booted = false;
+        this.wifiConnected = false;
+        this.internetConnected = false;
+        this.wifiSsid = undefined;
         this.state = 'error';
         this.lastError = msg;
         this.emitStatus();
@@ -425,24 +448,11 @@ export class SharedAndroidManager {
   }
 
   private async configureBootedDevice(drv: AndroidDriver): Promise<void> {
-    const adbPath = this.resolveAdbBinary();
-    const paths = this.provisioner.inspectInstallation();
-    const env = this.provisioner.buildSdkEnv(paths.javaHome);
-
-    if (adbPath && this.deviceSerial) {
-      await execFileOutput(
-        adbPath,
-        ['-s', this.deviceSerial, 'shell', 'settings', 'put', 'global', 'stay_on_while_plugged_in', '7'],
-        5000,
-        env
-      ).catch(() => undefined);
-      await execFileOutput(
-        adbPath,
-        ['-s', this.deviceSerial, 'shell', 'wm', 'dismiss-keyguard'],
-        5000,
-        env
-      ).catch(() => undefined);
-    }
+    const conn = await drv.ensureConnectivityAndAwake().catch(() => ({
+      wifiConnected: false,
+      internetConnected: false,
+      wifiSsid: undefined,
+    }));
 
     const [size, fg, playReady] = await Promise.all([
       drv.getScreenSize(true),
@@ -454,9 +464,62 @@ export class SharedAndroidManager {
     this.screenHeight = size.height;
     this.currentPackage = fg.packageName;
     this.playStoreReady = playReady;
+    this.wifiConnected = conn.wifiConnected;
+    this.internetConnected = conn.internetConnected;
+    this.wifiSsid = conn.wifiSsid;
+    this.startHealthWatchdog();
+  }
+
+  private startHealthWatchdog(): void {
+    this.stopHealthWatchdog();
+    this.healthTimer = setInterval(() => {
+      if (!this.driver || this.state !== 'running' || !this.resolveAdbBinary()) {
+        return;
+      }
+      const drv = this.driver;
+      void (async () => {
+        try {
+          let conn = await drv.getConnectivityStatus();
+          if (!conn.wifiConnected || !conn.internetConnected) {
+            conn = await drv.ensureConnectivityAndAwake();
+          }
+          const changed =
+            conn.wifiConnected !== this.wifiConnected ||
+            conn.internetConnected !== this.internetConnected ||
+            conn.wifiSsid !== this.wifiSsid;
+          this.wifiConnected = conn.wifiConnected;
+          this.internetConnected = conn.internetConnected;
+          this.wifiSsid = conn.wifiSsid;
+          if (changed) {
+            this.emitStatus();
+          }
+        } catch {
+          // ignore transient health probe failure
+        }
+      })();
+    }, 45_000);
+    this.healthTimer.unref?.();
+  }
+
+  private stopHealthWatchdog(): void {
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+  }
+
+  async ensureWifi(): Promise<AndroidPhoneStatus> {
+    const drv = this.requireRunningDriver();
+    const conn = await drv.ensureConnectivityAndAwake();
+    this.wifiConnected = conn.wifiConnected;
+    this.internetConnected = conn.internetConnected;
+    this.wifiSsid = conn.wifiSsid;
+    this.emitStatus();
+    return this.getStatus();
   }
 
   async stopPhone(): Promise<AndroidPhoneStatus> {
+    this.stopHealthWatchdog();
     const adbPath = this.resolveAdbBinary();
     const paths = this.provisioner.inspectInstallation();
     const env = this.provisioner.buildSdkEnv(paths.javaHome);
@@ -483,6 +546,9 @@ export class SharedAndroidManager {
     this.driver = null;
     this.deviceSerial = null;
     this.booted = false;
+    this.wifiConnected = false;
+    this.internetConnected = false;
+    this.wifiSsid = undefined;
     this.externalDeviceConnected = false;
     this.state = paths.installed ? 'stopped' : 'not_installed';
     this.releaseAllLeasesOnStop();
@@ -504,6 +570,12 @@ export class SharedAndroidManager {
     return this.getStatus();
   }
 
+  touchLease(agentId: string): void {
+    if (this.leaseOwnerAgentId === agentId) {
+      this.touchLeaseWatchdog();
+    }
+  }
+
   private touchLeaseWatchdog(): void {
     if (this.leaseWatchdog) {
       clearTimeout(this.leaseWatchdog);
@@ -511,7 +583,8 @@ export class SharedAndroidManager {
     }
     if (!this.leaseOwnerAgentId) return;
     const ownerId = this.leaseOwnerAgentId;
-    const timeoutMs = this.waitQueue.length > 0 ? 90_000 : 180_000;
+    // Orphan safety timeout only after 15 minutes of complete inactivity
+    const timeoutMs = 15 * 60_000;
     this.leaseWatchdog = setTimeout(() => {
       if (this.leaseOwnerAgentId === ownerId) {
         this.releaseLease(ownerId);
@@ -722,6 +795,7 @@ export class SharedAndroidManager {
   }
 
   destroy(): void {
+    this.stopHealthWatchdog();
     this.releaseAllLeasesOnStop();
     if (this.emulatorProc) {
       const adbPath = this.resolveAdbBinary();

@@ -132,14 +132,47 @@ export interface AndroidDriverLike {
   tap(x: number, y: number, speedMode?: AgentSpeedMode): Promise<void>;
   longPress(x: number, y: number, durationMs?: number): Promise<void>;
   swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): Promise<void>;
-  scroll(direction: 'up' | 'down' | 'left' | 'right', fraction?: number): Promise<void>;
-  typeText(text: string, opts?: { clear?: boolean; pressEnter?: boolean }): Promise<void>;
+  scroll(direction: 'up' | 'down' | 'left' | 'right', fraction?: number, durationMs?: number): Promise<void>;
+  typeText(text: string, opts?: { clear?: boolean; pressEnter?: boolean; hideKeyboard?: boolean }): Promise<void>;
   pressKey(key: string): Promise<void>;
   openApp(appOrPackage: string): Promise<{ packageName: string; openedPlayStore?: boolean }>;
   openPlayStore(queryOrPackage?: string): Promise<void>;
   openUrl(url: string): Promise<void>;
   listInstalledApps(): Promise<Array<{ packageName: string; label?: string }>>;
-  readNotifications(): Promise<Array<{ pkg: string; title: string; text: string }>>;
+  readNotifications(limit?: number): Promise<Array<{ pkg: string; title: string; text: string }>>;
+  doubleTap?(x: number, y: number): Promise<void>;
+  drag?(x1: number, y1: number, x2: number, y2: number, durationMs?: number): Promise<void>;
+  hideKeyboard?(): Promise<void>;
+  setClipboard?(text: string): Promise<void>;
+  getClipboard?(): Promise<string>;
+  closeApp?(appOrPackage: string): Promise<string>;
+  grantPermissions?(
+    appOrPackage: string,
+    permissions?: string[]
+  ): Promise<{ packageName: string; granted: string[] }>;
+  openSettings?(section?: string): Promise<string>;
+  setNotificationShade?(open: boolean): Promise<void>;
+  setOrientation?(mode: 'portrait' | 'landscape' | 'auto'): Promise<void>;
+  ensureConnectivityAndAwake?(): Promise<{
+    wifiConnected: boolean;
+    internetConnected: boolean;
+    wifiSsid?: string;
+  }>;
+  getConnectivityStatus?(): Promise<{
+    wifiConnected: boolean;
+    internetConnected: boolean;
+    wifiSsid?: string;
+  }>;
+  getDeviceInfo?(): Promise<{
+    packageName: string;
+    activityName?: string;
+    screenWidth: number;
+    screenHeight: number;
+    wifiConnected: boolean;
+    internetConnected: boolean;
+    wifiSsid?: string;
+    playStoreInstalled: boolean;
+  }>;
   fillCredentialLocally(opts: {
     username: string;
     password: string;
@@ -159,6 +192,7 @@ export interface AndroidBackend {
     signal?: AbortSignal
   ): Promise<AndroidDriverLike>;
   releaseLease(agentId?: string): void;
+  touchLease?(agentId: string): void;
 }
 
 export interface OrchestratorCallbacks {
@@ -192,7 +226,7 @@ interface HistoryTurn {
 }
 
 const EPOCH_MAX_TURNS = 6;
-const MAX_AGENT_ITERATIONS = 300;
+const MAX_AGENT_ITERATIONS = 2000;
 
 const BROWSER_TOOLS: OpenAIToolDefinition[] = [
   {
@@ -421,13 +455,23 @@ const ANDROID_TOOLS: OpenAIToolDefinition[] = [
     function: {
       name: 'android_screen',
       description:
-        'Inspecteer of beheer de gedeelde Android telefoon (Google Play Store): inspect, screenshot, status, list_apps, notifications, release.',
+        'Inspecteer of beheer de gedeelde Android telefoon (Google Play Store & Wi-Fi): inspect, screenshot, status, device_info, ensure_wifi, list_apps, notifications, get_clipboard, release.',
       parameters: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['inspect', 'screenshot', 'status', 'list_apps', 'notifications', 'release'],
+            enum: [
+              'inspect',
+              'screenshot',
+              'status',
+              'device_info',
+              'ensure_wifi',
+              'list_apps',
+              'notifications',
+              'get_clipboard',
+              'release',
+            ],
           },
         },
         required: ['action'],
@@ -439,7 +483,7 @@ const ANDROID_TOOLS: OpenAIToolDefinition[] = [
     function: {
       name: 'android_actions',
       description:
-        'Voer acties uit op de gedeelde Android telefoon (Play Store, Pawns.app, WhatsApp, Instagram, mobiele enquêtes).',
+        'Voer onbeperkte acties uit op de gedeelde Android telefoon (Play Store, Pawns.app, WhatsApp, Instagram, instellingen, permissies, scroll_to_text, drag, clipboard).',
       parameters: {
         type: 'object',
         properties: {
@@ -453,29 +497,48 @@ const ANDROID_TOOLS: OpenAIToolDefinition[] = [
                   type: 'string',
                   enum: [
                     'tap',
+                    'double_tap',
                     'tap_text',
                     'long_press',
                     'type',
+                    'hide_keyboard',
                     'swipe',
+                    'drag',
+                    'scroll_to_text',
                     'press_key',
+                    'set_clipboard',
                     'open_app',
+                    'close_app',
                     'open_play_store',
                     'open_url',
+                    'open_settings',
+                    'grant_permissions',
+                    'open_notifications',
+                    'close_notifications',
+                    'set_orientation',
                     'wait',
                   ],
                 },
                 element_id: { type: 'integer' },
+                to_element_id: { type: 'integer' },
                 text: { type: 'string' },
                 app: { type: 'string' },
                 url: { type: 'string' },
                 key: { type: 'string' },
                 direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+                distance: { type: 'number' },
+                max_scrolls: { type: 'integer' },
+                tap: { type: 'boolean' },
                 x: { type: 'number' },
                 y: { type: 'number' },
                 x2: { type: 'number' },
                 y2: { type: 'number' },
                 clear: { type: 'boolean' },
                 press_enter: { type: 'boolean' },
+                hide_keyboard: { type: 'boolean' },
+                section: { type: 'string' },
+                permissions: { type: 'array', items: { type: 'string' } },
+                orientation: { type: 'string', enum: ['portrait', 'landscape', 'auto'] },
                 ms: { type: 'number' },
               },
               required: ['type'],
@@ -511,7 +574,7 @@ function looksLikeBrowserTask(content: string, currentUrl: string): boolean {
   const urlMatch = /https?:\/\/|www\.|\.(nl|com|org|net|io|be|eu)\b/i.test(content);
   if (urlMatch) return true;
   const phoneCue =
-    /\b(telefoon|phone|android|emulator|play\s*store|pawns|whatsapp|instagram|installeer|installeren|mobiel|mobiele)\b/i.test(
+    /\b(telefoon|phone|android|emulator|play\s*store|pawns|whatsapp|instagram|tiktok|telegram|discord|spotify|youtube|gmail|snapchat|facebook|attapoll|poll\s*pay|swagbucks|freecash|installeer|installeren|mobiel|mobiele|app|apps|apk|wifi|wi-fi|meldingen|notificaties|scherm|swipe|tik)\b/i.test(
       content
     );
   if (phoneCue) return true;
@@ -1189,7 +1252,15 @@ export class AgentOrchestrator {
       );
       if (this.android) {
         lines.push(
-          '11. GEDEELDE ANDROID TELEFOON (GOOGLE PLAY STORE): Alle agents delen 1 virtuele telefoon (automatisch vergrendeld tijdens gebruik). Gebruik android_screen / android_actions / android_fill_credential om apps via Google Play Store te installeren (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram) en mobiele enquêtes uit te voeren. Vraag de gebruiker pas om hulp als Google-inloggen/Play Store verificatie ontbreekt; geef de telefoon vrij met android_screen(action="release") of bij overstap naar de desktop-browser.'
+          '',
+          '=== GEDEELDE ANDROID TELEFOON — VOLLEDIGE HANDLEIDING ===',
+          '11. ALTIJD ONLINE & ÉÉN GEDEELDE TELEFOON: Alle agents delen 1 virtuele telefoon (automatisch exclusief vergrendeld via FIFO-lease tijdens jouw taak) die continu wakker en met Wi-Fi/internet verbonden blijft. Geeft een app toch een netwerkfout of geen verbinding? Roep android_screen(action="ensure_wifi") aan om Wi-Fi, mobiele data en wekstatus direct te herstellen.',
+          '12. APPS & GOOGLE PLAY STORE: Gebruik android_actions(open_app) om elke app te openen (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram, TikTok, Telegram, Discord, Spotify, AttaPoll, Poll Pay, Swagbucks, Freecash, Chrome, Instellingen). Ontbreekt de app, dan opent Play Store automatisch op de app-pagina: tik op Installeren/Install, wacht geduldig (wait tot 60000ms) en inspecteer (android_screen action="inspect") totdat Openen/Open verschijnt. Vraag request_user_help UITSLUITEND als Google Play eenmalig een Google-account/2FA vereist.',
+          '13. ONBEPERKTE BEDIENING & SYSTEEMACTIES: Je beheerst het hele toestel via android_actions:',
+          '    - Interactie: tap (element_id of x,y), double_tap, tap_text, long_press, drag (versleep sliders/ranglijsten met element_id->to_element_id of x,y->x2,y2), scroll_to_text (scrolt automatisch door lange lijsten/enquêtes/instellingen tot de tekst in beeld staat en kan optioneel direct tikken met tap=true), swipe (up/down/left/right met distance).',
+          '    - Tekst & Klembord: type (met clear, press_enter, hide_keyboard en Unicode/emoji via klembord), hide_keyboard (verbergt soft keyboard veilig als knoppen verborgen zijn), set_clipboard / android_screen(action="get_clipboard").',
+          '    - Apps & Systeem: press_key (back/home/recents/enter/tab/escape/wakeup/paste), open_url, close_app (herstart vastgelopen app), grant_permissions (verleent camera/locatie/meldingen/opslag zonder popups), open_settings (wifi/network/apps/accounts/location/notifications/battery/display), open_notifications / close_notifications & android_screen(action="notifications") voor OTP-codes, en set_orientation (portrait/landscape/auto). Tik bij Android-permissiepopups ("Toestaan"/"Tijdens gebruik van de app"/"Allow") direct op toestaan.',
+          '14. MOBIELE ENQUÊTES & VRIJGEVEN: Gebruik android_fill_credential voor Zero-Leak Vault logins. Visuele WebViews sturen automatisch een hoge-resolutie screenshot; maak enquêtes volledig af tot de belonings-/bedankpagina en geef de telefoon vrij via android_screen(action="release") zodra je klaar bent of terugkeert naar de desktop-browser.'
         );
       }
 
@@ -2058,6 +2129,7 @@ export class AgentOrchestrator {
       );
       lastAndroidDriver = aDrv;
       usedAndroidInRun = true;
+      this.android.touchLease?.(agentId);
       return aDrv;
     };
 
@@ -3045,6 +3117,7 @@ export class AgentOrchestrator {
               stepSummary = 'Gedeelde Android telefoon niet beschikbaar';
               toolOutput = 'FOUT: Gedeelde Android telefoon is niet geconfigureerd.';
             } else {
+              this.android.touchLease?.(agentId);
               const action = String(args.action ?? 'inspect');
               if (action === 'status') {
                 const st = this.android.getStatus();
@@ -3055,20 +3128,45 @@ export class AgentOrchestrator {
                 usedAndroidInRun = false;
                 stepSummary = 'Gedeelde telefoon vrijgegeven';
                 toolOutput = 'Gedeelde Android telefoon lease vrijgegeven voor andere agents.';
+              } else if (action === 'ensure_wifi') {
+                this.setRunStatus(opts.ctrl, 'running', 'Wi-Fi & verbinding op telefoon herstellen…');
+                const aDrv = await ensureAndroidDriver('Wi-Fi en verbinding herstellen');
+                lastAndroidDriver = aDrv;
+                const conn = aDrv.ensureConnectivityAndAwake
+                  ? await aDrv.ensureConnectivityAndAwake()
+                  : { wifiConnected: true, internetConnected: true, wifiSsid: 'AndroidWifi' };
+                stepSummary = `Wi-Fi ${conn.wifiConnected ? 'verbonden' : 'hersteld'}${conn.wifiSsid ? ` (${conn.wifiSsid})` : ''}`;
+                toolOutput = JSON.stringify({ ok: true, ...conn });
+              } else if (action === 'device_info') {
+                this.setRunStatus(opts.ctrl, 'running', 'Telefooninformatie ophalen…');
+                const aDrv = await ensureAndroidDriver('Telefooninformatie ophalen');
+                lastAndroidDriver = aDrv;
+                const info = aDrv.getDeviceInfo
+                  ? await aDrv.getDeviceInfo()
+                  : this.android.getStatus();
+                stepSummary = 'Telefooninformatie opgehaald';
+                toolOutput = JSON.stringify(info);
+              } else if (action === 'get_clipboard') {
+                this.setRunStatus(opts.ctrl, 'running', 'Android klembord lezen…');
+                const aDrv = await ensureAndroidDriver('Klembord lezen');
+                lastAndroidDriver = aDrv;
+                const clip = aDrv.getClipboard ? await aDrv.getClipboard() : '';
+                stepSummary = 'Android klembord gelezen';
+                toolOutput = JSON.stringify({ ok: true, text: clip });
               } else if (action === 'list_apps') {
-                this.setRunStatus(opts.ctrl, 'running', 'Geïnstalleerde Android-apps ophalen…');
+                this.setRunStatus(opts.ctrl, 'running', 'Alle geïnstalleerde Android-apps ophalen…');
                 const aDrv = await ensureAndroidDriver('Android apps ophalen');
                 lastAndroidDriver = aDrv;
                 const apps = await aDrv.listInstalledApps();
                 stepSummary = `${apps.length} Android-app(s) gevonden`;
-                toolOutput = JSON.stringify(apps.slice(0, 80));
+                toolOutput = JSON.stringify(apps);
               } else if (action === 'notifications') {
                 this.setRunStatus(opts.ctrl, 'running', 'Android meldingen lezen…');
                 const aDrv = await ensureAndroidDriver('Android meldingen lezen');
                 lastAndroidDriver = aDrv;
-                const notifs = await aDrv.readNotifications();
+                const notifs = await aDrv.readNotifications(50);
                 stepSummary = `${notifs.length} Android melding(en)`;
-                toolOutput = JSON.stringify(notifs.slice(0, 20));
+                toolOutput = JSON.stringify(notifs);
               } else {
                 this.setRunStatus(
                   opts.ctrl,
@@ -3130,6 +3228,7 @@ export class AgentOrchestrator {
               stepSummary = 'Gedeelde Android telefoon niet beschikbaar';
               toolOutput = 'FOUT: Gedeelde Android telefoon is niet geconfigureerd.';
             } else {
+              this.android.touchLease?.(agentId);
               const actions = Array.isArray(args.actions)
                 ? (args.actions as Array<Record<string, unknown>>)
                 : [];
@@ -3148,6 +3247,7 @@ export class AgentOrchestrator {
 
               for (const act of actions) {
                 if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
+                this.android.touchLease?.(agentId);
                 const actType = String(act.type ?? '');
                 try {
                   if (actType === 'tap') {
@@ -3173,6 +3273,38 @@ export class AgentOrchestrator {
                     } else {
                       throw new Error('tap vereist element_id of (x, y).');
                     }
+                  } else if (actType === 'double_tap') {
+                    mutatesScreen = true;
+                    let tx = typeof act.x === 'number' ? act.x : undefined;
+                    let ty = typeof act.y === 'number' ? act.y : undefined;
+                    let label = '';
+                    if (typeof act.element_id === 'number') {
+                      if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
+                      let el = curSnap.elements.find((e) => e.id === act.element_id);
+                      if (!el) {
+                        curSnap = await aDrv.captureUiSnapshot();
+                        el = curSnap.elements.find((e) => e.id === act.element_id);
+                      }
+                      if (!el) throw new Error(`Android element [${act.element_id}] niet gevonden.`);
+                      tx = el.bounds.cx;
+                      ty = el.bounds.cy;
+                      label = el.label || el.resourceId || '';
+                    }
+                    if (tx === undefined || ty === undefined) {
+                      throw new Error('double_tap vereist element_id of (x, y).');
+                    }
+                    if (aDrv.doubleTap) {
+                      await aDrv.doubleTap(tx, ty);
+                    } else {
+                      await aDrv.tap(tx, ty, opts.profile.speedMode);
+                      await sleep(70);
+                      await aDrv.tap(tx, ty, opts.profile.speedMode);
+                    }
+                    results.push(
+                      label
+                        ? `double_tap("${label}")`
+                        : `double_tap(${Math.round(tx)}, ${Math.round(ty)})`
+                    );
                   } else if (actType === 'tap_text') {
                     mutatesScreen = true;
                     const needle = String(act.text ?? '').trim();
@@ -3231,11 +3363,20 @@ export class AgentOrchestrator {
                     await aDrv.typeText(text, {
                       clear: act.clear === true,
                       pressEnter: act.press_enter === true,
+                      hideKeyboard: act.hide_keyboard === true,
                     });
                     if (text && !isPw) {
                       recordSessionAnswer(curSnap?.textBlocks[0] || focusedLabel, text);
                     }
                     results.push(`type("${isPw ? '••••••' : text.slice(0, 40)}")`);
+                  } else if (actType === 'hide_keyboard') {
+                    mutatesScreen = true;
+                    if (aDrv.hideKeyboard) {
+                      await aDrv.hideKeyboard();
+                    } else {
+                      await aDrv.pressKey('ESCAPE');
+                    }
+                    results.push('hide_keyboard');
                   } else if (actType === 'swipe') {
                     mutatesScreen = true;
                     if (
@@ -3251,7 +3392,9 @@ export class AgentOrchestrator {
                         act.y2,
                         typeof act.ms === 'number' ? act.ms : 320
                       );
-                      results.push(`swipe(${Math.round(act.x)},${Math.round(act.y)}->${Math.round(act.x2)},${Math.round(act.y2)})`);
+                      results.push(
+                        `swipe(${Math.round(act.x)},${Math.round(act.y)}->${Math.round(act.x2)},${Math.round(act.y2)})`
+                      );
                     } else {
                       const dir =
                         act.direction === 'up' ||
@@ -3259,14 +3402,115 @@ export class AgentOrchestrator {
                         act.direction === 'right'
                           ? act.direction
                           : 'down';
-                      await aDrv.scroll(dir);
+                      const dist =
+                        typeof act.distance === 'number' ? act.distance : undefined;
+                      await aDrv.scroll(dir, dist, typeof act.ms === 'number' ? act.ms : undefined);
                       results.push(`scroll(${dir})`);
+                    }
+                  } else if (actType === 'drag') {
+                    mutatesScreen = true;
+                    let sx = typeof act.x === 'number' ? act.x : undefined;
+                    let sy = typeof act.y === 'number' ? act.y : undefined;
+                    let ex = typeof act.x2 === 'number' ? act.x2 : undefined;
+                    let ey = typeof act.y2 === 'number' ? act.y2 : undefined;
+                    if (typeof act.element_id === 'number') {
+                      if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
+                      const src = curSnap.elements.find((e) => e.id === act.element_id);
+                      if (!src) throw new Error(`Bron-element [${act.element_id}] niet gevonden.`);
+                      sx = src.bounds.cx;
+                      sy = src.bounds.cy;
+                    }
+                    if (typeof act.to_element_id === 'number') {
+                      if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
+                      const dst = curSnap.elements.find((e) => e.id === act.to_element_id);
+                      if (!dst) throw new Error(`Doel-element [${act.to_element_id}] niet gevonden.`);
+                      ex = dst.bounds.cx;
+                      ey = dst.bounds.cy;
+                    }
+                    if (
+                      sx === undefined ||
+                      sy === undefined ||
+                      ex === undefined ||
+                      ey === undefined
+                    ) {
+                      throw new Error('drag vereist (element_id/x,y) en (to_element_id/x2,y2).');
+                    }
+                    const dur = typeof act.ms === 'number' ? act.ms : 600;
+                    if (aDrv.drag) {
+                      await aDrv.drag(sx, sy, ex, ey, dur);
+                    } else {
+                      await aDrv.swipe(sx, sy, ex, ey, dur);
+                    }
+                    results.push(`drag(${Math.round(sx)},${Math.round(sy)}->${Math.round(ex)},${Math.round(ey)})`);
+                  } else if (actType === 'scroll_to_text') {
+                    mutatesScreen = true;
+                    const needle = String(act.text ?? '').trim();
+                    if (!needle) throw new Error('scroll_to_text vereist text.');
+                    const dir =
+                      act.direction === 'up' ||
+                      act.direction === 'left' ||
+                      act.direction === 'right'
+                        ? act.direction
+                        : 'down';
+                    const maxScrolls = Math.min(
+                      20,
+                      Math.max(1, Number(act.max_scrolls ?? 8) || 8)
+                    );
+                    const dist = typeof act.distance === 'number' ? act.distance : 0.6;
+                    if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
+                    let found = findAndroidNodeByText(curSnap, needle);
+                    let scrollsUsed = 0;
+                    const hasTextInBlocks = (snap: AndroidUiSnapshot) =>
+                      snap.textBlocks.some((tb) =>
+                        tb.toLowerCase().includes(needle.toLowerCase())
+                      );
+                    while (
+                      !found &&
+                      !hasTextInBlocks(curSnap) &&
+                      scrollsUsed < maxScrolls &&
+                      !opts.ctrl.stopRequested &&
+                      !opts.ctrl.pauseRequested
+                    ) {
+                      await aDrv.scroll(dir, dist);
+                      await sleep(240);
+                      curSnap = await aDrv.captureUiSnapshot();
+                      this.android.touchLease?.(agentId);
+                      scrollsUsed++;
+                      found = findAndroidNodeByText(curSnap, needle);
+                    }
+                    if (!found && !hasTextInBlocks(curSnap)) {
+                      throw new Error(`Tekst "${needle}" niet gevonden na ${scrollsUsed} scrolls.`);
+                    }
+                    if (act.tap === true && found) {
+                      await aDrv.tap(found.bounds.cx, found.bounds.cy, opts.profile.speedMode);
+                      if (found.label) {
+                        recordSessionAnswer(
+                          curSnap.textBlocks[0] || curSnap.packageName,
+                          found.label
+                        );
+                      }
+                      results.push(
+                        `scroll_to_text("${found.label || needle}", scrolls=${scrollsUsed}, tapped)`
+                      );
+                    } else {
+                      results.push(
+                        found
+                          ? `scroll_to_text("${needle}" -> [${found.id}], scrolls=${scrollsUsed})`
+                          : `scroll_to_text("${needle}", scrolls=${scrollsUsed})`
+                      );
                     }
                   } else if (actType === 'press_key') {
                     mutatesScreen = true;
                     const key = String(act.key ?? 'back');
                     await aDrv.pressKey(key);
                     results.push(`press_key(${key})`);
+                  } else if (actType === 'set_clipboard') {
+                    const clipText = String(act.text ?? '');
+                    if (!aDrv.setClipboard) {
+                      throw new Error('Klembord instellen wordt niet ondersteund door deze driver.');
+                    }
+                    await aDrv.setClipboard(clipText);
+                    results.push(`set_clipboard(${clipText.length} tekens)`);
                   } else if (actType === 'open_app') {
                     mutatesScreen = true;
                     const appName = String(act.app ?? act.text ?? '').trim();
@@ -3278,6 +3522,16 @@ export class AgentOrchestrator {
                         ? `open_app(${opened.packageName} -> niet geïnstalleerd, Play Store geopend)`
                         : `open_app(${opened.packageName})`
                     );
+                  } else if (actType === 'close_app') {
+                    mutatesScreen = true;
+                    const appName = String(act.app ?? act.text ?? '').trim();
+                    if (!appName) throw new Error('close_app vereist app.');
+                    if (!aDrv.closeApp) {
+                      throw new Error('close_app wordt niet ondersteund door deze driver.');
+                    }
+                    const closedPkg = await aDrv.closeApp(appName);
+                    await sleep(300);
+                    results.push(`close_app(${closedPkg})`);
                   } else if (actType === 'open_play_store') {
                     mutatesScreen = true;
                     const query =
@@ -3295,8 +3549,64 @@ export class AgentOrchestrator {
                     await aDrv.openUrl(targetUrl);
                     await sleep(500);
                     results.push(`open_url(${targetUrl})`);
+                  } else if (actType === 'open_settings') {
+                    mutatesScreen = true;
+                    const sec =
+                      typeof act.section === 'string'
+                        ? act.section
+                        : typeof act.text === 'string'
+                          ? act.text
+                          : undefined;
+                    if (!aDrv.openSettings) {
+                      const opened = await aDrv.openApp('com.android.settings');
+                      results.push(`open_settings(${opened.packageName})`);
+                    } else {
+                      const intent = await aDrv.openSettings(sec);
+                      await sleep(500);
+                      results.push(`open_settings(${intent})`);
+                    }
+                  } else if (actType === 'grant_permissions') {
+                    const targetApp = String(
+                      act.app ?? act.text ?? curSnap?.packageName ?? ''
+                    ).trim();
+                    if (!targetApp) throw new Error('grant_permissions vereist app.');
+                    if (!aDrv.grantPermissions) {
+                      throw new Error('grant_permissions wordt niet ondersteund door deze driver.');
+                    }
+                    const perms = Array.isArray(act.permissions)
+                      ? act.permissions.map(String)
+                      : undefined;
+                    const res = await aDrv.grantPermissions(targetApp, perms);
+                    results.push(`grant_permissions(${res.packageName}: ${res.granted.length})`);
+                  } else if (actType === 'open_notifications') {
+                    mutatesScreen = true;
+                    if (aDrv.setNotificationShade) {
+                      await aDrv.setNotificationShade(true);
+                    }
+                    await sleep(300);
+                    results.push('open_notifications');
+                  } else if (actType === 'close_notifications') {
+                    mutatesScreen = true;
+                    if (aDrv.setNotificationShade) {
+                      await aDrv.setNotificationShade(false);
+                    } else {
+                      await aDrv.pressKey('BACK');
+                    }
+                    await sleep(200);
+                    results.push('close_notifications');
+                  } else if (actType === 'set_orientation') {
+                    mutatesScreen = true;
+                    const mode =
+                      act.orientation === 'landscape' || act.orientation === 'auto'
+                        ? act.orientation
+                        : 'portrait';
+                    if (aDrv.setOrientation) {
+                      await aDrv.setOrientation(mode);
+                    }
+                    await sleep(400);
+                    results.push(`set_orientation(${mode})`);
                   } else if (actType === 'wait') {
-                    const ms = Math.min(10_000, Math.max(100, Number(act.ms ?? 1000)));
+                    const ms = Math.min(60_000, Math.max(100, Number(act.ms ?? 1000)));
                     await sleep(ms);
                     results.push(`wait(${ms}ms)`);
                   } else {
@@ -3347,6 +3657,7 @@ export class AgentOrchestrator {
               stepSummary = 'Gedeelde Android telefoon niet beschikbaar';
               toolOutput = 'FOUT: Gedeelde Android telefoon is niet geconfigureerd.';
             } else {
+              this.android.touchLease?.(agentId);
               const vaultId = String(args.vault_id ?? '');
               const secret = this.vaultStore.getSecretForInjection(vaultId, agentId);
               this.setRunStatus(opts.ctrl, 'running', `Android inloggen met Vault (${secret.title})`);

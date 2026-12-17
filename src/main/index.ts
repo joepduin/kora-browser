@@ -374,6 +374,7 @@ function createWindow(dataDir: string): void {
     sharedAndroidManager?.releaseLease(agentId);
     return sharedAndroidManager?.getStatus();
   });
+  ipcMain.handle(IPC.ANDROID_ENSURE_WIFI, () => sharedAndroidManager?.ensureWifi());
 
   // ---- Vault ----
   ipcMain.handle(IPC.VAULT_STATUS, () => vaultStore.getStatus());

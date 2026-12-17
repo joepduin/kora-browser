@@ -29,6 +29,7 @@ export interface AndroidUiElement {
   packageName: string;
   bounds: AndroidUiBounds;
   clickable: boolean;
+  longClickable?: boolean;
   checked: boolean;
   focused: boolean;
   scrollable: boolean;
@@ -130,6 +131,7 @@ function isNodeInteractive(node: RawXmlNode): boolean {
   const cls = a.class ?? '';
   if (
     isTrue(a.clickable) ||
+    isTrue(a['long-clickable']) ||
     isTrue(a.checkable) ||
     /EditText|AutoCompleteTextView|SeekBar/i.test(cls)
   ) {
@@ -276,7 +278,7 @@ export function parseAndroidUiXml(
 
     const interactive = isNodeInteractive(node);
 
-    if (interactive && inViewport && b && elements.length < 110) {
+    if (interactive && inViewport && b && elements.length < 250) {
       const role = classifyRole(node);
       const rawText = cleanText(a.text);
       const rawDesc = cleanText(a['content-desc']);
@@ -284,7 +286,7 @@ export function parseAndroidUiXml(
       const resId = shortResourceId(a['resource-id']);
 
       const childLabels: string[] = [];
-      collectNonInteractiveDescendantLabels(node, childLabels, 5);
+      collectNonInteractiveDescendantLabels(node, childLabels, 6);
       for (const lbl of childLabels) {
         absorbedByClickable.add(lbl.toLowerCase());
       }
@@ -293,7 +295,7 @@ export function parseAndroidUiXml(
       if (role === 'password' && rawText && /^[•*]+$/.test(rawText)) {
         label = rawDesc || rawHint || resId || 'Wachtwoord';
       }
-      label = cleanText(label).slice(0, 120);
+      label = cleanText(label).slice(0, 200);
 
       const dedupeKey = `${role}|${label.toLowerCase()}|${Math.round(b.cx / 10)}|${Math.round(b.cy / 10)}`;
       if ((label || role === 'input' || role === 'password' || role === 'slider') && !seenElKeys.has(dedupeKey)) {
@@ -309,6 +311,7 @@ export function parseAndroidUiXml(
           packageName: pkg || detectedPackage,
           bounds: b,
           clickable: isTrue(a.clickable),
+          longClickable: isTrue(a['long-clickable']),
           checked: isTrue(a.checked),
           focused: isTrue(a.focused),
           scrollable: isTrue(a.scrollable),
@@ -316,7 +319,7 @@ export function parseAndroidUiXml(
           enabled: a.enabled !== 'false',
         });
       }
-    } else if (!interactive && inViewport && !insideClickableContainer && textBlocks.length < 40) {
+    } else if (!interactive && inViewport && !insideClickableContainer && textBlocks.length < 100) {
       const rawText = cleanText(a.text) || cleanText(a['content-desc']);
       if (
         rawText &&
@@ -324,7 +327,7 @@ export function parseAndroidUiXml(
         !/^[•*·|/_-]+$/.test(rawText) &&
         !absorbedByClickable.has(rawText.toLowerCase())
       ) {
-        const clipped = rawText.slice(0, 180);
+        const clipped = rawText.slice(0, 320);
         const key = clipped.toLowerCase();
         if (!seenTexts.has(key)) {
           seenTexts.add(key);
@@ -348,9 +351,9 @@ export function parseAndroidUiXml(
   const fpSource = [
     finalPackage,
     meta.activityName ?? '',
-    textBlocks.slice(0, 8).join('|'),
+    textBlocks.slice(0, 12).join('|'),
     elements
-      .slice(0, 30)
+      .slice(0, 50)
       .map((e) => `${e.role}:${e.label}:${e.checked ? 1 : 0}`)
       .join('|'),
   ].join('||');
@@ -407,7 +410,7 @@ export function formatAndroidSnapshot(snap: AndroidUiSnapshot): string {
 
   if (snap.textBlocks.length > 0) {
     lines.push('[TEKST OP SCHERM]');
-    for (const txt of snap.textBlocks.slice(0, 30)) {
+    for (const txt of snap.textBlocks.slice(0, 80)) {
       lines.push(`- ${txt}`);
     }
   }
@@ -418,6 +421,8 @@ export function formatAndroidSnapshot(snap: AndroidUiSnapshot): string {
       const flags: string[] = [];
       if (el.checked) flags.push('gekozen');
       if (el.focused) flags.push('focus');
+      if (el.longClickable && !el.clickable) flags.push('long-click');
+      if (el.scrollable) flags.push('scroll');
       const flagStr = flags.length ? ` [${flags.join(', ')}]` : '';
       lines.push(`[${el.id}] ${el.role} "${el.label}" (${el.bounds.cx}, ${el.bounds.cy})${flagStr}`);
     }

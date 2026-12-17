@@ -16,6 +16,8 @@ import {
   Smartphone,
   Square,
   Unlock,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import type {
   AndroidAppInfo,
@@ -235,6 +237,26 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
           <Smartphone size={14} />
           <span className="phone-title">Gedeelde Telefoon</span>
           <span className={`badge-soft ${stateInfo.badgeClass}`}>{stateInfo.text}</span>
+          {status?.running && (
+            <button
+              type="button"
+              className={`badge-soft ${status.wifiConnected === false ? 'red' : 'green'}`}
+              style={{
+                border: 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+              }}
+              disabled={busyAction !== null}
+              onClick={() => void runAction('wifi', () => window.kora.android.ensureWifi())}
+              title="Klik om Wi-Fi, internet en wekstatus direct te controleren en te herstellen"
+            >
+              {status.wifiConnected === false ? <WifiOff size={11} /> : <Wifi size={11} />}
+              <span>
+                {status.wifiConnected === false ? 'Geen Wi-Fi' : status.wifiSsid || 'Wi-Fi'}
+              </span>
+            </button>
+          )}
           {status?.currentPackage && status.running && (
             <span className="phone-pkg-chip" title={status.currentPackage}>
               {status.currentPackage}
