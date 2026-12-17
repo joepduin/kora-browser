@@ -22,6 +22,12 @@ interface Props {
   onUpdateAvailabilityChange: (available: boolean) => void;
 }
 
+function cleanIpcError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const stripped = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '').trim();
+  return stripped || fallback;
+}
+
 export const UpdateModal: React.FC<Props> = ({
   open,
   onClose,
@@ -114,7 +120,7 @@ export const UpdateModal: React.FC<Props> = ({
       setCheckResult(res);
       onUpdateAvailabilityChange(res.state === 'update_ready');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Controleren mislukt.');
+      setErrorMsg(cleanIpcError(err, 'Controleren mislukt.'));
     } finally {
       setChecking(false);
     }
@@ -132,7 +138,7 @@ export const UpdateModal: React.FC<Props> = ({
         setBackupNotice(res.message);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Update installeren mislukt.');
+      setErrorMsg(cleanIpcError(err, 'Update installeren mislukt.'));
     } finally {
       setInstalling(false);
     }
@@ -144,7 +150,7 @@ export const UpdateModal: React.FC<Props> = ({
       const res = await window.kora.updater.createBackup();
       setBackupNotice(`Backup opgeslagen: ${res.backupPath}`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Backup mislukt.');
+      setErrorMsg(cleanIpcError(err, 'Backup mislukt.'));
     }
   };
 

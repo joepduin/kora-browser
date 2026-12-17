@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { app, BrowserWindow, ipcMain, Menu, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, net, safeStorage, shell } from 'electron';
 import { IPC } from '../shared/ipc';
 import type {
   AgentProfile,
@@ -20,7 +20,7 @@ import { DataStore } from './storage/DataStore';
 import { SecretBox } from './storage/SecretBox';
 import { VaultStore } from './storage/VaultStore';
 import {
-  createDataBackup,
+  createDataBackupAsync,
   getBuildInfo,
   GitHubUpdater,
 } from './updater/GitHubUpdater';
@@ -407,6 +407,8 @@ function createWindow(dataDir: string): void {
     execPath: process.execPath,
     portableExePath: process.env.PORTABLE_EXECUTABLE_FILE || undefined,
     appPid: process.pid,
+    fetchFn: (input, init) =>
+      net.fetch(input, init as Parameters<typeof net.fetch>[1]) as unknown as Promise<Response>,
     onProgress: (ev) => sendToRenderer(IPC.EVENT_UPDATE_PROGRESS, ev),
     onOpenInstaller: (installerPath) => shell.openPath(installerPath),
     onRequestQuit: () => {
@@ -433,8 +435,8 @@ function createWindow(dataDir: string): void {
   );
   ipcMain.handle(IPC.UPDATER_CHECK, () => updater.checkForUpdates());
   ipcMain.handle(IPC.UPDATER_INSTALL, () => updater.downloadAndInstallUpdate());
-  ipcMain.handle(IPC.UPDATER_BACKUP, () => ({
-    backupPath: createDataBackup(dataDir, backupsDir),
+  ipcMain.handle(IPC.UPDATER_BACKUP, async () => ({
+    backupPath: await createDataBackupAsync(dataDir, backupsDir),
   }));
   ipcMain.handle(IPC.UPDATER_OPEN_INSTALLER, async () => {
     const p = updater.getLastDownloadedInstallerPath();
