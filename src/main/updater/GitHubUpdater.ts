@@ -184,23 +184,31 @@ export function getBuildInfo(): BuildInfo {
   };
 }
 
-export function createDataBackup(dataDir: string, backupsRoot: string): string {
-  fs.mkdirSync(backupsRoot, { recursive: true });
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const destDir = path.join(backupsRoot, `pre-update-${stamp}`);
-  fs.mkdirSync(destDir, { recursive: true });
+export type UpdaterFetchFn = (url: string, init?: RequestInit) => Promise<Response>;
 
-  if (fs.existsSync(dataDir)) {
-    fs.cpSync(dataDir, destDir, {
-      recursive: true,
-      filter: (src) => {
-        const base = path.basename(src);
-        return base !== 'backups' && !base.endsWith('.lock');
-      },
-    });
+export function shouldIncludeInDataBackup(dataDir: string, src: string): boolean {
+  const rel = path.relative(dataDir, src);
+  if (!rel) return true;
+  const segments = rel.split(/[\\/]+/).filter(Boolean);
+  const top = (segments[0] ?? '').toLowerCase();
+  const base = path.basename(src).toLowerCase();
+  if (
+    top === 'android' ||
+    top === 'backups' ||
+    top === 'tmp' ||
+    top === 'cache' ||
+    base === 'backups' ||
+    base.endsWith('.lock') ||
+    base.endsWith('.img') ||
+    base.endsWith('.qcow2')
+  ) {
+    return false;
   }
+  return true;
+}
 
-  // Keep only the 5 most recent backups
+function pruneOldBackups(backupsRoot: string): void {
+  if (!fs.existsSync(backupsRoot)) return;
   const dirs = fs
     .readdirSync(backupsRoot, { withFileTypes: true })
     .filter((d) => d.isDirectory() && d.name.startsWith('pre-update-'))
@@ -215,7 +223,67 @@ export function createDataBackup(dataDir: string, backupsRoot: string): string {
     fs.rmSync(old.full, { recursive: true, force: true });
   }
 
+  // Reclaim disk space from any legacy backups that accidentally included kora-data/android
+  for (const kept of dirs.slice(0, 5)) {
+    const legacyAndroid = path.join(kept.full, 'android');
+    if (fs.existsSync(legacyAndroid)) {
+      fs.rmSync(legacyAndroid, { recursive: true, force: true });
+    }
+  }
+}
+
+export function createDataBackup(dataDir: string, backupsRoot: string): string {
+  fs.mkdirSync(backupsRoot, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const destDir = path.join(backupsRoot, `pre-update-${stamp}`);
+  fs.mkdirSync(destDir, { recursive: true });
+
+  if (fs.existsSync(dataDir)) {
+    fs.cpSync(dataDir, destDir, {
+      recursive: true,
+      filter: (src) => shouldIncludeInDataBackup(dataDir, src),
+    });
+  }
+
+  pruneOldBackups(backupsRoot);
   return destDir;
+}
+
+export async function createDataBackupAsync(
+  dataDir: string,
+  backupsRoot: string
+): Promise<string> {
+  await fs.promises.mkdir(backupsRoot, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const destDir = path.join(backupsRoot, `pre-update-${stamp}`);
+  await fs.promises.mkdir(destDir, { recursive: true });
+
+  if (fs.existsSync(dataDir)) {
+    await fs.promises.cp(dataDir, destDir, {
+      recursive: true,
+      filter: (src) => shouldIncludeInDataBackup(dataDir, src),
+    });
+  }
+
+  pruneOldBackups(backupsRoot);
+  return destDir;
+}
+
+export function formatFetchError(err: unknown): string {
+  if (!(err instanceof Error)) {
+    return String(err || 'Onbekende netwerkfout bij verbinden met GitHub.');
+  }
+  const withCause = err as Error & {
+    cause?: { code?: string; message?: string };
+    code?: string;
+  };
+  const causeCode = withCause.cause?.code || withCause.code;
+  const causeMsg = withCause.cause?.message;
+  if (/fetch failed/i.test(err.message) || causeCode || causeMsg) {
+    const detail = [causeCode, causeMsg].filter(Boolean).join(': ') || err.message;
+    return `Netwerkfout bij downloaden van GitHub (${detail}). Controleer je internetverbinding/VPN of probeer opnieuw.`;
+  }
+  return err.message;
 }
 
 export interface GitHubUpdaterOptions {
@@ -227,6 +295,7 @@ export interface GitHubUpdaterOptions {
   portableExePath?: string;
   appPid?: number;
   apiBaseUrl?: string;
+  fetchFn?: UpdaterFetchFn;
   onProgress?: (ev: UpdateProgressEvent) => void;
   onOpenInstaller?: (installerPath: string) => Promise<string>;
   onRequestQuit?: () => void;
@@ -241,6 +310,7 @@ export class GitHubUpdater {
   private readonly portableExePath?: string;
   private readonly appPid: number;
   private readonly apiBaseUrl: string;
+  private readonly fetchFn: UpdaterFetchFn;
   private readonly onProgress?: (ev: UpdateProgressEvent) => void;
   private readonly onOpenInstaller?: (installerPath: string) => Promise<string>;
   private readonly onRequestQuit?: () => void;
@@ -255,6 +325,7 @@ export class GitHubUpdater {
     this.portableExePath = opts.portableExePath;
     this.appPid = opts.appPid ?? process.pid;
     this.apiBaseUrl = (opts.apiBaseUrl || 'https://api.github.com').replace(/\/+$/, '');
+    this.fetchFn = opts.fetchFn ?? ((url, init) => globalThis.fetch(url, init));
     this.onProgress = opts.onProgress;
     this.onOpenInstaller = opts.onOpenInstaller;
     this.onRequestQuit = opts.onRequestQuit;
@@ -301,6 +372,38 @@ export class GitHubUpdater {
     this.onProgress?.(ev);
   }
 
+  private async performFetch(
+    url: string,
+    init?: RequestInit,
+    maxAttempts = 3
+  ): Promise<Response> {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const fn: UpdaterFetchFn =
+        attempt === maxAttempts && this.fetchFn !== globalThis.fetch
+          ? (u, i) => globalThis.fetch(u, i)
+          : this.fetchFn;
+      try {
+        const res = await fn(url, init);
+        if (
+          (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) &&
+          attempt < maxAttempts
+        ) {
+          await res.body?.cancel().catch(() => {});
+          await new Promise((r) => setTimeout(r, 500 * attempt));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw new Error(formatFetchError(err));
+      }
+    }
+    throw new Error('Netwerkfout bij downloaden van GitHub.');
+  }
+
   private githubHeaders(token: string, accept = 'application/vnd.github+json'): Record<string, string> {
     const h: Record<string, string> = {
       Accept: accept,
@@ -324,17 +427,18 @@ export class GitHubUpdater {
     token: string
   ): Promise<Response> {
     const assetUrl = `${this.apiBaseUrl}/repos/${owner}/${repo}/releases/assets/${assetId}`;
-    let res = await fetch(assetUrl, {
+    let res = await this.performFetch(assetUrl, {
       headers: this.githubHeaders(token, 'application/octet-stream'),
       redirect: 'manual',
     });
 
     for (let hops = 0; hops < 4 && res.status >= 300 && res.status < 400; hops++) {
       const loc = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
       if (!loc) break;
       const resolved = new URL(loc, assetUrl).toString();
       // Strip Authorization when following signed CDN redirect!
-      res = await fetch(resolved, {
+      res = await this.performFetch(resolved, {
         headers: { 'User-Agent': 'Kora-Desktop-Updater' },
         redirect: 'manual',
       });
@@ -357,7 +461,7 @@ export class GitHubUpdater {
 
     try {
       const commitUrl = `${this.apiBaseUrl}/repos/${cfg.repoOwner}/${cfg.repoName}/commits/${encodeURIComponent(cfg.branch)}`;
-      const commitRes = await fetch(commitUrl, {
+      const commitRes = await this.performFetch(commitUrl, {
         headers: this.githubHeaders(token),
       });
 
@@ -401,7 +505,7 @@ export class GitHubUpdater {
 
       // Check latest release
       const relUrl = `${this.apiBaseUrl}/repos/${cfg.repoOwner}/${cfg.repoName}/releases/latest`;
-      const relRes = await fetch(relUrl, {
+      const relRes = await this.performFetch(relUrl, {
         headers: this.githubHeaders(token),
       });
 
@@ -563,7 +667,7 @@ export class GitHubUpdater {
       percent: 5,
       message: 'Veilige backup maken van chats, agents, info.md en Password Vault…',
     });
-    const backupPath = createDataBackup(this.dataDir, this.backupsDir);
+    const backupPath = await createDataBackupAsync(this.dataDir, this.backupsDir);
 
     this.emitProgress({
       stage: 'downloading',
@@ -571,13 +675,6 @@ export class GitHubUpdater {
       message: `Update downloaden (${check.installerFile || 'installer'})…`,
       backupPath,
     });
-
-    const res = await this.fetchPrivateAssetResponse(
-      cfg.repoOwner,
-      cfg.repoName,
-      check.installerAssetId,
-      token
-    );
 
     const safeFileName = path.basename(check.installerFile || 'Kora-Setup.exe').replace(
       /[^a-zA-Z0-9._-]/g,
@@ -595,51 +692,79 @@ export class GitHubUpdater {
       }
     }
     const installerPath = path.join(downloadsDir, safeFileName);
-    const totalBytes = Number(res.headers.get('content-length')) || check.installerSize || 0;
-    const hash = crypto.createHash('sha256');
-    const writeStream = fs.createWriteStream(installerPath);
+    let actualSha = '';
 
-    try {
-      if (!res.body) {
-        const ab = await res.arrayBuffer();
-        const buf = Buffer.from(ab);
-        hash.update(buf);
-        await new Promise<void>((resolve, reject) => {
-          writeStream.write(buf, (err) => (err ? reject(err) : resolve()));
-        });
-      } else {
-        const reader = res.body.getReader();
-        let received = 0;
-        let lastEmit = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          const chunk = Buffer.from(value);
-          hash.update(chunk);
-          received += chunk.length;
+    for (let dlAttempt = 1; dlAttempt <= 2; dlAttempt++) {
+      const hash = crypto.createHash('sha256');
+      const writeStream = fs.createWriteStream(installerPath);
+      try {
+        const res = await this.fetchPrivateAssetResponse(
+          cfg.repoOwner,
+          cfg.repoName,
+          check.installerAssetId,
+          token
+        );
+        const totalBytes = Number(res.headers.get('content-length')) || check.installerSize || 0;
+
+        if (!res.body) {
+          const ab = await res.arrayBuffer();
+          const buf = Buffer.from(ab);
+          hash.update(buf);
           await new Promise<void>((resolve, reject) => {
-            writeStream.write(chunk, (err) => (err ? reject(err) : resolve()));
+            writeStream.write(buf, (err) => (err ? reject(err) : resolve()));
           });
-          const now = Date.now();
-          if (totalBytes > 0 && now - lastEmit > 150) {
-            lastEmit = now;
-            const pct = Math.min(92, Math.max(10, Math.round(10 + (received / totalBytes) * 82)));
-            this.emitProgress({
-              stage: 'downloading',
-              percent: pct,
-              message: `Downloaden… ${pct}%`,
-              backupPath,
+        } else {
+          const reader = res.body.getReader();
+          let received = 0;
+          let lastEmit = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = Buffer.from(value);
+            hash.update(chunk);
+            received += chunk.length;
+            await new Promise<void>((resolve, reject) => {
+              writeStream.write(chunk, (err) => (err ? reject(err) : resolve()));
             });
+            const now = Date.now();
+            if (totalBytes > 0 && now - lastEmit > 150) {
+              lastEmit = now;
+              const pct = Math.min(92, Math.max(10, Math.round(10 + (received / totalBytes) * 82)));
+              this.emitProgress({
+                stage: 'downloading',
+                percent: pct,
+                message: `Downloaden… ${pct}%`,
+                backupPath,
+              });
+            }
           }
         }
+        await new Promise<void>((resolve, reject) => {
+          writeStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+        });
+        actualSha = hash.digest('hex');
+        break;
+      } catch (err) {
+        writeStream.destroy();
+        if (fs.existsSync(installerPath)) {
+          try {
+            fs.unlinkSync(installerPath);
+          } catch {
+            // ignore unlink error
+          }
+        }
+        if (dlAttempt < 2) {
+          this.emitProgress({
+            stage: 'downloading',
+            percent: 12,
+            message: 'Verbinding onderbroken — download opnieuw proberen…',
+            backupPath,
+          });
+          await new Promise((r) => setTimeout(r, 600));
+          continue;
+        }
+        throw new Error(formatFetchError(err));
       }
-      await new Promise<void>((resolve, reject) => {
-        writeStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
-      });
-    } catch (err) {
-      writeStream.destroy();
-      if (fs.existsSync(installerPath)) fs.unlinkSync(installerPath);
-      throw err;
     }
 
     this.emitProgress({
@@ -650,7 +775,6 @@ export class GitHubUpdater {
       installerPath,
     });
 
-    const actualSha = hash.digest('hex');
     if (
       check.installerSha256 &&
       actualSha.toLowerCase() !== check.installerSha256.toLowerCase()

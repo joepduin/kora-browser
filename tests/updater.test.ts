@@ -10,7 +10,10 @@ import { VaultStore } from '../src/main/storage/VaultStore';
 import {
   buildWindowsUpdateScript,
   createDataBackup,
+  createDataBackupAsync,
+  formatFetchError,
   GitHubUpdater,
+  shouldIncludeInDataBackup,
 } from '../src/main/updater/GitHubUpdater';
 
 const tempDirs: string[] = [];
@@ -367,5 +370,96 @@ describe('GitHubUpdater (Private Repo & Backup)', () => {
     expect(portableScript).toContain('Copy-Item -LiteralPath $downloadedExePath -Destination $targetExePath -Force');
     expect(portableScript).toContain('Start-Process -FilePath $targetExePath');
     expect(portableScript).toContain('Start-Process explorer.exe -ArgumentList');
+  });
+
+  it('excludes kora-data/android, image files, and locks from backups and cleans legacy backup android folders', async () => {
+    const root = makeTempDir();
+    const dataDir = path.join(root, 'kora-data');
+    const backupsDir = path.join(root, 'backups');
+    fs.mkdirSync(path.join(dataDir, 'agents', 'agent-1'), { recursive: true });
+    fs.mkdirSync(path.join(dataDir, 'android', 'avd', 'Kora_Phone.avd'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'vault.json'), '{"ok":true}');
+    fs.writeFileSync(path.join(dataDir, 'agents', 'agent-1', 'info.md'), '# Bram');
+    fs.writeFileSync(
+      path.join(dataDir, 'android', 'avd', 'Kora_Phone.avd', 'userdata-qemu.img'),
+      'HUGE-DISK-IMAGE'
+    );
+    fs.writeFileSync(
+      path.join(dataDir, 'android', 'avd', 'Kora_Phone.avd', 'hardware-qemu.ini.lock'),
+      'lock'
+    );
+
+    // Simulate legacy pre-update backup that previously included a huge android folder
+    const legacyDir = path.join(backupsDir, 'pre-update-2026-01-01T00-00-00-000Z');
+    fs.mkdirSync(path.join(legacyDir, 'android', 'sdk'), { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'android', 'sdk', 'system.img'), 'OLD-ANDROID-IMAGE');
+
+    expect(shouldIncludeInDataBackup(dataDir, path.join(dataDir, 'vault.json'))).toBe(true);
+    expect(shouldIncludeInDataBackup(dataDir, path.join(dataDir, 'android', 'avd', 'x.img'))).toBe(
+      false
+    );
+
+    const syncBackup = createDataBackup(dataDir, backupsDir);
+    expect(fs.existsSync(path.join(syncBackup, 'vault.json'))).toBe(true);
+    expect(fs.existsSync(path.join(syncBackup, 'agents', 'agent-1', 'info.md'))).toBe(true);
+    expect(fs.existsSync(path.join(syncBackup, 'android'))).toBe(false);
+    expect(fs.existsSync(path.join(legacyDir, 'android'))).toBe(false);
+
+    const asyncBackup = await createDataBackupAsync(dataDir, backupsDir);
+    expect(fs.existsSync(path.join(asyncBackup, 'vault.json'))).toBe(true);
+    expect(fs.existsSync(path.join(asyncBackup, 'agents', 'agent-1', 'info.md'))).toBe(true);
+    expect(fs.existsSync(path.join(asyncBackup, 'android'))).toBe(false);
+  });
+
+  it('retries automatically on transient fetch failed errors, strips auth on redirect, and formats network causes clearly', async () => {
+    const root = makeTempDir();
+    const dataDir = path.join(root, 'kora-data');
+    const backupsDir = path.join(root, 'backups');
+    const dataStore = new DataStore(dataDir, new SecretBox(dataDir), false);
+    const pat = 'github_pat_retry_test_777';
+    dataStore.saveUpdaterConfig({ githubToken: pat });
+
+    const installerBytes = Buffer.from('MZ-RETRY-VERIFIED-INSTALLER');
+    const mock = await startMockPrivateGitHub({
+      expectedToken: pat,
+      latestCommitSha: '1234567890abcdef1234567890abcdef12345678',
+      releaseCommitSha: '1234567890abcdef1234567890abcdef12345678',
+      installerBytes,
+    });
+
+    const resetErr = new TypeError('fetch failed') as TypeError & {
+      cause?: { code: string; message: string };
+    };
+    resetErr.cause = { code: 'ECONNRESET', message: 'socket hang up' };
+    expect(formatFetchError(resetErr)).toContain('ECONNRESET');
+    expect(formatFetchError(resetErr)).toContain('socket hang up');
+
+    let assetDownloadCalls = 0;
+    const updater = new GitHubUpdater({
+      dataStore,
+      dataDir,
+      backupsDir,
+      isPackaged: false,
+      execPath: process.execPath,
+      apiBaseUrl: mock.apiBaseUrl,
+      fetchFn: async (url, init) => {
+        if (url.includes('/releases/assets/202')) {
+          assetDownloadCalls++;
+          if (assetDownloadCalls === 1) {
+            throw resetErr;
+          }
+        }
+        return globalThis.fetch(url, init);
+      },
+    });
+
+    const check = await updater.checkForUpdates();
+    expect(check.state).toBe('update_ready');
+
+    const dl = await updater.downloadUpdateToTemp(check);
+    expect(assetDownloadCalls).toBe(2);
+    expect(mock.getCdnSawAuthHeader()).toBe(false);
+    expect(fs.readFileSync(dl.installerPath)).toEqual(installerBytes);
+    fs.unlinkSync(dl.installerPath);
   });
 });
