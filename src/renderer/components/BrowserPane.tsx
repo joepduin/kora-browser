@@ -9,12 +9,15 @@ import {
   Play,
   Plus,
   RotateCw,
+  ShieldCheck,
   UserCog,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   AgentBrainData,
   AgentProfile,
+  AgentSpeedMode,
   AgentStatus,
   BrowserBounds,
   LearnedLessonCategory,
@@ -53,6 +56,21 @@ interface BrowserPaneProps {
   onAddLesson: (input: { domain: string; category: LearnedLessonCategory; lesson: string }) => Promise<void>;
   onDeleteLesson: (lessonId: string) => Promise<void>;
 }
+
+const SPEED_BADGE: Record<AgentSpeedMode, { label: string; title: string }> = {
+  balanced: {
+    label: 'Anti-speeder',
+    title: 'Klik om tempo te wisselen (Anti-speeder → Snel → Natuurlijk)',
+  },
+  fast: {
+    label: 'Snel',
+    title: 'Klik om tempo te wisselen (Snel → Natuurlijk → Anti-speeder)',
+  },
+  natural: {
+    label: 'Natuurlijk',
+    title: 'Klik om tempo te wisselen (Natuurlijk → Anti-speeder → Snel)',
+  },
+};
 
 export const BrowserPane: React.FC<BrowserPaneProps> = ({
   widthPx,
@@ -115,6 +133,8 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
     };
   }, [rightTab, widthPx, profile.id, onViewportBoundsChange]);
 
+  const speedInfo = SPEED_BADGE[profile.speedMode] ?? SPEED_BADGE.balanced;
+
   return (
     <aside className="right-pane" style={{ width: widthPx }}>
       <div className="right-pane-header">
@@ -141,12 +161,7 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
             onClick={() => onChangeRightTab('brain')}
           >
             <Brain size={13} />
-            <span>Brein</span>
-            {brain.lessons.length > 0 && (
-              <span className="pill-badge tabular-nums" style={{ marginLeft: 2 }}>
-                {brain.lessons.length}
-              </span>
-            )}
+            <span>Brein ({brain.lessons.length})</span>
           </button>
         </div>
 
@@ -154,79 +169,89 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
           <button
             type="button"
             className="header-chip"
+            title={speedInfo.title}
             onClick={onToggleSpeed}
-            title="Schakel tussen Snel en Natuurlijk tempo"
           >
-            <Gauge size={13} />
-            <span>{profile.speedMode === 'fast' ? 'Snel' : 'Natuurlijk'}</span>
+            {profile.speedMode === 'fast' ? (
+              <Zap size={12} />
+            ) : profile.speedMode === 'natural' ? (
+              <Gauge size={12} />
+            ) : (
+              <ShieldCheck size={12} />
+            )}
+            <span>{speedInfo.label}</span>
           </button>
 
-          {agentStatus === 'running' && (
+          {agentStatus === 'running' ? (
             <button
               type="button"
-              className="header-chip active"
+              className="header-chip"
+              title="Pauzeer AI en bedien browser zelf"
               onClick={onPauseAgent}
-              title="Pauzeer agent en neem browser over"
             >
               <Pause size={12} />
               <span>Overnemen</span>
             </button>
-          )}
-          {(agentStatus === 'paused' || agentStatus === 'waiting_for_user') && (
+          ) : agentStatus === 'paused' || agentStatus === 'waiting_for_user' ? (
             <button
               type="button"
               className="btn-primary"
-              style={{ height: 28, fontSize: 12, padding: '0 10px' }}
+              style={{ height: 28, padding: '0 10px', fontSize: 12 }}
               onClick={onResumeAgent}
             >
               <Play size={12} />
               <span>Hervat</span>
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 
       {rightTab === 'browser' ? (
         <>
-          <div className="browser-tabstrip">
+          <div className="browser-tab-strip">
             {tabs.map((tab) => (
               <div
                 key={tab.id}
-                role="tab"
-                tabIndex={0}
-                className={`browser-tab ${tab.id === activeTab?.id ? 'active' : ''}`}
+                className={`browser-tab-pill ${tab.id === activeTab?.id ? 'active' : ''}`}
                 onClick={() => onSwitchTab(tab.id)}
               >
                 <span className="browser-tab-title">
-                  {tab.loading ? 'Laden… ' : ''}
-                  {tab.title || 'Nieuw tabblad'}
+                  {tab.loading ? 'Laden…' : tab.title || 'Nieuw tabblad'}
                 </span>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  style={{ width: 18, height: 18 }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onCloseTab(tab.id);
-                  }}
-                  title="Tabblad sluiten"
-                >
-                  <X size={11} />
-                </button>
+                {tabs.length > 1 && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 16, height: 16 }}
+                    title="Tab sluiten"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCloseTab(tab.id);
+                    }}
+                  >
+                    <X size={10} />
+                  </button>
+                )}
               </div>
             ))}
             <button
               type="button"
               className="icon-btn"
-              style={{ width: 26, height: 26 }}
+              style={{ width: 24, height: 24 }}
+              title="Nieuw tabblad"
               onClick={onOpenTab}
-              title="Nieuw tabblad openen"
             >
-              <Plus size={14} />
+              <Plus size={13} />
             </button>
           </div>
 
-          <div className="browser-navbar">
+          <form
+            className="browser-navbar"
+            onSubmit={(e) => {
+              e.preventDefault();
+              onNavigate(urlInput);
+            }}
+          >
             <button
               type="button"
               className="icon-btn"
@@ -251,30 +276,29 @@ export const BrowserPane: React.FC<BrowserPaneProps> = ({
               onClick={onReload}
               title="Vernieuwen"
             >
-              <RotateCw size={13} />
+              <RotateCw size={14} />
             </button>
+            <input
+              className="url-input"
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              placeholder="Typ een URL (bijv. https://…)"
+            />
+          </form>
 
-            <form
-              style={{ flex: 1, display: 'flex' }}
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (urlInput.trim()) onNavigate(urlInput.trim());
-              }}
-            >
-              <input
-                className="url-input"
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="Typ een URL (bijv. https://...) en druk Enter"
-              />
-            </form>
+          <div className="browser-viewport-host" ref={hostRef}>
+            {(!activeTab || activeTab.url === 'about:blank') && (
+              <div className="browser-placeholder">
+                <Globe size={28} />
+                <strong style={{ color: 'var(--text-primary)', fontSize: 14 }}>
+                  Geïsoleerde sessie · {profile.name}
+                </strong>
+                <span style={{ fontSize: 12.5, maxWidth: 320 }}>
+                  Typ hierboven een URL of geef de agent een opdracht in de chat om een survey te starten.
+                </span>
+              </div>
+            )}
           </div>
-
-          <div
-            id="browser-viewport-host"
-            ref={hostRef}
-            className="browser-viewport-host"
-          />
         </>
       ) : rightTab === 'profile' ? (
         <AgentProfileEditor

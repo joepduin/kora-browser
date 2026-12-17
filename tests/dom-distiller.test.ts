@@ -306,4 +306,69 @@ describe('DomDistiller', () => {
     expect(formatted).toContain('progress 75%');
     expect(formatted).toContain('[10001] div[role=slider] "Tevredenheid" val="6" range=0..10');
   });
+
+  it('reports below-fold counts, (lager) markers, [OPENSTAAND] items, and strips cluttered nav/footer links cleanly', () => {
+    const cluttered = makeSnapshot({
+      viewport: {
+        width: 1280,
+        height: 800,
+        clientHeight: 800,
+        scrollY: 0,
+        scrollHeight: 1650,
+        remainingBelowPx: 850,
+        remainingAbovePx: 0,
+      },
+      belowFoldInteractiveCount: 2,
+      hasVisualChoices: true,
+      unansweredMatrixRows: ['Klantenservice'],
+      unansweredGroups: ['frequency'],
+      unansweredRequiredFields: ['Opmerkingen'],
+      elements: [
+        { id: 1, tag: 'a', label: 'Home', region: 'nav', rect: { x: 10, y: 10, w: 60, h: 20 }, viewportPos: 'visible' },
+        { id: 2, tag: 'a', label: 'Over ons', region: 'nav', rect: { x: 80, y: 10, w: 70, h: 20 }, viewportPos: 'visible' },
+        { id: 3, tag: 'a', label: 'Privacy', region: 'footer', rect: { x: 10, y: 1600, w: 60, h: 20 }, viewportPos: 'below' },
+        { id: 4, tag: 'a', label: 'Voorwaarden', region: 'footer', rect: { x: 80, y: 1600, w: 90, h: 20 }, viewportPos: 'below' },
+        { id: 5, tag: 'input', type: 'radio', groupName: 'frequency', label: 'Dagelijks', rect: { x: 40, y: 260, w: 16, h: 16 }, viewportPos: 'visible' },
+        { id: 6, tag: 'textarea', label: 'Opmerkingen', required: true, rect: { x: 40, y: 1120, w: 300, h: 80 }, viewportPos: 'below' },
+        { id: 7, tag: 'button', label: 'Volgende', region: 'footer', rect: { x: 40, y: 1260, w: 120, h: 36 }, viewportPos: 'below' },
+      ],
+    });
+
+    const compactText = formatDomSnapshot(cluttered, 'compact');
+    expect(compactText).toContain('850px onder de vouw, 2 elementen lager');
+    expect(compactText).toContain('[OPENSTAAND]');
+    expect(compactText).toContain('Matrix-rijen: Klantenservice');
+    expect(compactText).toContain('Keuzevragen: frequency');
+    expect(compactText).toContain('Verplichte velden: Opmerkingen');
+    expect(compactText).toContain('[6] textarea "Opmerkingen" (lager)');
+    expect(compactText).toContain('[7] button "Volgende"');
+    expect(compactText).not.toContain('"Home" (nav)');
+    expect(compactText).not.toContain('"Privacy" (footer)');
+
+    const fullText = formatDomSnapshot(cluttered, 'full_text');
+    expect(fullText).toContain('[1] a "Home" (nav)');
+  });
+
+  it('tracks scroll deltas and promotes elements transitioning from below-fold to visible in computeSnapshotDiff', () => {
+    const before = makeSnapshot({
+      viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 1600, remainingBelowPx: 800 },
+      elements: [
+        { id: 1, tag: 'input', type: 'radio', label: 'Optie A', checked: false, rect: { x: 50, y: 300, w: 16, h: 16 }, viewportPos: 'visible' },
+        { id: 2, tag: 'button', label: 'Verstuur', rect: { x: 50, y: 1200, w: 120, h: 36 }, viewportPos: 'below' },
+      ],
+    });
+
+    const after = makeSnapshot({
+      viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 500, scrollHeight: 1600, remainingBelowPx: 300 },
+      elements: [
+        { id: 1, tag: 'input', type: 'radio', label: 'Optie A', checked: false, rect: { x: 50, y: -200, w: 16, h: 16 }, viewportPos: 'above' },
+        { id: 2, tag: 'button', label: 'Verstuur', rect: { x: 50, y: 700, w: 120, h: 36 }, viewportPos: 'visible' },
+      ],
+    });
+
+    const diff = computeSnapshotDiff(before, after);
+    expect(diff.isDiff).toBe(true);
+    expect(diff.text).toContain('300px onder de vouw');
+    expect(diff.text).toContain('[2] button "Verstuur"');
+  });
 });

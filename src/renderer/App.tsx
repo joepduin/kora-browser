@@ -177,6 +177,7 @@ export default function App() {
           : settings.theme;
       document.documentElement.setAttribute('data-theme', resolved);
       document.documentElement.setAttribute('data-theme-mode', settings.theme);
+      void window.kora.window?.setTitleBarTheme(resolved).catch(() => undefined);
     };
     applyTheme();
     if (settings.theme === 'auto' && mql) {
@@ -428,6 +429,21 @@ export default function App() {
               .setMode(activeChat.agentId, activeChat.id, mode)
               .then(setActiveChat);
           }}
+          onChangeSpeedMode={
+            activeAgent
+              ? (speedMode) => {
+                  void window.kora.agents
+                    .updateProfile(activeAgent.profile.id, { speedMode })
+                    .then((updated) => {
+                      setAgents((prev) =>
+                        prev.map((a) =>
+                          a.profile.id === updated.id ? { ...a, profile: updated } : a
+                        )
+                      );
+                    });
+                }
+              : undefined
+          }
           onSendMessage={async (content, providerIdOverride, modelOverride) => {
             if (!activeChat) return;
             // Optimistically ensure local messages load cleanly after send
@@ -517,7 +533,9 @@ export default function App() {
               onGoForward={() => void window.kora.browser.goForward(activeAgent.profile.id)}
               onReload={() => void window.kora.browser.reload(activeAgent.profile.id)}
               onToggleSpeed={() => {
-                const nextMode = activeAgent.profile.speedMode === 'fast' ? 'natural' : 'fast';
+                const cur = activeAgent.profile.speedMode;
+                const nextMode =
+                  cur === 'balanced' ? 'fast' : cur === 'fast' ? 'natural' : 'balanced';
                 void window.kora.agents
                   .updateProfile(activeAgent.profile.id, { speedMode: nextMode })
                   .then((updated) => {

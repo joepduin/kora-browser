@@ -5,10 +5,20 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AgentOrchestrator,
+  computeAntiSpeederDelayMs,
+  detectLocalFastPathAction,
+  findUnaddressedPageWork,
+  getSurveyPathKey,
+  shouldEnableDeepSeekThinking,
   type BrowserBackend,
   type CdpDriverLike,
 } from '../src/main/agent/AgentOrchestrator';
 import type { DomSnapshot } from '../src/main/browser/DomDistiller';
+import {
+  isDeepSeekEndpoint,
+  modelSupportsVision,
+  resolveEffectiveModelForRequest,
+} from '../src/main/llm/OpenAIClient';
 import { DataStore } from '../src/main/storage/DataStore';
 import { SecretBox } from '../src/main/storage/SecretBox';
 import { VaultStore } from '../src/main/storage/VaultStore';
@@ -1815,5 +1825,845 @@ describe('AgentOrchestrator', () => {
     expect(brain.lessons.some((l) => l.domain === 'survey-popup.local' && l.category === 'auto_advance')).toBe(true);
     expect(brainUpdateCount.length).toBeGreaterThanOrEqual(3);
     expect(doneEvents[0]).toBe('Popup survey compleet afgerond en opgeslagen.');
+  });
+
+  it('validates exported survey intelligence and DeepSeek protocol helpers', () => {
+    expect(getSurveyPathKey('https://www.panel.nl/surveys/12345/run/550e8400-e29b-41d4-a716-446655440000')).toBe(
+      'panel.nl/surveys/run'
+    );
+
+    const cookieSnap: DomSnapshot = {
+      url: 'https://panel.nl/welcome',
+      title: 'Welkom',
+      viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 800 },
+      headings: ['Cookies'],
+      alerts: [],
+      textBlocks: ['Wij gebruiken cookies om uw ervaring te verbeteren.'],
+      matrixGroups: [],
+      elements: [
+        { id: 1, tag: 'button', region: 'dialog', label: 'Alles accepteren', rect: { x: 100, y: 100, w: 120, h: 36 } },
+        { id: 2, tag: 'button', region: 'dialog', label: 'Instellingen', rect: { x: 240, y: 100, w: 100, h: 36 } },
+      ],
+      hasLoginForm: false,
+      blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+      fingerprint: 'cookie-1',
+      capturedAt: Date.now(),
+    };
+    expect(detectLocalFastPathAction(cookieSnap)).toEqual({
+      action: 'click',
+      elementId: 1,
+      reason: 'Cookie-/consentbanner geaccepteerd ("Alles accepteren")',
+    });
+
+    const matrixSnap: DomSnapshot = {
+      url: 'https://panel.nl/q2',
+      title: 'Vraag 2',
+      viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 1600, remainingBelowPx: 800 },
+      headings: ['Matrix'],
+      alerts: [],
+      textBlocks: ['Vul alles in.'],
+      belowFoldInteractiveCount: 1,
+      unansweredMatrixRows: ['Bezorging', 'Service'],
+      matrixGroups: [
+        {
+          title: 'Beoordeling',
+          columns: ['1', '2'],
+          rows: [
+            { label: 'Bezorging', optionIds: [10, 11] },
+            { label: 'Service', optionIds: [12, 13] },
+          ],
+        },
+      ],
+      elements: [
+        { id: 10, tag: 'input', type: 'radio', inMatrix: true, label: '1', rect: { x: 10, y: 10, w: 16, h: 16 }, viewportPos: 'visible' },
+        { id: 11, tag: 'input', type: 'radio', inMatrix: true, label: '2', rect: { x: 40, y: 10, w: 16, h: 16 }, viewportPos: 'visible' },
+        { id: 12, tag: 'input', type: 'radio', inMatrix: true, label: '1', rect: { x: 10, y: 50, w: 16, h: 16 }, viewportPos: 'visible' },
+        { id: 13, tag: 'input', type: 'radio', inMatrix: true, label: '2', rect: { x: 40, y: 50, w: 16, h: 16 }, viewportPos: 'visible' },
+        { id: 20, tag: 'textarea', label: 'Extra', rect: { x: 10, y: 1100, w: 200, h: 60 }, viewportPos: 'below' },
+        { id: 30, tag: 'button', label: 'Volgende', rect: { x: 10, y: 1200, w: 100, h: 34 }, viewportPos: 'below' },
+      ],
+      hasLoginForm: false,
+      blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+      fingerprint: 'm-1',
+      capturedAt: Date.now(),
+    };
+    const missingOneRow = findUnaddressedPageWork(
+      matrixSnap,
+      [
+        { type: 'click', elementId: 10 },
+        { type: 'click', elementId: 30 },
+      ],
+      1
+    );
+    expect(missingOneRow?.reason).toContain('Service');
+
+    expect(shouldEnableDeepSeekThinking(cookieSnap, { stuckCount: 0 })).toBe(false);
+    expect(
+      shouldEnableDeepSeekThinking(
+        { ...cookieSnap, textBlocks: ['Controle vraag: selecteer het woord dat niet in het rijtje past.'] },
+        { stuckCount: 0 }
+      )
+    ).toBe(true);
+    expect(computeAntiSpeederDelayMs(matrixSnap, 'fast', 100)).toBe(0);
+    expect(computeAntiSpeederDelayMs(matrixSnap, 'balanced', 100)).toBeGreaterThan(500);
+    expect(computeAntiSpeederDelayMs(matrixSnap, 'natural', 100)).toBeGreaterThan(
+      computeAntiSpeederDelayMs(matrixSnap, 'balanced', 100)
+    );
+
+    expect(isDeepSeekEndpoint('https://api.deepseek.com/v1', 'deepseek-flash')).toBe(true);
+    expect(isDeepSeekEndpoint('https://openrouter.ai/api/v1', 'deepseek/deepseek-r1')).toBe(false);
+    expect(isDeepSeekEndpoint('http://localhost:11434/v1', 'deepseek-r1:8b')).toBe(false);
+    expect(modelSupportsVision('https://api.deepseek.com/v1', 'deepseek-flash')).toBe(true);
+    expect(modelSupportsVision('https://api.deepseek.com/v1', 'deepseek-v4-pro')).toBe(false);
+    expect(resolveEffectiveModelForRequest('https://api.deepseek.com/v1', 'deepseek-v4-pro', true)).toEqual({
+      model: 'deepseek-flash',
+      allowImages: true,
+      reroutedForVision: true,
+    });
+  });
+
+  it('supports DeepSeek V4.1 Flash thinking toggle, reasoning_content history, and auto-vision rerouting from deepseek-v4-pro', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    let step = 0;
+    const driver: CdpDriverLike = {
+      async captureSnapshot(): Promise<DomSnapshot> {
+        if (step === 0) {
+          return {
+            url: 'https://survey.local/q1',
+            title: 'Vraag 1',
+            viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 800 },
+            headings: ['Favoriete drankje?'],
+            alerts: [],
+            textBlocks: ['Kies een optie.'],
+            matrixGroups: [],
+            elements: [
+              { id: 1, tag: 'input', type: 'radio', label: 'Koffie', rect: { x: 40, y: 120, w: 16, h: 16 } },
+              { id: 2, tag: 'button', label: 'Volgende', rect: { x: 40, y: 200, w: 100, h: 32 } },
+            ],
+            hasLoginForm: false,
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            fingerprint: 'ds-q1',
+            capturedAt: Date.now(),
+          };
+        }
+        if (step === 1) {
+          return {
+            url: 'https://survey.local/q2-trap',
+            title: 'Controle',
+            viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 800 },
+            headings: ['Aandachtsvraag'],
+            alerts: [],
+            textBlocks: ['Controle: klik op het plaatje van de fiets.'],
+            hasVisualChoices: true,
+            matrixGroups: [],
+            elements: [
+              { id: 10, tag: 'div', role: 'button', hasMedia: true, label: 'Kaart A', rect: { x: 40, y: 160, w: 120, h: 120 } },
+              { id: 11, tag: 'button', label: 'Volgende', rect: { x: 40, y: 340, w: 100, h: 32 } },
+            ],
+            hasLoginForm: false,
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            fingerprint: 'ds-q2',
+            capturedAt: Date.now(),
+          };
+        }
+        return {
+          url: 'https://survey.local/done',
+          title: 'Bedankt',
+          viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 800 },
+          headings: ['Bedankt voor uw deelname!'],
+          alerts: [],
+          textBlocks: ['De enquête is afgerond.'],
+          matrixGroups: [],
+          elements: [],
+          hasLoginForm: false,
+          blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+          fingerprint: 'ds-done',
+          capturedAt: Date.now(),
+        };
+      },
+      async clickElement(id) {
+        if (id === 2 || id === 11) step++;
+      },
+      async typeElement() {},
+      async selectOption(_id, opt) {
+        return opt;
+      },
+      async setChecked() {},
+      async setSliderValue() {},
+      async dragAndDrop() {},
+      async hoverElement() {},
+      async pressKey() {},
+      async scroll() {},
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async captureScreenshot() {
+        return Buffer.from('tilejpeg').toString('base64');
+      },
+      async captureFullPageTiledScreenshots() {
+        return {
+          tiles: [Buffer.from('tilejpeg-1').toString('base64')],
+          totalScrollHeight: 800,
+          viewportHeight: 800,
+          tilePositions: [0],
+        };
+      },
+      async hideCursorOverlay() {},
+    };
+
+    const backend: BrowserBackend = {
+      ensureSession() {},
+      getCurrentUrl: () => (step === 0 ? 'https://survey.local/q1' : step === 1 ? 'https://survey.local/q2-trap' : 'https://survey.local/done'),
+      listTabs: () => [{ id: 'tab-1', title: 'DS Survey', url: 'https://survey.local', loading: false, canGoBack: false, canGoForward: false }],
+      openTab: async () => ({ tabs: [], activeTabId: 'tab-1' }),
+      switchTab: () => ({ tabs: [], activeTabId: 'tab-1' }),
+      closeTab: () => ({ tabs: [], activeTabId: 'tab-1' }),
+      navigate: async (_a, u) => u,
+      waitForLoad: async () => {},
+      hideAllCursors: async () => {},
+      getCdpDriver: () => driver,
+    };
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 300, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 0 } },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'ds_0',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        actions: [
+                          { type: 'click', element_id: 1 },
+                          { type: 'click', element_id: 2 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 400, completion_tokens: 25, prompt_tokens_details: { cached_tokens: 250 } },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                reasoning_content: 'Visuele controle-instructie gecontroleerd: Kaart A toont een fiets.',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'ds_1',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        actions: [
+                          { type: 'click', element_id: 10 },
+                          { type: 'click', element_id: 11 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 350, completion_tokens: 15, prompt_tokens_details: { cached_tokens: 300 } },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'ds_2',
+                  type: 'function',
+                  function: {
+                    name: 'finish_task',
+                    arguments: JSON.stringify({ summary: 'DeepSeek run afgerond.' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'DeepSeek Test',
+      preset: 'deepseek',
+      baseUrl: url,
+      apiKey: 'sk-ds-test',
+      models: ['deepseek-v4-pro', 'deepseek-flash'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'deepseek-v4-pro' });
+
+    const created = dataStore.createAgent({
+      name: 'DS Test Agent',
+      role: 'Respondent',
+      speedMode: 'fast',
+      providerId: prov.id,
+      workerModel: 'deepseek-v4-pro',
+      dualModelEnabled: false,
+    });
+    const chats = dataStore.listChats(created.profile.id);
+
+    const orch = new AgentOrchestrator(dataStore, vaultStore, backend, {
+      onChatStream: () => {},
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orch.sendMessage({
+      agentId: created.profile.id,
+      chatId: chats[0].id,
+      content: 'Maak de survey af.',
+      mode: 'browser',
+    });
+
+    // Turn 0: normal question -> deepseek-v4-pro with thinking disabled + temperature kept
+    expect(capturedPayloads[0].model).toBe('deepseek-v4-pro');
+    expect(capturedPayloads[0].thinking).toEqual({ type: 'disabled' });
+    expect(capturedPayloads[0].temperature).toBeDefined();
+
+    // Turn 1: hasVisualChoices triggers SoM screenshot -> auto-reroutes to deepseek-flash + thinking enabled (no temperature)
+    expect(capturedPayloads[1].model).toBe('deepseek-flash');
+    expect(capturedPayloads[1].thinking).toEqual({ type: 'enabled' });
+    expect(capturedPayloads[1].temperature).toBeUndefined();
+
+    // Turn 2: preserves reasoning_content from Turn 1 in message history
+    const turn2Msgs = capturedPayloads[2].messages as Array<{ role: string; reasoning_content?: string }>;
+    expect(
+      turn2Msgs.some(
+        (m) =>
+          m.role === 'assistant' &&
+          m.reasoning_content === 'Visuele controle-instructie gecontroleerd: Kaart A toont een fiets.'
+      )
+    ).toBe(true);
+  });
+
+  it('eliminates double-DOM on intra-page updates and preserves byte-identical append-only epoch prefix', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const checked = new Set<number>();
+    let completed = false;
+    const driver: CdpDriverLike = {
+      async captureSnapshot(): Promise<DomSnapshot> {
+        if (completed) {
+          return {
+            url: 'https://survey.local/complete',
+            title: 'Klaar',
+            viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 800 },
+            headings: ['Bedankt!'],
+            alerts: [],
+            textBlocks: ['Survey afgerond.'],
+            matrixGroups: [],
+            elements: [],
+            hasLoginForm: false,
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            fingerprint: 'done',
+            capturedAt: Date.now(),
+          };
+        }
+        return {
+          url: 'https://survey.local/multi',
+          title: 'Voorkeuren',
+          viewport: { width: 1280, height: 800, scrollY: 0, scrollHeight: 800 },
+          headings: ['Welke merken koopt u?'],
+          alerts: [],
+          textBlocks: ['Kies 2 opties.'],
+          matrixGroups: [],
+          elements: [1, 2, 3, 4, 5, 6, 7].map((id) => ({
+            id,
+            tag: id === 7 ? 'button' : 'input',
+            type: id === 7 ? undefined : 'checkbox',
+            label: id === 7 ? 'Volgende' : `Merk ${id}`,
+            checked: id !== 7 ? checked.has(id) : undefined,
+            rect: { x: 40, y: 80 + id * 35, w: 120, h: 24 },
+          })),
+          hasLoginForm: false,
+          blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+          fingerprint: `multi-${Array.from(checked).sort().join(',')}`,
+          capturedAt: Date.now(),
+        };
+      },
+      async clickElement(id) {
+        if (id === 7) completed = true;
+      },
+      async setChecked(id, desired) {
+        if (desired) checked.add(id);
+      },
+      async typeElement() {},
+      async selectOption(_id, opt) {
+        return opt;
+      },
+      async setSliderValue() {},
+      async dragAndDrop() {},
+      async hoverElement() {},
+      async pressKey() {},
+      async scroll() {},
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async captureScreenshot() {
+        return Buffer.from('x').toString('base64');
+      },
+      async hideCursorOverlay() {},
+    };
+
+    const backend: BrowserBackend = {
+      ensureSession() {},
+      getCurrentUrl: () => (completed ? 'https://survey.local/complete' : 'https://survey.local/multi'),
+      listTabs: () => [{ id: 'tab-1', title: 'Multi', url: 'https://survey.local/multi', loading: false, canGoBack: false, canGoForward: false }],
+      openTab: async () => ({ tabs: [], activeTabId: 'tab-1' }),
+      switchTab: () => ({ tabs: [], activeTabId: 'tab-1' }),
+      closeTab: () => ({ tabs: [], activeTabId: 'tab-1' }),
+      navigate: async (_a, u) => u,
+      waitForLoad: async () => {},
+      hideAllCursors: async () => {},
+      getCdpDriver: () => driver,
+    };
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  { id: 'ep_0', type: 'function', function: { name: 'batch_actions', arguments: JSON.stringify({ actions: [{ type: 'check', element_id: 1, checked: true }] }) } },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 260, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  { id: 'ep_1', type: 'function', function: { name: 'batch_actions', arguments: JSON.stringify({ actions: [{ type: 'check', element_id: 2, checked: true }] }) } },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 2) {
+        return {
+          model,
+          usage: { prompt_tokens: 310, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  { id: 'ep_2', type: 'function', function: { name: 'batch_actions', arguments: JSON.stringify({ actions: [{ type: 'click', element_id: 7 }] }) } },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 350, completion_tokens: 15 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                { id: 'ep_3', type: 'function', function: { name: 'finish_task', arguments: JSON.stringify({ summary: 'Klaar.' }) } },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+    const created = dataStore.createAgent({ name: 'Epoch Test', role: 'Tester', speedMode: 'fast' });
+    const chats = dataStore.listChats(created.profile.id);
+
+    const orch = new AgentOrchestrator(dataStore, vaultStore, backend, {
+      onChatStream: () => {},
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orch.sendMessage({
+      agentId: created.profile.id,
+      chatId: chats[0].id,
+      content: 'Vul in.',
+      mode: 'browser',
+    });
+
+    const msgs0 = capturedPayloads[0].messages as Array<{ role: string; content: string }>;
+    const msgs1 = capturedPayloads[1].messages as Array<{ role: string; content: string }>;
+    const msgs2 = capturedPayloads[2].messages as Array<{ role: string; content: string }>;
+
+    // Byte-identical prefix preservation across turns inside an epoch
+    expect(msgs1.slice(0, msgs0.length)).toEqual(msgs0);
+    expect(msgs2.slice(0, msgs1.length)).toEqual(msgs1);
+
+    // Double-DOM eliminated: Turn 1 live user message uses compact [PAGE DIFF] ONLY (no duplicate [PAGE])
+    const turn1Live = msgs1[msgs1.length - 1].content;
+    expect(turn1Live).toContain('[PAGE DIFF]');
+    expect(turn1Live).not.toContain('[PAGE] Voorkeuren');
+  });
+
+  it('executes 0-token local fast-path, blocks incomplete Volgende via completeness guard, and uses waitForPageTransition', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    let stage: 'cookie' | 'form' | 'auto_q' | 'done' = 'cookie';
+    let scrolledForm = false;
+    const scrollLogs: string[] = [];
+    const waitTransitionCalls: number[] = [];
+    const clickedIds: number[] = [];
+    const typedValues: string[] = [];
+    const streamedSteps: Array<{ toolName: string; localFastPath?: boolean; tokensUsed?: number }> = [];
+
+    const driver: CdpDriverLike = {
+      async captureSnapshot(): Promise<DomSnapshot> {
+        if (stage === 'cookie') {
+          return {
+            url: 'https://panel.local/intro',
+            title: 'Cookies',
+            viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 800 },
+            headings: ['Cookievoorkeuren'],
+            alerts: [],
+            textBlocks: ['Accepteer cookies om door te gaan.'],
+            matrixGroups: [],
+            elements: [
+              { id: 1, tag: 'button', region: 'dialog', label: 'Alles accepteren', rect: { x: 100, y: 100, w: 120, h: 36 } },
+            ],
+            hasLoginForm: false,
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            fingerprint: 'fp-cookie',
+            capturedAt: Date.now(),
+          };
+        }
+        if (stage === 'form') {
+          return {
+            url: 'https://panel.local/survey-form',
+            title: 'Lange Vragenlijst',
+            viewport: {
+              width: 1280,
+              height: 800,
+              clientHeight: 800,
+              scrollY: scrolledForm ? 500 : 0,
+              scrollHeight: 1400,
+              remainingBelowPx: scrolledForm ? 100 : 600,
+            },
+            belowFoldInteractiveCount: scrolledForm ? 0 : 1,
+            headings: ['Beoordeling'],
+            alerts: [],
+            textBlocks: ['Kies en geef toelichting onderaan.'],
+            matrixGroups: [],
+            elements: [
+              { id: 10, tag: 'input', type: 'radio', label: 'Goed', rect: { x: 40, y: 180, w: 16, h: 16 }, viewportPos: scrolledForm ? 'above' : 'visible' },
+              { id: 11, tag: 'textarea', required: true, label: 'Toelichting', rect: { x: 40, y: 1000, w: 300, h: 80 }, viewportPos: scrolledForm ? 'visible' : 'below' },
+              { id: 12, tag: 'button', label: 'Volgende', rect: { x: 40, y: 1120, w: 110, h: 34 }, viewportPos: scrolledForm ? 'visible' : 'below' },
+            ],
+            hasLoginForm: false,
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            fingerprint: scrolledForm ? 'fp-form-scrolled' : 'fp-form-top',
+            capturedAt: Date.now(),
+          };
+        }
+        if (stage === 'auto_q') {
+          return {
+            url: 'https://panel.local/auto-next',
+            title: 'Snelle Vraag',
+            viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 800 },
+            headings: ['Tevreden?'],
+            alerts: [],
+            textBlocks: ['Klik één antwoord.'],
+            matrixGroups: [],
+            elements: [
+              { id: 20, tag: 'input', type: 'radio', label: 'Zeer tevreden', rect: { x: 40, y: 160, w: 16, h: 16 } },
+              { id: 21, tag: 'button', label: 'Volgende', rect: { x: 40, y: 240, w: 100, h: 32 } },
+            ],
+            hasLoginForm: false,
+            blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+            fingerprint: 'fp-auto',
+            capturedAt: Date.now(),
+          };
+        }
+        return {
+          url: 'https://panel.local/bedankt',
+          title: 'Bedankt',
+          viewport: { width: 1280, height: 800, clientHeight: 800, scrollY: 0, scrollHeight: 800 },
+          headings: ['Bedankt voor uw deelname!'],
+          alerts: [],
+          textBlocks: ['Afgerond.'],
+          matrixGroups: [],
+          elements: [],
+          hasLoginForm: false,
+          blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+          fingerprint: 'fp-done',
+          capturedAt: Date.now(),
+        };
+      },
+      async clickElement(id) {
+        clickedIds.push(id);
+        if (stage === 'cookie' && id === 1) stage = 'form';
+        else if (stage === 'form' && id === 12) stage = 'auto_q';
+        else if (stage === 'auto_q' && id === 20) stage = 'done';
+      },
+      async typeElement(_id, text) {
+        typedValues.push(text);
+      },
+      async scroll(dir) {
+        scrollLogs.push(dir);
+        if (dir === 'down') scrolledForm = true;
+      },
+      async waitForPageTransition(opts) {
+        waitTransitionCalls.push(opts.timeoutMs ?? 950);
+        return { transitioned: stage === 'done', reason: 'url_changed', elapsedMs: 140 };
+      },
+      async selectOption(_id, opt) {
+        return opt;
+      },
+      async setChecked() {},
+      async setSliderValue() {},
+      async dragAndDrop() {},
+      async hoverElement() {},
+      async pressKey() {},
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async captureScreenshot() {
+        return Buffer.from('x').toString('base64');
+      },
+      async hideCursorOverlay() {},
+    };
+
+    const backend: BrowserBackend = {
+      ensureSession() {},
+      getCurrentUrl: () => `https://panel.local/${stage}`,
+      listTabs: () => [{ id: 'tab-1', title: 'Panel', url: `https://panel.local/${stage}`, loading: false, canGoBack: false, canGoForward: false }],
+      openTab: async () => ({ tabs: [], activeTabId: 'tab-1' }),
+      switchTab: () => ({ tabs: [], activeTabId: 'tab-1' }),
+      closeTab: () => ({ tabs: [], activeTabId: 'tab-1' }),
+      navigate: async (_a, u) => u,
+      waitForLoad: async () => {},
+      hideAllCursors: async () => {},
+      getCdpDriver: () => driver,
+    };
+
+    const { url, capturedPayloads } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      if (idx === 0) {
+        // LLM never even saw the cookie screen! First LLM call is already on 'form'!
+        // Intentionally omit below-fold textarea [11] so Completeness Guard intercepts [12] Volgende!
+        return {
+          model,
+          usage: { prompt_tokens: 200, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'g_0',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        actions: [
+                          { type: 'click', element_id: 10 },
+                          { type: 'click', element_id: 12 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 240, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'g_1',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        actions: [
+                          { type: 'type', element_id: 11, text: 'Prima service en snelle site.' },
+                          { type: 'click', element_id: 12 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 2) {
+        return {
+          model,
+          usage: { prompt_tokens: 240, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'g_2',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        actions: [
+                          { type: 'click', element_id: 20 },
+                          { type: 'click', element_id: 21 },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 240, completion_tokens: 15 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                { id: 'g_3', type: 'function', function: { name: 'finish_task', arguments: JSON.stringify({ summary: 'Alles compleet.' }) } },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+    const created = dataStore.createAgent({ name: 'Guard Agent', role: 'Tester', speedMode: 'fast' });
+    const chats = dataStore.listChats(created.profile.id);
+
+    const orch = new AgentOrchestrator(dataStore, vaultStore, backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'step' && ev.step) {
+          streamedSteps.push({
+            toolName: ev.step.toolName,
+            localFastPath: ev.step.localFastPath,
+            tokensUsed: ev.step.tokensUsed,
+          });
+        }
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orch.sendMessage({
+      agentId: created.profile.id,
+      chatId: chats[0].id,
+      content: 'Start en maak af.',
+      mode: 'browser',
+    });
+
+    // 1. Cookie banner handled with 0 tokens before LLM call 0
+    expect(streamedSteps[0]).toEqual({
+      toolName: 'local_fast_path',
+      localFastPath: true,
+      tokensUsed: 0,
+    });
+    expect(JSON.stringify(capturedPayloads[0])).toContain('Lange Vragenlijst');
+
+    // 2. Completeness guard scrolled down and blocked first premature click on [12]
+    expect(scrollLogs).toContain('down');
+    expect(JSON.stringify(capturedPayloads[1])).toContain('[COMPLETENESS GUARD]');
+    expect(typedValues).toContain('Prima service en snelle site.');
+
+    // 3. Adaptive auto-advance used waitForPageTransition and skipped redundant click on [21]
+    expect(waitTransitionCalls.length).toBeGreaterThanOrEqual(1);
+    expect(clickedIds).toContain(20);
+    expect(clickedIds).not.toContain(21);
   });
 });

@@ -40,14 +40,28 @@ function createWindow(dataDir: string): void {
   const vaultStore = new VaultStore(dataDir, secretBox);
 
   const iconPath = path.resolve(__dirname, '../../build/icon.png');
+  const isWin = process.platform === 'win32';
+  const isMac = process.platform === 'darwin';
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 920,
     minWidth: 1040,
     minHeight: 680,
-    backgroundColor: '#0a0a0a',
-    title: 'Kora — AI Browser Agent',
+    backgroundColor: '#212121',
+    title: 'Kora',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    ...(isWin
+      ? {
+          titleBarStyle: 'hidden' as const,
+          titleBarOverlay: {
+            color: '#212121',
+            symbolColor: '#ececec',
+            height: 44,
+          },
+        }
+      : isMac
+        ? { titleBarStyle: 'hiddenInset' as const }
+        : {}),
     show: true,
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
@@ -76,6 +90,18 @@ function createWindow(dataDir: string): void {
   ipcMain.handle(IPC.SETTINGS_UPDATE, (_e, patch: Partial<AppSettings>) =>
     dataStore.updateSettings(patch)
   );
+  ipcMain.handle(IPC.WINDOW_SET_TITLEBAR_THEME, (_e, theme: 'dark' | 'light') => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const isLight = theme === 'light';
+    mainWindow.setBackgroundColor(isLight ? '#ffffff' : '#212121');
+    if (process.platform === 'win32' && typeof mainWindow.setTitleBarOverlay === 'function') {
+      mainWindow.setTitleBarOverlay({
+        color: isLight ? '#ffffff' : '#212121',
+        symbolColor: isLight ? '#0d0d0d' : '#ececec',
+        height: 44,
+      });
+    }
+  });
 
   // ---- Providers ----
   ipcMain.handle(IPC.PROVIDERS_LIST, () => dataStore.listProviders());

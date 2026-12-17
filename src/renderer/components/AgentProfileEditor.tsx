@@ -126,13 +126,14 @@ export const AgentProfileEditor: React.FC<Props> = ({
 
         <div className="form-grid-2">
           <div className="field">
-            <label>Browser-snelheid & cursor</label>
+            <label>Browser-snelheid & Anti-speeder</label>
             <select
               value={speedMode}
-              onChange={(e) => setSpeedMode(e.target.value as 'fast' | 'natural')}
+              onChange={(e) => setSpeedMode(e.target.value as typeof speedMode)}
             >
-              <option value="fast">Snel (standaard — vlotte surveys & cursor)</option>
-              <option value="natural">Natuurlijk (rustig menselijk tempo)</option>
+              <option value="balanced">Anti-speeder (aanbevolen — slimme leestijd per vraag)</option>
+              <option value="fast">Snel (minimale wachttijd — snelle cursor)</option>
+              <option value="natural">Natuurlijk (extra rustig menselijk tempo)</option>
             </select>
           </div>
           <div className="field">

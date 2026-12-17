@@ -67,4 +67,6 @@ export const IPC = {
   EVENT_BRAIN_UPDATED: 'event:brain-updated',
   EVENT_TOKEN_USAGE: 'event:token-usage',
   EVENT_UPDATE_PROGRESS: 'event:update-progress',
+
+  WINDOW_SET_TITLEBAR_THEME: 'window:setTitleBarTheme',
 } as const;

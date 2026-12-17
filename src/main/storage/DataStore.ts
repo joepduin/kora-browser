@@ -150,7 +150,7 @@ export class DataStore {
         name: 'Bram — Survey Persona',
         role: 'Nederlandse consument & survey-respondent',
         instructions: DEFAULT_AGENT_INSTRUCTIONS,
-        speedMode: 'fast',
+        speedMode: 'balanced',
         dualModelEnabled: false,
         autoSaveFacts: true,
         startupUrl: 'about:blank',
@@ -357,7 +357,17 @@ export class DataStore {
 
   getAgentProfile(agentId: string): AgentProfile | null {
     const file = path.join(this.agentDir(agentId), 'profile.json');
-    return safeReadJson<AgentProfile>(file);
+    const parsed = safeReadJson<AgentProfile>(file);
+    if (!parsed) return null;
+    const rawSpeed = parsed.speedMode as string | undefined;
+    const speedMode: AgentProfile['speedMode'] =
+      rawSpeed === 'fast' || rawSpeed === 'balanced' || rawSpeed === 'natural'
+        ? rawSpeed
+        : 'balanced';
+    return {
+      ...parsed,
+      speedMode,
+    };
   }
 
   getAgentInfoMarkdown(agentId: string): string {
@@ -382,7 +392,7 @@ export class DataStore {
       instructions: input.instructions?.trim() || DEFAULT_AGENT_INSTRUCTIONS,
       avatarColor:
         input.avatarColor || AVATAR_COLORS[existingCount % AVATAR_COLORS.length],
-      speedMode: input.speedMode ?? 'fast',
+      speedMode: input.speedMode ?? 'balanced',
       providerId: input.providerId,
       workerModel: input.workerModel,
       dualModelEnabled: input.dualModelEnabled ?? false,
@@ -620,13 +630,17 @@ export class DataStore {
   getRelevantLessons(agentId: string, hostname?: string, limit = 10): LearnedLesson[] {
     const brain = this.getAgentBrain(agentId);
     if (brain.lessons.length === 0) return [];
+    const rawClean = (hostname || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '');
     const normHost = hostname ? normalizeDomain(hostname) : 'global';
 
     const matchesHost = (lessonDomain: string): number => {
-      if (lessonDomain === 'global') return 1;
+      const ld = lessonDomain.trim().toLowerCase().replace(/^www\./, '');
+      if (ld === 'global') return 1;
+      if (rawClean && rawClean !== 'global' && ld === rawClean) return 4;
       if (normHost === 'global') return 0;
-      if (lessonDomain === normHost) return 3;
-      if (normHost.endsWith(`.${lessonDomain}`) || lessonDomain.endsWith(`.${normHost}`)) {
+      if (ld === normHost) return 3;
+      if (ld.includes('/') && rawClean.startsWith(ld)) return 3.5;
+      if (!ld.includes('/') && (normHost.endsWith(`.${ld}`) || ld.endsWith(`.${normHost}`))) {
         return 2;
       }
       return 0;
