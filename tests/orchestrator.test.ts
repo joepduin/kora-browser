@@ -9,6 +9,7 @@ import {
   detectLocalFastPathAction,
   findUnaddressedPageWork,
   getSurveyPathKey,
+  isTransientLoadingSnapshot,
   shouldEnableDeepSeekThinking,
   type BrowserBackend,
   type CdpDriverLike,
@@ -3881,6 +3882,437 @@ describe('AgentOrchestrator', () => {
     expect(androidManager.getStatus().leaseOwnerAgentId).toBeNull();
 
     androidManager.destroy();
+  });
+
+  it('does not trigger Completeness Guard when unselected sibling radios of an answered group sit below the fold', () => {
+    const snap: DomSnapshot = {
+      url: 'https://survey.local/q-single-radio',
+      title: 'Kies smaak',
+      viewport: {
+        width: 785,
+        height: 760,
+        clientHeight: 760,
+        scrollY: 0,
+        scrollHeight: 1120,
+        remainingBelowPx: 360,
+      },
+      headings: ['Welke smaak verkiest u?'],
+      alerts: [],
+      textBlocks: ['Kies één antwoord.'],
+      matrixGroups: [],
+      elements: [
+        {
+          id: 1,
+          tag: 'input',
+          type: 'radio',
+          groupName: 'flavor',
+          questionContext: 'Welke smaak verkiest u?',
+          label: 'Chocomel',
+          checked: false,
+          viewportPos: 'visible',
+          rect: { x: 40, y: 200, w: 20, h: 20 },
+        },
+        {
+          id: 2,
+          tag: 'input',
+          type: 'radio',
+          groupName: 'flavor',
+          questionContext: 'Welke smaak verkiest u?',
+          label: 'Aardbei',
+          checked: false,
+          viewportPos: 'below',
+          rect: { x: 40, y: 920, w: 20, h: 20 },
+        },
+        {
+          id: 3,
+          tag: 'button',
+          label: 'Volgende',
+          viewportPos: 'visible',
+          rect: { x: 40, y: 340, w: 120, h: 36 },
+        },
+      ],
+      hasLoginForm: false,
+      belowFoldInteractiveCount: 1,
+      blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+      fingerprint: 'radio-fold-fp',
+      capturedAt: Date.now(),
+    };
+
+    const guard = findUnaddressedPageWork(
+      snap,
+      [
+        { type: 'click', elementId: 1 },
+        { type: 'click', elementId: 3 },
+      ],
+      1
+    );
+    expect(guard).toBeNull();
+
+    // Still catches genuine unanswered textarea/checkbox below the fold
+    const snapWithTextarea: DomSnapshot = {
+      ...snap,
+      elements: [
+        ...snap.elements,
+        {
+          id: 4,
+          tag: 'textarea',
+          label: 'Toelichting',
+          viewportPos: 'below',
+          rect: { x: 40, y: 1020, w: 300, h: 80 },
+        },
+      ],
+      belowFoldInteractiveCount: 2,
+    };
+    const guardWithTextarea = findUnaddressedPageWork(
+      snapWithTextarea,
+      [
+        { type: 'click', elementId: 1 },
+        { type: 'click', elementId: 3 },
+      ],
+      1
+    );
+    expect(guardWithTextarea?.shouldScrollDown).toBe(true);
+  });
+
+  it('deduplicates repeated alerts and matrices in shouldEnableDeepSeekThinking', () => {
+    const snap: DomSnapshot = {
+      url: 'https://survey.local/matrix',
+      title: 'Matrix',
+      viewport: { width: 785, height: 760, scrollY: 0, scrollHeight: 760 },
+      headings: ['Beoordeling'],
+      alerts: ['Selecteer een optie'],
+      textBlocks: ['Vul elk item in.'],
+      matrixGroups: [
+        {
+          title: 'Merken',
+          columns: ['1', '2', '3', '4', '5'],
+          rows: [
+            { label: 'KIA', optionIds: [1, 2, 3, 4, 5] },
+            { label: 'NS', optionIds: [6, 7, 8, 9, 10] },
+            { label: 'ANWB', optionIds: [11, 12, 13, 14, 15] },
+            { label: 'Rabobank', optionIds: [16, 17, 18, 19, 20] },
+          ],
+        },
+      ],
+      elements: [{ id: 1, tag: 'input', type: 'radio', label: '1', rect: { x: 10, y: 10, w: 16, h: 16 } }],
+      hasLoginForm: false,
+      blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+      fingerprint: 'm-fp',
+      capturedAt: Date.now(),
+    };
+
+    expect(shouldEnableDeepSeekThinking(snap, { stuckCount: 0 })).toBe(true);
+    expect(
+      shouldEnableDeepSeekThinking(snap, {
+        stuckCount: 0,
+        prevAlertsKey: 'Selecteer een optie',
+        seenMatrixKey: 'Merken:4',
+      })
+    ).toBe(false);
+    expect(
+      shouldEnableDeepSeekThinking(snap, {
+        stuckCount: 1,
+        prevAlertsKey: 'Selecteer een optie',
+        seenMatrixKey: 'Merken:4',
+      })
+    ).toBe(true);
+  });
+
+  it('classifies transient blank/loading screens separately from completed or error pages', () => {
+    const base: DomSnapshot = {
+      url: 'about:blank',
+      title: '',
+      viewport: { width: 785, height: 760, scrollY: 0, scrollHeight: 760 },
+      headings: [],
+      alerts: [],
+      textBlocks: [],
+      matrixGroups: [],
+      elements: [],
+      hasLoginForm: false,
+      blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+      fingerprint: 'fp',
+      capturedAt: Date.now(),
+    };
+
+    expect(isTransientLoadingSnapshot(base)).toBe(true);
+    expect(
+      isTransientLoadingSnapshot({
+        ...base,
+        url: 'https://router.local/wait',
+        textBlocks: ['Even geduld, we sturen u door naar het onderzoek...'],
+      })
+    ).toBe(true);
+    expect(
+      isTransientLoadingSnapshot({
+        ...base,
+        url: 'https://survey.local/done',
+        headings: ['Bedankt voor het invullen!'],
+        textBlocks: ['Survey completed.'],
+      })
+    ).toBe(false);
+    expect(
+      isTransientLoadingSnapshot({
+        ...base,
+        url: 'https://survey.local/err',
+        headings: ['Error 404 - Page not found'],
+      })
+    ).toBe(false);
+  });
+
+  it('coerces string element_id in batch_actions, routes click(text) to clickByText, and surfaces rejected card memory', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const tabs: Array<{ id: string; url: string; title: string }> = [
+      { id: 'tab-portal', url: 'https://dashboard.pawns.app/surveys', title: 'Pawns Surveys' },
+    ];
+    let activeTabId = 'tab-portal';
+    const clickedIds: number[] = [];
+    const clickTextCalls: string[] = [];
+
+    const makeSnap = (): DomSnapshot => {
+      const cur = tabs.find((t) => t.id === activeTabId)!;
+      if (cur.id === 'tab-portal') {
+        return {
+          url: cur.url,
+          title: cur.title,
+          viewport: { width: 785, height: 760, scrollY: 0, scrollHeight: 760 },
+          headings: ['Beschikbare enquêtes'],
+          alerts: [],
+          textBlocks: ['Kies een enquête'],
+          matrixGroups: [],
+          elements: [
+            { id: 1, tag: 'button', label: '+15% $2.64 Long Earn', rect: { x: 40, y: 120, w: 220, h: 60 } },
+            { id: 2, tag: 'button', label: '+15% $1.44 Short Earn', rect: { x: 280, y: 120, w: 220, h: 60 } },
+          ],
+          hasLoginForm: false,
+          blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+          fingerprint: `portal-${tabs.length}`,
+          capturedAt: Date.now(),
+        };
+      }
+      return {
+        url: cur.url,
+        title: cur.title,
+        viewport: { width: 785, height: 760, scrollY: 0, scrollHeight: 760 },
+        headings: ['Helaas, deze enquête past niet bij jouw profiel'],
+        alerts: [],
+        textBlocks: ['Screenout: je komt niet in aanmerking voor deze enquête.'],
+        matrixGroups: [],
+        elements: [{ id: 10, tag: 'button', label: 'Continue', rect: { x: 40, y: 200, w: 120, h: 36 } }],
+        hasLoginForm: false,
+        blockers: { captchaDetected: false, twoFactorDetected: false, paymentFormDetected: false, reasons: [] },
+        fingerprint: 'screenout-fp',
+        capturedAt: Date.now(),
+      };
+    };
+
+    const driver: CdpDriverLike = {
+      captureSnapshot: async () => makeSnap(),
+      clickElement: async (id) => {
+        clickedIds.push(id);
+        if (activeTabId === 'tab-portal' && id === 1) {
+          tabs.push({ id: 'tab-survey', url: 'https://samplicio.us/screenout', title: 'Survey' });
+          activeTabId = 'tab-survey';
+        }
+      },
+      clickByText: async (text) => {
+        clickTextCalls.push(text);
+        return text;
+      },
+      typeElement: async () => {},
+      selectOption: async (_id, val) => val,
+      setChecked: async () => {},
+      setSliderValue: async () => {},
+      dragAndDrop: async () => {},
+      hoverElement: async () => {},
+      pressKey: async () => {},
+      scroll: async () => {},
+      fillCredentialLocally: async () => ({ filledUsername: true, filledPassword: true, submitted: false }),
+      captureScreenshot: async () => Buffer.from('x').toString('base64'),
+      hideCursorOverlay: async () => {},
+    };
+
+    const backend: BrowserBackend = {
+      ensureSession() {},
+      getCurrentUrl: () => tabs.find((t) => t.id === activeTabId)?.url ?? 'about:blank',
+      listTabs: () =>
+        tabs.map((t) => ({
+          id: t.id,
+          url: t.url,
+          title: t.title,
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+        })),
+      getActiveTabId: () => activeTabId,
+      openTab: async (_a, u = 'about:blank') => {
+        const id = `tab-${tabs.length + 1}`;
+        tabs.push({ id, url: u, title: 'New' });
+        activeTabId = id;
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      switchTab: (_a, id) => {
+        activeTabId = id;
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      closeTab: (_a, id) => {
+        const idx = tabs.findIndex((t) => t.id === id);
+        if (idx >= 0) tabs.splice(idx, 1);
+        activeTabId = tabs[Math.max(0, idx - 1)]?.id ?? 'tab-portal';
+        return { tabs: backend.listTabs('a'), activeTabId };
+      },
+      navigate: async (_a, u) => u,
+      waitForLoad: async () => {},
+      hideAllCursors: async () => {},
+      getCdpDriver: () => driver,
+    };
+
+    const sawRejectedCardWarning: boolean[] = [];
+    const { url } = await startMockOpenAIServer((body, idx) => {
+      const model = String(body.model);
+      const msgsText = JSON.stringify(body.messages);
+      if (idx === 0) {
+        return {
+          model,
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'c_str_id',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        note: 'Klik duurste enquête met string element_id en text fallback',
+                        actions: [
+                          { type: 'click', text: 'Banner negeren' },
+                          { type: 'click', element_id: '1' },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 1) {
+        return {
+          model,
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'c_close_tab',
+                    type: 'function',
+                    function: {
+                      name: 'tab_manage',
+                      arguments: JSON.stringify({ action: 'close' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (idx === 2) {
+        sawRejectedCardWarning.push(
+          msgsText.includes('[AL GEPROBEERDE / AFGEWEZEN ENQUÊTES — SLA DEZE OVER]') &&
+            msgsText.includes('+15% $2.64 Long Earn')
+        );
+        return {
+          model,
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'c_unknown',
+                    type: 'function',
+                    function: {
+                      name: 'batch_actions',
+                      arguments: JSON.stringify({
+                        actions: [{ type: 'unknown_op' }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        model,
+        usage: { prompt_tokens: 100, completion_tokens: 15 },
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: '',
+              tool_calls: [
+                {
+                  id: 'c_done',
+                  type: 'function',
+                  function: { name: 'finish_task', arguments: JSON.stringify({ summary: 'Klaar' }) },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+    const agent = dataStore.createAgent({ name: 'Bram', role: 'Survey', speedMode: 'fast' });
+    const chat = dataStore.listChats(agent.profile.id)[0];
+
+    let doneMsg: { steps?: Array<{ summary: string; ok: boolean }> } | undefined;
+    const orch = new AgentOrchestrator(dataStore, vaultStore, backend, {
+      onChatStream: (ev) => {
+        if (ev.type === 'done' && ev.message) doneMsg = ev.message;
+      },
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    });
+
+    await orch.sendMessage({
+      agentId: agent.profile.id,
+      chatId: chat.id,
+      content: 'Open enquête en rond af',
+      mode: 'browser',
+    });
+
+    expect(clickTextCalls).toEqual(['Banner negeren']);
+    expect(clickedIds).toEqual([1]);
+    expect(sawRejectedCardWarning).toEqual([true]);
+    const unknownStep = doneMsg?.steps?.find((s) => s.summary.includes('onbekende actie unknown_op'));
+    expect(unknownStep?.ok).toBe(false);
   });
 });
 

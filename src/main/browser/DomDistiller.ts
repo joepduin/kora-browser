@@ -29,6 +29,9 @@ export interface DistilledElement {
   viewportPos?: 'above' | 'visible' | 'below';
   questionContext?: string;
   inMatrix?: boolean;
+  isAccordionRow?: boolean;
+  expanded?: boolean;
+  answeredValue?: string;
   rect: ElementRect;
 }
 
@@ -76,6 +79,7 @@ export interface DomSnapshot {
   hasLoginForm: boolean;
   belowFoldInteractiveCount?: number;
   hasVisualChoices?: boolean;
+  hasImageOnlyChoices?: boolean;
   unansweredGroups?: string[];
   unansweredMatrixRows?: string[];
   unansweredRequiredFields?: string[];
@@ -677,6 +681,64 @@ export function buildDistillFrameScript(opts?: {
       }
     }
 
+    let isAccordionRow = undefined;
+    let expanded = undefined;
+    let answeredValue = undefined;
+    const ariaExpanded = node.getAttribute('aria-expanded');
+    if (ariaExpanded === 'true' || ariaExpanded === 'false') {
+      expanded = ariaExpanded === 'true';
+    } else if (tag === 'summary' && node.parentElement && node.parentElement.tagName === 'DETAILS') {
+      expanded = Boolean(node.parentElement.open);
+    }
+    if (
+      typeof expanded === 'boolean' &&
+      item.region !== 'nav' &&
+      item.region !== 'header' &&
+      item.region !== 'footer'
+    ) {
+      isAccordionRow = true;
+      const ctrlId = node.getAttribute('aria-controls');
+      let panel = null;
+      if (ctrlId) {
+        try {
+          const rootNode = node.getRootNode ? node.getRootNode() : document;
+          if (rootNode && typeof rootNode.getElementById === 'function') {
+            panel = rootNode.getElementById(ctrlId);
+          }
+        } catch {}
+      }
+      if (!panel) {
+        const candParent = node.closest('[class*="accordion-item" i], [class*="ChoiceRow" i], details, tr, li');
+        if (candParent && candParent.querySelectorAll('[aria-expanded], summary').length <= 1) {
+          panel = candParent;
+        } else if (node.nextElementSibling && !node.nextElementSibling.matches('[aria-expanded]')) {
+          panel = node.nextElementSibling;
+        }
+      }
+      if (panel && panel.querySelectorAll) {
+        const selInputs = panel.querySelectorAll(
+          'input[type="radio"]:checked, input[type="checkbox"]:checked, [aria-checked="true"], [aria-selected="true"], [aria-pressed="true"], .q-checked, .is-selected'
+        );
+        const picked = [];
+        for (const sEl of selInputs) {
+          if (sEl === node) continue;
+          const rawLbl = resolveLabel(sEl) || (typeof sEl.value === 'string' ? sEl.value : '');
+          const sLbl = trunc(rawLbl, 40);
+          if (sLbl && !picked.includes(sLbl)) picked.push(sLbl);
+        }
+        if (picked.length > 0) {
+          answeredValue = trunc(picked.join(', '), 60);
+        }
+      }
+      if (!answeredValue && node.querySelector) {
+        const valBadge = node.querySelector('[class*="selected-answer" i], [class*="answered" i], [class*="selection" i], .badge');
+        if (valBadge) {
+          const bt = trunc((valBadge.textContent || '').replace(/\\s+/g, ' ').trim(), 40);
+          if (bt && bt !== label) answeredValue = bt;
+        }
+      }
+    }
+
     const viewportPos =
       rect.bottom < visibleTop + 2
         ? 'above'
@@ -708,6 +770,9 @@ export function buildDistillFrameScript(opts?: {
       inViewport,
       viewportPos,
       questionContext: questionContext && questionContext !== label ? questionContext : undefined,
+      isAccordionRow,
+      expanded,
+      answeredValue,
       rect: {
         x: Math.round(item.offsetX + rect.left + rect.width / 2),
         y: Math.round(item.offsetY + rect.top + rect.height / 2),
@@ -1178,29 +1243,50 @@ export function buildDistillFrameScript(opts?: {
   }
 
   let visualChoicesCount = 0;
+  let labeledChoiceCount = 0;
   for (const e of elements) {
-    if (e.region === 'nav' || e.region === 'header' || e.region === 'footer' || !e.hasMedia) continue;
+    if (e.region === 'nav' || e.region === 'header' || e.region === 'footer') continue;
     const lbl = (e.label || '').trim();
+    if (
+      lbl.length > 2 &&
+      !/^(div|span|button|label|li|a|radio|checkbox|afbeelding|image|next|volgende|continue|doorgaan)$/i.test(lbl) &&
+      (e.type === 'radio' ||
+        e.type === 'checkbox' ||
+        e.role === 'radio' ||
+        e.role === 'checkbox' ||
+        e.tag === 'select' ||
+        e.tag === 'button')
+    ) {
+      labeledChoiceCount++;
+    }
+    if (!e.hasMedia) continue;
     if (!lbl || lbl.length <= 3 || /^(div|span|button|label|li|a|radio|checkbox|afbeelding|image)$/i.test(lbl)) {
       visualChoicesCount++;
     }
   }
-  let hasQuestionImage = false;
-  const qImgs = Array.from(
-    document.querySelectorAll('main img, form img, [role="main"] img, [data-question] img, .question img, [class*="question" i] img')
+  const hasImageOnlyChoices = visualChoicesCount >= 2;
+  const promptText = headings.concat(textBlocks).join(' ');
+  const visualPromptMentioned = /\\b(plaatje|afbeelding|foto|illustratie|logo|verpakking|advertentie|reclame|grafiek|diagram|tabel|image|picture|photo|packaging|advertisement|chart)\\b/i.test(
+    promptText
   );
-  for (const img of qImgs) {
-    if (!isVisible(img) || img.closest('nav, header, footer')) continue;
-    const r = img.getBoundingClientRect();
-    if (r.width >= 80 && r.height >= 60) {
-      const meta = ((img.getAttribute('alt') || '') + ' ' + (img.className || '') + ' ' + (img.getAttribute('src') || '')).toLowerCase();
-      if (!/logo|powered|brand|badge|icon|favicon/.test(meta)) {
-        hasQuestionImage = true;
-        break;
+  let hasQuestionImage = false;
+  if (labeledChoiceCount < 2 || visualPromptMentioned) {
+    const qImgs = Array.from(
+      document.querySelectorAll('main img, form img, [role="main"] img, [data-question] img, .question img, [class*="question" i] img')
+    );
+    for (const img of qImgs) {
+      if (!isVisible(img) || img.closest('nav, header, footer')) continue;
+      const r = img.getBoundingClientRect();
+      if (r.width >= 80 && r.height >= 60) {
+        const meta = ((img.getAttribute('alt') || '') + ' ' + (img.className || '') + ' ' + (img.getAttribute('src') || '')).toLowerCase();
+        if (!/logo|powered|brand|badge|icon|favicon|banner|hero|theme|background|header|footer/.test(meta)) {
+          hasQuestionImage = true;
+          break;
+        }
       }
     }
   }
-  const hasVisualChoices = visualChoicesCount >= 2 || hasQuestionImage;
+  const hasVisualChoices = hasImageOnlyChoices || hasQuestionImage;
 
   // Full-page fingerprint including active scroll container position, selection, headings, textBlocks, progress, and ALL elements
   const fingerprintParts = [
@@ -1211,7 +1297,7 @@ export function buildDistillFrameScript(opts?: {
     alerts.join('|'),
     textBlocks.slice(0, 14).join('|'),
     elements
-      .map((e) => e.id + ':' + e.tag + ':' + e.label + ':' + (e.value || '') + ':' + (e.checked ?? '') + ':' + (e.selected ?? '') + ':' + (e.disabled ?? ''))
+      .map((e) => e.id + ':' + e.tag + ':' + e.label + ':' + (e.value || '') + ':' + (e.checked ?? '') + ':' + (e.selected ?? '') + ':' + (e.disabled ?? '') + ':' + (e.expanded ?? '') + ':' + (e.answeredValue || ''))
       .join(';')
   ];
   const fpStr = fingerprintParts.join('||');
@@ -1242,6 +1328,7 @@ export function buildDistillFrameScript(opts?: {
     hasLoginForm,
     belowFoldInteractiveCount,
     hasVisualChoices: hasVisualChoices || undefined,
+    hasImageOnlyChoices: hasImageOnlyChoices || undefined,
     unansweredGroups: unansweredGroups.length > 0 ? unansweredGroups : undefined,
     unansweredMatrixRows: unansweredMatrixRows.length > 0 ? unansweredMatrixRows : undefined,
     unansweredRequiredFields: unansweredRequiredFields.length > 0 ? unansweredRequiredFields : undefined,
@@ -1271,7 +1358,7 @@ function computeFingerprintFromSnapshot(s: Pick<DomSnapshot, 'url' | 'viewport' 
     s.elements
       .map(
         (e) =>
-          `${e.id}:${e.tag}:${e.label}:${e.value || ''}:${e.checked ?? ''}:${e.selected ?? ''}:${e.disabled ?? ''}`
+          `${e.id}:${e.tag}:${e.label}:${e.value || ''}:${e.checked ?? ''}:${e.selected ?? ''}:${e.disabled ?? ''}:${e.expanded ?? ''}:${e.answeredValue || ''}`
       )
       .join(';'),
   ].join('||');
@@ -1372,6 +1459,8 @@ export function mergeCrossOriginFrameSnapshots(
 
   const hasVisualChoices =
     Boolean(mainSnap.hasVisualChoices) || childSnaps.some((c) => Boolean(c.hasVisualChoices));
+  const hasImageOnlyChoices =
+    Boolean(mainSnap.hasImageOnlyChoices) || childSnaps.some((c) => Boolean(c.hasImageOnlyChoices));
 
   const merged: DomSnapshot = {
     url: mainSnap.url,
@@ -1386,6 +1475,7 @@ export function mergeCrossOriginFrameSnapshots(
     hasLoginForm: mainSnap.hasLoginForm || childSnaps.some((c) => c.hasLoginForm),
     belowFoldInteractiveCount: belowFoldInteractiveCount > 0 ? belowFoldInteractiveCount : undefined,
     hasVisualChoices: hasVisualChoices || undefined,
+    hasImageOnlyChoices: hasImageOnlyChoices || undefined,
     unansweredGroups: unansweredGroups.length > 0 ? unansweredGroups : undefined,
     unansweredMatrixRows: unansweredMatrixRows.length > 0 ? unansweredMatrixRows : undefined,
     unansweredRequiredFields: unansweredRequiredFields.length > 0 ? unansweredRequiredFields : undefined,
@@ -1494,6 +1584,12 @@ function formatElementLine(el: DistilledElement): string {
   if (el.selected) {
     parts.push('(selected)');
   }
+  if (typeof el.expanded === 'boolean') {
+    parts.push(el.expanded ? '(expanded)' : '(collapsed)');
+  }
+  if (el.answeredValue) {
+    parts.push(`(beantwoord: "${el.answeredValue}")`);
+  }
   if (el.region === 'dialog' || el.region === 'nav' || el.region === 'footer') {
     parts.push(`(${el.region})`);
   }
@@ -1591,6 +1687,21 @@ export function formatDomSnapshot(
     lines.push(`[OPENSTAAND] ${openItems.join(' | ')}`);
   }
 
+  const accordionRows = snapshot.elements.filter((e) => e.isAccordionRow);
+  if (accordionRows.length >= 2) {
+    const unansweredAccordion = accordionRows.filter((e) => !e.answeredValue);
+    lines.push(
+      `[ACCORDION-RIJEN] (${accordionRows.length - unansweredAccordion.length}/${accordionRows.length} beantwoord):`
+    );
+    for (const row of accordionRows.slice(0, 30)) {
+      const stateText = row.answeredValue
+        ? `beantwoord: "${row.answeredValue}"`
+        : 'ONBEANTWOORD';
+      const openMark = row.expanded ? ' [OPEN]' : '';
+      lines.push(`  - [${row.id}] "${row.label}" -> ${stateText}${openMark}`);
+    }
+  }
+
   for (const matrix of snapshot.matrixGroups) {
     lines.push(`[MATRIX: ${matrix.title}] cols: ${matrix.columns.join(' | ')}`);
     for (const row of matrix.rows) {
@@ -1658,6 +1769,8 @@ export function computeSnapshotDiff(
       old.checked !== e.checked ||
       old.selected !== e.selected ||
       old.disabled !== e.disabled ||
+      old.expanded !== e.expanded ||
+      old.answeredValue !== e.answeredValue ||
       old.id !== e.id ||
       (scrollChanged && old.viewportPos !== e.viewportPos && e.viewportPos === 'visible')
     ) {
