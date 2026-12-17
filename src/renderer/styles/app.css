@@ -1951,6 +1951,9 @@ button {
   color: var(--danger);
   border-bottom: 1px solid var(--border-subtle);
   font-size: 12px;
+  line-height: 1.45;
+  user-select: text;
+  word-break: break-word;
   flex-shrink: 0;
 }
 

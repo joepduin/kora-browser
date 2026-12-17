@@ -53,17 +53,140 @@ function parseAdbDevicesOutput(stdout: string): Array<{ serial: string; state: s
   return devices;
 }
 
-function formatEmulatorBootError(raw: string): string {
-  if (/hypervisor|whpx|haxm|kvm|vt-x|amd-v|svm|virtualization|x86 emulation/i.test(raw)) {
-    return 'Virtuele telefoon kon niet starten omdat hardware-virtualisatie uitstaat. Schakel op Windows "Windows Hypervisor Platform" (of VT-x/AMD-V in BIOS) in en probeer opnieuw.';
-  }
+function execFileCombinedOutput(
+  exe: string,
+  args: string[],
+  timeoutMs = 8000,
+  env?: NodeJS.ProcessEnv
+): Promise<{ code: number | null; stdout: string; stderr: string; combined: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      exe,
+      args,
+      { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024, env },
+      (err, stdout, stderr) => {
+        const outStr = String(stdout ?? '');
+        const errStr = String(stderr ?? (err ? err.message : ''));
+        const combined = [outStr, errStr].filter(Boolean).join('\n');
+        const code =
+          err && typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
+            ? ((err as unknown as { code: number }).code)
+            : err
+              ? 1
+              : 0;
+        resolve({ code, stdout: outStr, stderr: errStr, combined });
+      }
+    );
+  });
+}
+
+export interface AccelCheckResult {
+  recognized: boolean;
+  usable: boolean;
+  detail: string;
+}
+
+export function parseAccelCheckOutput(raw: string): AccelCheckResult {
+  const recognized =
+    /\baccel:\s*-?\d+/i.test(raw) ||
+    /\b(whpx|aehd|haxm|kvm|hypervisor\.framework)\b/i.test(raw);
+  const usable =
+    /\baccel:\s*0\b/i.test(raw) ||
+    /\b(is installed and usable|accelerator is operational)\b/i.test(raw);
+  const detail = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^accel:\s*$/i.test(l))
+    .slice(0, 6)
+    .join(' | ')
+    .slice(0, 280);
+  return { recognized, usable, detail };
+}
+
+export function extractEmulatorErrorDetail(raw: string): string {
+  const rawLines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (rawLines.length === 0) return '';
+
+  const nonBenign = rawLines.filter(
+    (l) =>
+      !/^INFO\s*\|.*(WHPX on Windows|Windows Hypervisor Platform accelerator is operational|Storing crashdata|Android emulator version|Found AVD|Duplicate loglines|Checking for updates|Boot completed)/i.test(
+        l
+      )
+  );
+  const pool = nonBenign.length > 0 ? nonBenign : rawLines;
+  const criticalLines = pool.filter((l) =>
+    /\b(ERROR|FATAL|PANIC|CRITICAL|FAIL(?:ED)?|ABORT|cannot|could not|unable to|missing|not found|not installed|requires hardware acceleration|no accelerator|invalid|denied|out of memory|not enough|broken avd)\b/i.test(
+      l
+    )
+  );
+  const selected = criticalLines.length > 0 ? criticalLines.slice(-4) : pool.slice(-4);
+  return selected.join(' | ').slice(0, 320);
+}
+
+export function isVirtualizationBootError(
+  raw: string,
+  accelCheck?: AccelCheckResult | null
+): boolean {
+  const explicitFailureRe =
+    /x86(?:_64)?\s+emulation\s+currently\s+requires\s+hardware\s+acceleration|whpx\s*:\s*(?:no accelerator|failed|cannot|error|not installed)|failed\s+to\s+(?:initialize|open|setup|start)\s+(?:whpx|haxm|aehd|kvm|hypervisor)|please\s+ensure[\s\S]{0,80}(?:windows\s+hypervisor|whpx|aehd|haxm|vt-x|amd-v|kvm|virtualization)|(?:vt-x|amd-v|svm|virtualization)\s+is\s+disabled|no\s+accelerator\s+found|hypervisor\s+is\s+not\s+(?:installed|enabled|running|present)|does\s+not\s+support\s+vt-x|cannot\s+start\s+whpx/i;
+  if (explicitFailureRe.test(raw)) return true;
+  if (accelCheck?.recognized && !accelCheck.usable) return true;
+  return false;
+}
+
+export function formatEmulatorBootError(
+  raw: string,
+  accelCheck?: AccelCheckResult | null
+): string {
+  const detail = extractEmulatorErrorDetail(raw) || accelCheck?.detail || '';
   if (/disk space|not enough space|no space left/i.test(raw)) {
-    return 'Onvoldoende vrije schijfruimte om de gedeelde Android telefoon te starten.';
+    return `Onvoldoende vrije schijfruimte om de gedeelde Android telefoon te starten.${detail ? ` (Details: ${detail})` : ''}`;
   }
-  const clean = raw.replace(/\s+/g, ' ').trim();
-  return clean
-    ? `Virtuele telefoon kon niet worden gestart: ${clean.slice(0, 260)}`
+  if (/not enough memory|out of memory|ERROR_NOT_ENOUGH_MEMORY|0x8007000e/i.test(raw)) {
+    return `Onvoldoende vrij werkgeheugen (RAM) om de virtuele telefoon te starten. Sluit zware apps en probeer opnieuw.${detail ? ` (Details: ${detail})` : ''}`;
+  }
+  if (isVirtualizationBootError(raw, accelCheck)) {
+    return `Virtuele telefoon kon niet starten omdat de Windows-hypervisor nog niet actief is. Vink in Windows-onderdelen (Win+R → optionalfeatures) zowel "Windows Hypervisor-platform" als "Platform voor virtuele machines" aan, controleer of Virtualisatie in BIOS/Taakbeheer aanstaat, voer zo nodig "bcdedit /set hypervisorlaunchtype auto" uit als Administrator en herstart je pc.${detail ? ` (Details: ${detail})` : ''}`;
+  }
+  return detail
+    ? `Virtuele telefoon kon niet worden gestart: ${detail}`
     : 'Virtuele telefoon kon niet worden gestart.';
+}
+
+export function buildEmulatorLaunchProfiles(
+  avdName: string,
+  showWindow: boolean
+): Array<{ name: string; args: string[] }> {
+  const base = [
+    '-avd',
+    avdName,
+    '-no-boot-anim',
+    '-no-audio',
+    '-netfast',
+    ...(showWindow ? [] : ['-no-window']),
+  ];
+  return [
+    { name: 'gpu-auto', args: [...base, '-gpu', 'auto'] },
+    { name: 'gpu-software', args: [...base, '-gpu', 'software', '-no-snapshot-load'] },
+    { name: 'gpu-swiftshader', args: [...base, '-gpu', 'swiftshader_indirect', '-no-snapshot-load'] },
+  ];
+}
+
+function cleanStaleAvdLocks(avdDir: string, avdName: string): void {
+  try {
+    const dir = path.join(avdDir, `${avdName}.avd`);
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir)) {
+      if (entry.endsWith('.lock')) {
+        fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // best-effort stale lock cleanup
+  }
 }
 
 interface LeaseWaiter {
@@ -300,94 +423,142 @@ export class SharedAndroidManager {
           );
         }
 
-        const beforeOut = await execFileOutput(paths.adbPath, ['devices'], 6000, env).catch(
-          () => ''
+        const accelOut = await execFileCombinedOutput(
+          paths.emulatorPath,
+          ['-accel-check'],
+          8000,
+          env
         );
-        const beforeSerials = new Set(parseAdbDevicesOutput(beforeOut).map((d) => d.serial));
-
-        const emuArgs = [
-          '-avd',
-          paths.avdName,
-          '-gpu',
-          'auto',
-          '-no-boot-anim',
-          '-no-audio',
-          '-netfast',
-          ...(this.showWindow ? [] : ['-no-window']),
-        ];
-
-        let earlyExitError: string | null = null;
-        let stderrBuffer = '';
-
-        const child = spawn(paths.emulatorPath, emuArgs, {
-          env,
-          windowsHide: !this.showWindow,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        this.emulatorProc = child;
-        this.externalDeviceConnected = false;
-
-        child.stdout.on('data', (d: Buffer) => {
-          stderrBuffer = (stderrBuffer + d.toString('utf8')).slice(-2500);
-        });
-        child.stderr.on('data', (d: Buffer) => {
-          stderrBuffer = (stderrBuffer + d.toString('utf8')).slice(-2500);
-        });
-        child.on('exit', (code) => {
-          const wasRunning = this.state === 'running';
-          this.emulatorProc = null;
-          if (this.state === 'starting') {
-            earlyExitError = formatEmulatorBootError(stderrBuffer || `exit code ${code ?? -1}`);
-          } else if (wasRunning) {
-            this.driver = null;
-            this.deviceSerial = null;
-            this.booted = false;
-            this.state = 'stopped';
-            this.releaseLease();
-            this.emitStatus();
-          }
-        });
+        const accelCheck = parseAccelCheckOutput(accelOut.combined);
+        if (accelCheck.recognized && !accelCheck.usable) {
+          throw new Error(formatEmulatorBootError(accelOut.combined, accelCheck));
+        }
 
         const deadline = Date.now() + 120_000;
+        const profiles = buildEmulatorLaunchProfiles(paths.avdName, this.showWindow);
         let serial: string | null = null;
+        let lastExitRaw = '';
 
-        while (Date.now() < deadline) {
-          if (earlyExitError) {
-            throw new Error(earlyExitError);
-          }
-          const devOut = await execFileOutput(paths.adbPath, ['devices'], 5000, env).catch(
+        for (let pIdx = 0; pIdx < profiles.length; pIdx++) {
+          const profile = profiles[pIdx];
+          cleanStaleAvdLocks(paths.avdDir, paths.avdName);
+
+          const beforeOut = await execFileOutput(paths.adbPath, ['devices'], 6000, env).catch(
             () => ''
           );
-          const list = parseAdbDevicesOutput(devOut).filter((d) => d.state === 'device');
-          const newlyAppeared = list.find(
-            (d) => d.serial.startsWith('emulator-') && !beforeSerials.has(d.serial)
-          );
-          const anyEmu = list.find((d) => d.serial.startsWith('emulator-'));
-          if (newlyAppeared || anyEmu) {
-            serial = (newlyAppeared ?? anyEmu)!.serial;
+          const beforeSerials = new Set(parseAdbDevicesOutput(beforeOut).map((d) => d.serial));
+
+          let earlyExitRaw: string | null = null;
+          let outputBuffer = '';
+
+          const child = spawn(paths.emulatorPath, profile.args, {
+            env,
+            windowsHide: !this.showWindow,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          this.emulatorProc = child;
+          this.externalDeviceConnected = false;
+
+          child.on('error', (spawnErr) => {
+            this.emulatorProc = null;
+            if (this.state === 'starting') {
+              earlyExitRaw = spawnErr.message;
+            }
+          });
+          child.stdout.on('data', (d: Buffer) => {
+            outputBuffer = (outputBuffer + d.toString('utf8')).slice(-6000);
+          });
+          child.stderr.on('data', (d: Buffer) => {
+            outputBuffer = (outputBuffer + d.toString('utf8')).slice(-6000);
+          });
+          child.on('exit', (code) => {
+            const wasRunning = this.state === 'running';
+            this.emulatorProc = null;
+            if (this.state === 'starting') {
+              earlyExitRaw = outputBuffer || `exit code ${code ?? -1}`;
+            } else if (wasRunning) {
+              this.driver = null;
+              this.deviceSerial = null;
+              this.booted = false;
+              this.state = 'stopped';
+              this.releaseLease();
+              this.emitStatus();
+            }
+          });
+
+          let bootedSerial: string | null = null;
+          while (Date.now() < deadline) {
+            if (earlyExitRaw) break;
+            const devOut = await execFileOutput(paths.adbPath, ['devices'], 5000, env).catch(
+              () => ''
+            );
+            const list = parseAdbDevicesOutput(devOut).filter((d) => d.state === 'device');
+            const newlyAppeared = list.find(
+              (d) => d.serial.startsWith('emulator-') && !beforeSerials.has(d.serial)
+            );
+            const anyEmu = list.find((d) => d.serial.startsWith('emulator-'));
+            if (newlyAppeared || anyEmu) {
+              bootedSerial = (newlyAppeared ?? anyEmu)!.serial;
+              break;
+            }
+            await sleep(800);
+          }
+
+          if (!earlyExitRaw && !bootedSerial) {
+            throw new Error('Time-out tijdens opstarten van de virtuele Android telefoon.');
+          }
+
+          if (!earlyExitRaw && bootedSerial) {
+            while (Date.now() < deadline) {
+              if (earlyExitRaw) break;
+              const bootProp = await execFileOutput(
+                paths.adbPath,
+                ['-s', bootedSerial, 'shell', 'getprop', 'sys.boot_completed'],
+                5000,
+                env
+              ).catch(() => '');
+              if (bootProp.trim() === '1') {
+                serial = bootedSerial;
+                break;
+              }
+              await sleep(800);
+            }
+            if (!earlyExitRaw && !serial) {
+              throw new Error('Time-out tijdens opstarten van de virtuele Android telefoon.');
+            }
+          }
+
+          if (serial) {
             break;
           }
-          await sleep(800);
+
+          if (this.emulatorProc) {
+            try {
+              this.emulatorProc.kill();
+            } catch {
+              // ignore
+            }
+            this.emulatorProc = null;
+          }
+          cleanStaleAvdLocks(paths.avdDir, paths.avdName);
+
+          lastExitRaw = earlyExitRaw || outputBuffer;
+          const isFatalNonGpu =
+            isVirtualizationBootError(lastExitRaw, accelCheck) ||
+            /disk space|not enough space|no space left|not enough memory|out of memory|ERROR_NOT_ENOUGH_MEMORY|0x8007000e/i.test(
+              lastExitRaw
+            );
+          if (isFatalNonGpu || pIdx === profiles.length - 1 || Date.now() >= deadline) {
+            throw new Error(formatEmulatorBootError(lastExitRaw, accelCheck));
+          }
         }
 
         if (!serial) {
-          throw new Error('Time-out tijdens opstarten van de virtuele Android telefoon.');
-        }
-
-        while (Date.now() < deadline) {
-          if (earlyExitError) {
-            throw new Error(earlyExitError);
-          }
-          const bootProp = await execFileOutput(
-            paths.adbPath,
-            ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'],
-            5000,
-            env
-          ).catch(() => '');
-          if (bootProp.trim() === '1') {
-            break;
-          }
-          await sleep(800);
+          throw new Error(
+            lastExitRaw
+              ? formatEmulatorBootError(lastExitRaw, accelCheck)
+              : 'Virtuele telefoon kon niet worden gestart.'
+          );
         }
 
         const drv = new AndroidDriver({ adbPath: paths.adbPath, serial, env });

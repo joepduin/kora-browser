@@ -44,6 +44,11 @@ const STATE_LABEL: Record<string, { text: string; badgeClass: string }> = {
   error: { text: 'Fout', badgeClass: 'red' },
 };
 
+function cleanIpcError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '');
+}
+
 export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
   status,
   active,
@@ -109,7 +114,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
         onStatusChange?.(res as AndroidPhoneStatus);
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(cleanIpcError(err));
     } finally {
       setBusyAction(null);
     }
@@ -172,7 +177,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
       }
       window.setTimeout(() => void fetchFrame(), 140);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(cleanIpcError(err));
     }
   };
 
@@ -205,7 +210,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
       await window.kora.android.type(val, { pressEnter: true });
       window.setTimeout(() => void fetchFrame(), 160);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(cleanIpcError(err));
     }
   };
 
@@ -219,7 +224,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
       const list = await window.kora.android.listApps();
       setApps(list);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setActionError(cleanIpcError(err));
     }
   };
 
