@@ -22,6 +22,11 @@ export interface DistilledElement {
   step?: string;
   draggable?: boolean;
   disabled?: boolean;
+  required?: boolean;
+  groupName?: string;
+  hasMedia?: boolean;
+  inViewport?: boolean;
+  viewportPos?: 'above' | 'visible' | 'below';
   questionContext?: string;
   inMatrix?: boolean;
   rect: ElementRect;
@@ -57,6 +62,10 @@ export interface DomSnapshot {
     height: number;
     scrollY: number;
     scrollHeight: number;
+    clientHeight?: number;
+    remainingBelowPx?: number;
+    remainingAbovePx?: number;
+    hasInnerScrollContainer?: boolean;
   };
   progress?: string;
   headings: string[];
@@ -65,6 +74,11 @@ export interface DomSnapshot {
   matrixGroups: MatrixGroup[];
   elements: DistilledElement[];
   hasLoginForm: boolean;
+  belowFoldInteractiveCount?: number;
+  hasVisualChoices?: boolean;
+  unansweredGroups?: string[];
+  unansweredMatrixRows?: string[];
+  unansweredRequiredFields?: string[];
   blockers: BlockerSignals;
   crossOriginIframes?: CrossOriginIframeRect[];
   fingerprint: string;
@@ -187,10 +201,63 @@ export function buildDistillFrameScript(opts?: {
 
   const allEntries = collectAllEntries(document.documentElement);
   for (const entry of allEntries) {
-    if (entry.node.hasAttribute && entry.node.hasAttribute('data-kora-id')) {
-      entry.node.removeAttribute('data-kora-id');
+    if (entry.node.hasAttribute) {
+      if (entry.node.hasAttribute('data-kora-id')) entry.node.removeAttribute('data-kora-id');
+      if (entry.node.hasAttribute('data-kora-scroll-root')) entry.node.removeAttribute('data-kora-scroll-root');
     }
   }
+
+  // Detect dominant scroll root (document vs inner overflow-y:auto/scroll container)
+  const docScrollEl = document.scrollingElement || document.documentElement;
+  const docScrollHeight = Math.round(docScrollEl ? docScrollEl.scrollHeight : document.documentElement.scrollHeight);
+  const docClientHeight = window.innerHeight;
+  const docCanScroll = docScrollHeight > docClientHeight + 24;
+  let activeScrollRoot = null;
+  let bestInnerScore = -1;
+  for (const entry of allEntries) {
+    const node = entry.node;
+    if (!node || node.nodeType !== 1) continue;
+    const tag = node.tagName;
+    if (tag === 'HTML' || tag === 'BODY') continue;
+    if (node.id === '__kora_cursor_root' || node.id === '__kora_som_overlay') continue;
+    if (!isVisible(node)) continue;
+    const win = getDocWin(node);
+    const st = win.getComputedStyle(node);
+    const ovY = st.overflowY || '';
+    if (ovY !== 'auto' && ovY !== 'scroll' && ovY !== 'overlay') continue;
+    const ch = node.clientHeight || 0;
+    const sh = node.scrollHeight || 0;
+    if (ch < window.innerHeight * 0.32 || sh <= ch + 24) continue;
+    const hasInteractive = Boolean(
+      node.querySelector &&
+        node.querySelector('input,select,textarea,button,[role="radio"],[role="checkbox"],[role="button"],[role="slider"]')
+    );
+    const scrollableDelta = sh - ch;
+    const score = (hasInteractive ? 100000 : 0) + scrollableDelta;
+    if (score > bestInnerScore) {
+      bestInnerScore = score;
+      activeScrollRoot = node;
+    }
+  }
+  if (activeScrollRoot) {
+    const innerDelta = activeScrollRoot.scrollHeight - activeScrollRoot.clientHeight;
+    const docDelta = Math.max(0, docScrollHeight - docClientHeight);
+    if (!docCanScroll || innerDelta > docDelta) {
+      activeScrollRoot.setAttribute('data-kora-scroll-root', '1');
+    } else {
+      activeScrollRoot = null;
+    }
+  }
+
+  const activeScrollY = activeScrollRoot ? Math.round(activeScrollRoot.scrollTop) : Math.round(window.scrollY);
+  const activeScrollHeight = activeScrollRoot ? Math.round(activeScrollRoot.scrollHeight) : docScrollHeight;
+  const activeClientHeight = activeScrollRoot ? Math.round(activeScrollRoot.clientHeight) : docClientHeight;
+  const remainingBelowPx = Math.max(0, activeScrollHeight - (activeScrollY + activeClientHeight));
+  const remainingAbovePx = Math.max(0, activeScrollY);
+  const hasInnerScrollContainer = Boolean(activeScrollRoot);
+  const scrollRootRect = activeScrollRoot ? activeScrollRoot.getBoundingClientRect() : null;
+  const visibleTop = scrollRootRect ? Math.max(0, scrollRootRect.top) : 0;
+  const visibleBottom = scrollRootRect ? Math.min(window.innerHeight, scrollRootRect.bottom) : window.innerHeight;
 
   const standardSelector = [
     'a[href]',
@@ -592,6 +659,32 @@ export function buildDistillFrameScript(opts?: {
       node.getAttribute('data-draggable') === 'true' ||
       undefined;
 
+    const required =
+      Boolean(node.required || node.getAttribute('aria-required') === 'true') || undefined;
+    const groupName = node.getAttribute('name') || undefined;
+
+    let hasMedia = undefined;
+    const mediaEl =
+      node.tagName === 'IMG' || node.tagName === 'CANVAS' || node.tagName === 'SVG'
+        ? node
+        : node.querySelector
+          ? node.querySelector('img, canvas, svg')
+          : null;
+    if (mediaEl && isVisible(mediaEl)) {
+      const mr = mediaEl.getBoundingClientRect();
+      if (mr.width >= 24 && mr.height >= 24) {
+        hasMedia = true;
+      }
+    }
+
+    const viewportPos =
+      rect.bottom < visibleTop + 2
+        ? 'above'
+        : rect.top > visibleBottom - 2
+          ? 'below'
+          : 'visible';
+    const inViewport = viewportPos === 'visible';
+
     elements.push({
       id,
       tag,
@@ -609,6 +702,11 @@ export function buildDistillFrameScript(opts?: {
       step: node.getAttribute('step') || undefined,
       draggable,
       disabled: Boolean(node.disabled || node.getAttribute('aria-disabled') === 'true') || undefined,
+      required,
+      groupName,
+      hasMedia,
+      inViewport,
+      viewportPos,
       questionContext: questionContext && questionContext !== label ? questionContext : undefined,
       rect: {
         x: Math.round(item.offsetX + rect.left + rect.width / 2),
@@ -783,13 +881,13 @@ export function buildDistillFrameScript(opts?: {
     const rawSeg = segParts.join('');
     segParts = [];
     const t = trunc(rawSeg, 320);
-    if (t && t.length >= 4 && !seenText.has(t) && textBlocks.length < 30) {
+    if (t && t.length >= 4 && !seenText.has(t) && textBlocks.length < 45) {
       seenText.add(t);
       textBlocks.push(t);
     }
   };
   const walkTextBlocks = (node) => {
-    if (!node || textBlocks.length >= 30) return;
+    if (!node || textBlocks.length >= 45) return;
     if (node.nodeType === 3) {
       const val = node.nodeValue || '';
       if (/\\S/.test(val)) segParts.push(val);
@@ -853,12 +951,12 @@ export function buildDistillFrameScript(opts?: {
     if (isBlock) flushSegment();
     if (node.shadowRoot) {
       for (const ch of node.shadowRoot.childNodes) {
-        if (textBlocks.length >= 30) break;
+        if (textBlocks.length >= 45) break;
         walkTextBlocks(ch);
       }
     }
     for (const ch of node.childNodes) {
-      if (textBlocks.length >= 30) break;
+      if (textBlocks.length >= 45) break;
       walkTextBlocks(ch);
     }
     if (isBlock) flushSegment();
@@ -1019,10 +1117,95 @@ export function buildDistillFrameScript(opts?: {
     }
   }
 
-  // Full-page fingerprint including scroll, selection, headings, textBlocks, progress, and ALL elements
+  // Unanswered tracking, below-fold count & visual choice detection
+  const belowFoldInteractiveCount = elements.filter(
+    (e) => e.viewportPos === 'below' && e.region !== 'nav' && e.region !== 'footer' && !e.disabled
+  ).length;
+
+  const elementById = new Map();
+  for (const e of elements) elementById.set(e.id, e);
+
+  const unansweredMatrixRows = [];
+  for (const mg of matrixGroups) {
+    for (const row of mg.rows) {
+      const anyAnswered = row.optionIds.some((oid) => {
+        const meta = elementById.get(oid);
+        return Boolean(meta && (meta.checked || meta.selected));
+      });
+      if (!anyAnswered && unansweredMatrixRows.length < 25) {
+        unansweredMatrixRows.push(row.label);
+      }
+    }
+  }
+
+  const unansweredGroups = [];
+  const radioGroups = new Map();
+  for (const e of elements) {
+    if (e.inMatrix || e.disabled || e.region === 'nav' || e.region === 'footer' || e.region === 'header') continue;
+    if (e.type === 'radio' || e.role === 'radio') {
+      const key = e.groupName || e.questionContext || '';
+      if (!key) continue;
+      const arr = radioGroups.get(key) || [];
+      arr.push(e);
+      radioGroups.set(key, arr);
+    }
+  }
+  for (const [key, opts] of radioGroups.entries()) {
+    if (opts.length >= 2 && !opts.some((o) => o.checked || o.selected)) {
+      if (unansweredGroups.length < 15) {
+        unansweredGroups.push(opts[0].questionContext || key);
+      }
+    }
+  }
+
+  const unansweredRequiredFields = [];
+  for (const e of elements) {
+    if (!e.required || e.disabled || e.region === 'nav' || e.region === 'footer') continue;
+    if (e.tag === 'select') {
+      const v = (e.value || '').trim();
+      if (!v || /^(kies|select|maak een keuze|--|\\s*)$/i.test(v)) {
+        unansweredRequiredFields.push(e.questionContext || e.label || 'Select');
+      }
+    } else if (e.type === 'checkbox') {
+      if (!e.checked) {
+        unansweredRequiredFields.push(e.questionContext || e.label || 'Checkbox');
+      }
+    } else if (e.type !== 'radio' && e.role !== 'radio') {
+      if (!e.value || !String(e.value).trim()) {
+        unansweredRequiredFields.push(e.questionContext || e.label || 'Invoerveld');
+      }
+    }
+  }
+
+  let visualChoicesCount = 0;
+  for (const e of elements) {
+    if (e.region === 'nav' || e.region === 'header' || e.region === 'footer' || !e.hasMedia) continue;
+    const lbl = (e.label || '').trim();
+    if (!lbl || lbl.length <= 3 || /^(div|span|button|label|li|a|radio|checkbox|afbeelding|image)$/i.test(lbl)) {
+      visualChoicesCount++;
+    }
+  }
+  let hasQuestionImage = false;
+  const qImgs = Array.from(
+    document.querySelectorAll('main img, form img, [role="main"] img, [data-question] img, .question img, [class*="question" i] img')
+  );
+  for (const img of qImgs) {
+    if (!isVisible(img) || img.closest('nav, header, footer')) continue;
+    const r = img.getBoundingClientRect();
+    if (r.width >= 80 && r.height >= 60) {
+      const meta = ((img.getAttribute('alt') || '') + ' ' + (img.className || '') + ' ' + (img.getAttribute('src') || '')).toLowerCase();
+      if (!/logo|powered|brand|badge|icon|favicon/.test(meta)) {
+        hasQuestionImage = true;
+        break;
+      }
+    }
+  }
+  const hasVisualChoices = visualChoicesCount >= 2 || hasQuestionImage;
+
+  // Full-page fingerprint including active scroll container position, selection, headings, textBlocks, progress, and ALL elements
   const fingerprintParts = [
     location.href,
-    String(Math.round(window.scrollY / 50)),
+    String(Math.round(activeScrollY / 50)),
     progress || '',
     headings.slice(0, 10).join('|'),
     alerts.join('|'),
@@ -1043,8 +1226,12 @@ export function buildDistillFrameScript(opts?: {
     viewport: {
       width: window.innerWidth,
       height: window.innerHeight,
-      scrollY: Math.round(window.scrollY),
-      scrollHeight: Math.round(document.documentElement.scrollHeight)
+      scrollY: activeScrollY,
+      scrollHeight: activeScrollHeight,
+      clientHeight: activeClientHeight,
+      remainingBelowPx,
+      remainingAbovePx,
+      hasInnerScrollContainer
     },
     progress,
     headings,
@@ -1053,6 +1240,11 @@ export function buildDistillFrameScript(opts?: {
     matrixGroups,
     elements,
     hasLoginForm,
+    belowFoldInteractiveCount,
+    hasVisualChoices: hasVisualChoices || undefined,
+    unansweredGroups: unansweredGroups.length > 0 ? unansweredGroups : undefined,
+    unansweredMatrixRows: unansweredMatrixRows.length > 0 ? unansweredMatrixRows : undefined,
+    unansweredRequiredFields: unansweredRequiredFields.length > 0 ? unansweredRequiredFields : undefined,
     blockers: {
       captchaDetected,
       twoFactorDetected,
@@ -1121,7 +1313,7 @@ export function mergeCrossOriginFrameSnapshots(
   );
   const textBlocks = dedupeStrings(
     [mainSnap.textBlocks, ...childSnaps.map((c) => c.textBlocks)],
-    34
+    45
   );
   const matrixGroups = [
     ...mainSnap.matrixGroups,
@@ -1145,10 +1337,46 @@ export function mergeCrossOriginFrameSnapshots(
   );
   const progress = mainSnap.progress || childSnaps.find((c) => Boolean(c.progress))?.progress;
 
+  const unansweredGroups = dedupeStrings(
+    [mainSnap.unansweredGroups ?? [], ...childSnaps.map((c) => c.unansweredGroups ?? [])],
+    20
+  );
+  const unansweredMatrixRows = dedupeStrings(
+    [mainSnap.unansweredMatrixRows ?? [], ...childSnaps.map((c) => c.unansweredMatrixRows ?? [])],
+    25
+  );
+  const unansweredRequiredFields = dedupeStrings(
+    [mainSnap.unansweredRequiredFields ?? [], ...childSnaps.map((c) => c.unansweredRequiredFields ?? [])],
+    20
+  );
+
+  const mainRem = mainSnap.viewport.remainingBelowPx ?? 0;
+  const maxChildRem = Math.max(0, ...childSnaps.map((c) => c.viewport.remainingBelowPx ?? 0));
+  const bestChildWithScroll = childSnaps.find((c) => (c.viewport.remainingBelowPx ?? 0) === maxChildRem);
+  const mergedViewport =
+    maxChildRem > mainRem && bestChildWithScroll
+      ? {
+          ...mainSnap.viewport,
+          scrollY: bestChildWithScroll.viewport.scrollY,
+          scrollHeight: Math.max(mainSnap.viewport.scrollHeight, bestChildWithScroll.viewport.scrollHeight),
+          clientHeight: bestChildWithScroll.viewport.clientHeight ?? mainSnap.viewport.clientHeight,
+          remainingBelowPx: maxChildRem,
+          remainingAbovePx: bestChildWithScroll.viewport.remainingAbovePx ?? mainSnap.viewport.remainingAbovePx,
+          hasInnerScrollContainer: true,
+        }
+      : mainSnap.viewport;
+
+  const belowFoldInteractiveCount =
+    (mainSnap.belowFoldInteractiveCount ?? 0) +
+    childSnaps.reduce((acc, c) => acc + (c.belowFoldInteractiveCount ?? 0), 0);
+
+  const hasVisualChoices =
+    Boolean(mainSnap.hasVisualChoices) || childSnaps.some((c) => Boolean(c.hasVisualChoices));
+
   const merged: DomSnapshot = {
     url: mainSnap.url,
     title: mainSnap.title || childSnaps.find((c) => Boolean(c.title))?.title || '',
-    viewport: mainSnap.viewport,
+    viewport: mergedViewport,
     progress,
     headings,
     alerts,
@@ -1156,6 +1384,11 @@ export function mergeCrossOriginFrameSnapshots(
     matrixGroups,
     elements,
     hasLoginForm: mainSnap.hasLoginForm || childSnaps.some((c) => c.hasLoginForm),
+    belowFoldInteractiveCount: belowFoldInteractiveCount > 0 ? belowFoldInteractiveCount : undefined,
+    hasVisualChoices: hasVisualChoices || undefined,
+    unansweredGroups: unansweredGroups.length > 0 ? unansweredGroups : undefined,
+    unansweredMatrixRows: unansweredMatrixRows.length > 0 ? unansweredMatrixRows : undefined,
+    unansweredRequiredFields: unansweredRequiredFields.length > 0 ? unansweredRequiredFields : undefined,
     blockers: {
       captchaDetected:
         mainSnap.blockers.captchaDetected || childSnaps.some((c) => c.blockers.captchaDetected),
@@ -1195,8 +1428,8 @@ export function buildSomOverlayScript(
       'top:' + Math.round(top) + 'px;' +
       'width:' + Math.round(width) + 'px;' +
       'height:' + Math.round(height) + 'px;' +
-      'border:1px dashed rgba(255,255,255,0.65);' +
-      'box-shadow:0 0 0 1px rgba(0,0,0,0.4);' +
+      'border:1.5px dashed rgba(250,204,21,0.82);' +
+      'box-shadow:0 0 0 1px rgba(0,0,0,0.55);' +
       'border-radius:4px;';
     root.appendChild(outline);
 
@@ -1204,11 +1437,11 @@ export function buildSomOverlayScript(
     tag.textContent = String(id);
     tag.style.cssText =
       'position:fixed;' +
-      'left:' + Math.max(0, Math.round(left)) + 'px;' +
-      'top:' + Math.max(0, Math.round(top)) + 'px;' +
-      'background:#111113;color:#ffffff;font:700 11px/1 ui-monospace,monospace;' +
-      'padding:2px 5px;border-radius:4px;border:1px solid #ffffff;' +
-      'box-shadow:0 2px 6px rgba(0,0,0,0.55);opacity:0.95;';
+      'left:' + Math.max(0, Math.min(window.innerWidth - 28, Math.round(left))) + 'px;' +
+      'top:' + Math.max(0, Math.min(window.innerHeight - 18, Math.round(top))) + 'px;' +
+      'background:#111113;color:#facc15;font:800 11px/1 ui-monospace,monospace;' +
+      'padding:2px 5px;border-radius:4px;border:1px solid #facc15;' +
+      'box-shadow:0 2px 6px rgba(0,0,0,0.65);opacity:0.96;';
     root.appendChild(tag);
   }
 
@@ -1276,10 +1509,32 @@ function formatElementLine(el: DistilledElement): string {
   if (el.draggable) {
     parts.push('(draggable)');
   }
+  if (el.viewportPos === 'below') {
+    parts.push('(lager)');
+  }
   if (el.disabled) {
     parts.push('(disabled)');
   }
   return parts.join(' ');
+}
+
+function isSurveyFormSnapshot(snapshot: DomSnapshot): boolean {
+  if (snapshot.matrixGroups.length > 0) return true;
+  const surveyControlCount = snapshot.elements.filter(
+    (e) =>
+      e.region !== 'nav' &&
+      e.region !== 'footer' &&
+      (e.type === 'radio' ||
+        e.type === 'checkbox' ||
+        e.type === 'range' ||
+        e.role === 'slider' ||
+        e.role === 'radio' ||
+        e.role === 'checkbox' ||
+        e.tag === 'select' ||
+        e.tag === 'textarea' ||
+        e.draggable === true)
+  ).length;
+  return surveyControlCount >= 2;
 }
 
 export function formatDomSnapshot(
@@ -1288,8 +1543,21 @@ export function formatDomSnapshot(
 ): string {
   const lines: string[] = [];
   const progressPart = snapshot.progress ? ` | progress ${snapshot.progress}` : '';
+  const clientH = snapshot.viewport.clientHeight ?? snapshot.viewport.height;
+  const remBelow =
+    snapshot.viewport.remainingBelowPx ??
+    Math.max(0, snapshot.viewport.scrollHeight - (snapshot.viewport.scrollY + clientH));
+  const belowPart =
+    remBelow > 80
+      ? ` | ${remBelow}px onder de vouw${
+          (snapshot.belowFoldInteractiveCount ?? 0) > 0
+            ? `, ${snapshot.belowFoldInteractiveCount} elementen lager`
+            : ''
+        }`
+      : '';
+
   lines.push(
-    `[PAGE] ${snapshot.title || '(geen titel)'} | ${snapshot.url}${progressPart} | scroll ${snapshot.viewport.scrollY}/${snapshot.viewport.scrollHeight} (vp ${snapshot.viewport.width}x${snapshot.viewport.height})`
+    `[PAGE] ${snapshot.title || '(geen titel)'} | ${snapshot.url}${progressPart} | scroll ${snapshot.viewport.scrollY}/${snapshot.viewport.scrollHeight} (vp ${snapshot.viewport.width}x${snapshot.viewport.height})${belowPart}`
   );
 
   if (snapshot.blockers.captchaDetected || snapshot.blockers.twoFactorDetected || snapshot.blockers.paymentFormDetected) {
@@ -1304,9 +1572,23 @@ export function formatDomSnapshot(
     lines.push(`[ALERTS] ${snapshot.alerts.join(' | ')}`);
   }
 
-  const maxTextBlocks = mode === 'full_text' ? snapshot.textBlocks.length : 14;
+  const maxTextBlocks = mode === 'full_text' ? snapshot.textBlocks.length : 18;
   if (snapshot.textBlocks.length > 0 && maxTextBlocks > 0) {
     lines.push(`[TEXT] ${snapshot.textBlocks.slice(0, maxTextBlocks).join(' / ')}`);
+  }
+
+  const openItems: string[] = [];
+  if (snapshot.unansweredMatrixRows && snapshot.unansweredMatrixRows.length > 0) {
+    openItems.push(`Matrix-rijen: ${snapshot.unansweredMatrixRows.slice(0, 6).join(', ')}`);
+  }
+  if (snapshot.unansweredGroups && snapshot.unansweredGroups.length > 0) {
+    openItems.push(`Keuzevragen: ${snapshot.unansweredGroups.slice(0, 4).join(', ')}`);
+  }
+  if (snapshot.unansweredRequiredFields && snapshot.unansweredRequiredFields.length > 0) {
+    openItems.push(`Verplichte velden: ${snapshot.unansweredRequiredFields.slice(0, 4).join(', ')}`);
+  }
+  if (openItems.length > 0) {
+    lines.push(`[OPENSTAAND] ${openItems.join(' | ')}`);
   }
 
   for (const matrix of snapshot.matrixGroups) {
@@ -1317,7 +1599,22 @@ export function formatDomSnapshot(
   }
 
   lines.push('[ELEMENTS]');
-  const flatElements = snapshot.elements.filter((el) => !el.inMatrix);
+  const allFlat = snapshot.elements.filter((el) => !el.inMatrix);
+  const navFooterNoiseCount = allFlat.filter(
+    (el) =>
+      (el.region === 'nav' || el.region === 'footer') &&
+      !(el.tag === 'button' && /volgende|next|verstuur|submit|verder|continue/i.test(el.label))
+  ).length;
+  const stripChrome = mode === 'compact' && isSurveyFormSnapshot(snapshot) && navFooterNoiseCount >= 4;
+  const filtered = stripChrome
+    ? allFlat.filter(
+        (el) =>
+          (el.region !== 'nav' && el.region !== 'footer') ||
+          (el.tag === 'button' && /volgende|next|verstuur|submit|verder|continue/i.test(el.label))
+      )
+    : allFlat;
+  const flatElements = filtered.length > 0 ? filtered : allFlat;
+
   for (const el of flatElements) {
     lines.push(formatElementLine(el));
   }
@@ -1346,6 +1643,7 @@ export function computeSnapshotDiff(
     nextMap.set(keyOf(e), e);
   }
 
+  const scrollChanged = Math.abs((prev.viewport?.scrollY ?? 0) - (next.viewport?.scrollY ?? 0)) >= 40;
   let unchanged = 0;
   const changed: DistilledElement[] = [];
   const added: DistilledElement[] = [];
@@ -1360,7 +1658,8 @@ export function computeSnapshotDiff(
       old.checked !== e.checked ||
       old.selected !== e.selected ||
       old.disabled !== e.disabled ||
-      old.id !== e.id
+      old.id !== e.id ||
+      (scrollChanged && old.viewportPos !== e.viewportPos && e.viewportPos === 'visible')
     ) {
       changed.push(e);
     } else {
@@ -1389,8 +1688,14 @@ export function computeSnapshotDiff(
 
   const lines: string[] = [];
   const progressPart = next.progress ? ` | progress ${next.progress}` : '';
+  const clientH = next.viewport.clientHeight ?? next.viewport.height;
+  const remBelow =
+    next.viewport.remainingBelowPx ??
+    Math.max(0, next.viewport.scrollHeight - (next.viewport.scrollY + clientH));
+  const belowPart = remBelow > 80 ? ` | ${remBelow}px onder de vouw` : '';
+
   lines.push(
-    `[PAGE DIFF] ${next.url}${progressPart} | scroll ${next.viewport.scrollY}/${next.viewport.scrollHeight} (${unchanged} elementen ongewijzigd)`
+    `[PAGE DIFF] ${next.url}${progressPart} | scroll ${next.viewport.scrollY}/${next.viewport.scrollHeight}${belowPart} (${unchanged} elementen ongewijzigd)`
   );
 
   if (next.blockers.captchaDetected || next.blockers.twoFactorDetected || next.blockers.paymentFormDetected) {
@@ -1406,7 +1711,7 @@ export function computeSnapshotDiff(
   }
 
   if (textChanged && next.textBlocks.length > 0) {
-    lines.push(`[TEXT] ${next.textBlocks.slice(0, 14).join(' / ')}`);
+    lines.push(`[TEXT] ${next.textBlocks.slice(0, 18).join(' / ')}`);
   }
 
   if (changed.length > 0) {
@@ -1424,7 +1729,7 @@ export function computeSnapshotDiff(
   if (removed.length > 0) {
     lines.push(`[REMOVED] ${removed.map((r) => `[${r.id}] "${r.label}"`).join(', ')}`);
   }
-  if (changed.length === 0 && added.length === 0 && removed.length === 0 && !headingsChanged && !textChanged && !alertsChanged) {
+  if (changed.length === 0 && added.length === 0 && removed.length === 0 && !headingsChanged && !textChanged && !alertsChanged && !scrollChanged) {
     lines.push('(geen DOM-wijzigingen ten opzichte van vorige stap)');
   }
 

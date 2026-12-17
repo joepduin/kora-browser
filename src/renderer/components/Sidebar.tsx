@@ -10,6 +10,7 @@ import {
   PanelLeftOpen,
   Plus,
   ServerCog,
+  SquarePen,
   Sun,
   Trash2,
 } from 'lucide-react';
@@ -52,10 +53,10 @@ const STATUS_LABELS: Record<AgentStatus, string> = {
 };
 
 const KoraMark: React.FC = () => (
-  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
     <circle cx="12" cy="12" r="9.25" stroke="currentColor" strokeWidth="1.9" />
     <path d="M8.5 15.5L15.8 8.2" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
-    <circle cx="15.8" cy="15.8" r="1.4" fill="currentColor" />
+    <circle cx="15.8" cy="15.8" r="1.5" fill="currentColor" />
   </svg>
 );
 
@@ -81,294 +82,265 @@ export const Sidebar: React.FC<SidebarProps> = ({
   vaultUnlocked,
   updateAvailable,
 }) => {
-  if (collapsed) {
-    return (
-      <aside className="sidebar collapsed">
-        <div className="sidebar-top" style={{ justifyContent: 'center' }}>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onToggleCollapse}
-            title="Zijbalk uitklappen"
-          >
-            <PanelLeftOpen size={16} />
-          </button>
-        </div>
-        <div
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            gap: 8,
-            paddingTop: 10,
-            flex: 1,
-          }}
-        >
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onNewGeneralChat}
-            title="Nieuwe chat"
-          >
-            <MessageSquare size={16} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onOpenNewAgentModal}
-            title="Nieuwe agent"
-          >
-            <Bot size={16} />
-          </button>
-          <div style={{ flex: 1 }} />
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onOpenVault}
-            title="Password Vault"
-          >
-            <KeyRound size={16} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onOpenProviders}
-            title="API & Modellen"
-          >
-            <ServerCog size={16} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onOpenUpdates}
-            title="Updates"
-            style={updateAvailable ? { color: 'var(--text-primary)' } : undefined}
-          >
-            <Download size={16} />
-          </button>
-        </div>
-      </aside>
-    );
-  }
-
   return (
-    <aside className="sidebar">
+    <aside className={`sidebar ${collapsed ? 'collapsed' : ''}`}>
       <div className="sidebar-top">
-        <div className="brand-mark">
-          <KoraMark />
-          <span>Kora</span>
-        </div>
+        {!collapsed && (
+          <div className="brand-lockup">
+            <span className="brand-logo">
+              <KoraMark />
+            </span>
+            <span>Kora</span>
+          </div>
+        )}
         <button
           type="button"
           className="icon-btn"
+          title={collapsed ? 'Zijbalk uitklappen' : 'Zijbalk inklappen'}
           onClick={onToggleCollapse}
-          title="Zijbalk inklappen"
         >
-          <PanelLeftClose size={16} />
+          {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
         </button>
       </div>
 
       <div className="sidebar-actions">
         <button
           type="button"
-          className="sidebar-pill-btn"
+          className="sidebar-action-row"
+          title="Nieuwe algemene chat"
           onClick={onNewGeneralChat}
-          title="Normale chat zonder browser"
         >
-          <Plus size={14} />
-          <span>Nieuwe chat</span>
+          <SquarePen size={15} />
+          {!collapsed && <span>Nieuwe chat</span>}
         </button>
         <button
           type="button"
-          className="sidebar-pill-btn"
+          className="sidebar-action-row"
+          title="Nieuwe survey-agent aanmaken"
           onClick={onOpenNewAgentModal}
-          title="Nieuwe browser-agent met eigen sessie"
         >
-          <Bot size={14} />
-          <span>Agent</span>
+          <Bot size={15} />
+          {!collapsed && <span>Nieuwe agent</span>}
         </button>
       </div>
 
       <div className="sidebar-scroll">
-        <div className="sidebar-section-label">
-          <span>Agents</span>
-          <span>{agents.length}</span>
-        </div>
+        {!collapsed ? (
+          <>
+            <div className="sidebar-section-label">
+              <span>Agents (Werkruimtes)</span>
+            </div>
 
-        {agents.map((ag) => {
-          const id = ag.profile.id;
-          const status = agentStatuses[id] ?? ag.status ?? 'idle';
-          const isAgentSelected = selectedAgentId === id;
-          const chats = agentChatsMap[id] ?? [];
+            {agents.map((ag) => {
+              const status = agentStatuses[ag.profile.id] ?? ag.status ?? 'idle';
+              const chats = agentChatsMap[ag.profile.id] ?? [];
+              const isSelectedAgent = selectedAgentId === ag.profile.id;
 
-          return (
-            <div key={id} className="agent-group">
-              <button
-                type="button"
-                className={`agent-row ${isAgentSelected ? 'active' : ''}`}
-                onClick={() => {
-                  if (chats[0]) {
-                    onSelectChat(id, chats[0].id);
-                  } else {
-                    onNewAgentChat(id);
-                  }
-                }}
-              >
-                <div
-                  className="agent-avatar"
-                  style={{ background: ag.profile.avatarColor || 'var(--bg-elevated)' }}
-                >
-                  {ag.profile.name.slice(0, 1).toUpperCase()}
-                </div>
-                <div className="agent-meta">
-                  <div className="agent-name">{ag.profile.name}</div>
-                  <div className="agent-status-row">
-                    <span className={`status-dot ${status}`} />
-                    <span>{STATUS_LABELS[status]}</span>
+              return (
+                <div key={ag.profile.id} className="agent-group">
+                  <div
+                    className={`agent-row ${isSelectedAgent ? 'active' : ''}`}
+                    onClick={() => {
+                      if (chats[0]) {
+                        onSelectChat(ag.profile.id, chats[0].id);
+                      } else {
+                        onNewAgentChat(ag.profile.id);
+                      }
+                    }}
+                  >
+                    <div className="agent-row-main">
+                      <div
+                        className="agent-avatar"
+                        style={{ background: ag.profile.avatarColor || '#10a37f' }}
+                      >
+                        {ag.profile.name.slice(0, 1).toUpperCase()}
+                      </div>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="agent-name">{ag.profile.name}</div>
+                        <div className="agent-meta-sub">{STATUS_LABELS[status]}</div>
+                      </div>
+                      <span className={`status-dot ${status}`} title={STATUS_LABELS[status]} />
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: 22, height: 22 }}
+                      title={`Nieuwe taak voor ${ag.profile.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onNewAgentChat(ag.profile.id);
+                      }}
+                    >
+                      <Plus size={13} />
+                    </button>
                   </div>
+
+                  {chats.length > 0 && (
+                    <div className="chat-sub-list">
+                      {chats.map((c) => {
+                        const isActive = isSelectedAgent && selectedChatId === c.id;
+                        return (
+                          <div
+                            key={c.id}
+                            className={`chat-item ${isActive ? 'active' : ''}`}
+                            onClick={() => onSelectChat(ag.profile.id, c.id)}
+                          >
+                            <span className="chat-item-title">{c.title}</span>
+                            <button
+                              type="button"
+                              className="chat-item-del"
+                              title="Chat verwijderen"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteChat(ag.profile.id, c.id);
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-                <span
-                  role="button"
-                  tabIndex={0}
+              );
+            })}
+
+            {generalChats.length > 0 && (
+              <>
+                <div className="sidebar-section-label">
+                  <span>Algemene chats</span>
+                </div>
+                {generalChats.map((c) => {
+                  const isActive = selectedAgentId === null && selectedChatId === c.id;
+                  return (
+                    <div
+                      key={c.id}
+                      className={`chat-item ${isActive ? 'active' : ''}`}
+                      onClick={() => onSelectChat(null, c.id)}
+                    >
+                      <MessageSquare size={13} style={{ flexShrink: 0, opacity: 0.7 }} />
+                      <span className="chat-item-title">{c.title}</span>
+                      <button
+                        type="button"
+                        className="chat-item-del"
+                        title="Verwijderen"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteChat(null, c.id);
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'center' }}>
+            {agents.map((ag) => {
+              const status = agentStatuses[ag.profile.id] ?? ag.status ?? 'idle';
+              const chats = agentChatsMap[ag.profile.id] ?? [];
+              return (
+                <button
+                  key={ag.profile.id}
+                  type="button"
                   className="icon-btn"
-                  style={{ width: 24, height: 24 }}
-                  title="Nieuwe taak voor deze agent"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onNewAgentChat(id);
+                  style={{ width: 34, height: 34 }}
+                  title={`${ag.profile.name} (${STATUS_LABELS[status]})`}
+                  onClick={() => {
+                    if (chats[0]) onSelectChat(ag.profile.id, chats[0].id);
+                    else onNewAgentChat(ag.profile.id);
                   }}
                 >
-                  <Plus size={13} />
-                </span>
-              </button>
-
-              {isAgentSelected && chats.length > 0 && (
-                <div className="agent-subchats">
-                  {chats.map((c) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      className={`nav-item ${selectedChatId === c.id ? 'active' : ''}`}
-                      onClick={() => onSelectChat(id, c.id)}
-                    >
-                      <span className="nav-item-label">{c.title}</span>
-                      {chats.length > 1 && (
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          className="nav-item-trash"
-                          title="Chat verwijderen"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteChat(id, c.id);
-                          }}
-                        >
-                          <Trash2 size={12} />
-                        </span>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })}
-
-        <div className="sidebar-section-label" style={{ marginTop: 10 }}>
-          <span>Chats</span>
-          <button
-            type="button"
-            className="icon-btn"
-            style={{ width: 22, height: 22 }}
-            onClick={onNewGeneralChat}
-            title="Nieuwe chat"
-          >
-            <Plus size={12} />
-          </button>
-        </div>
-
-        {generalChats.length === 0 ? (
-          <div style={{ padding: '4px 9px', fontSize: 12, color: 'var(--text-muted)' }}>
-            Geen chats.
+                  <div
+                    className="agent-avatar"
+                    style={{ background: ag.profile.avatarColor || '#10a37f' }}
+                  >
+                    {ag.profile.name.slice(0, 1).toUpperCase()}
+                  </div>
+                </button>
+              );
+            })}
           </div>
-        ) : (
-          generalChats.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              className={`nav-item ${
-                selectedAgentId === null && selectedChatId === c.id ? 'active' : ''
-              }`}
-              onClick={() => onSelectChat(null, c.id)}
-            >
-              <MessageSquare size={14} />
-              <span className="nav-item-label">{c.title}</span>
-              <span
-                role="button"
-                tabIndex={0}
-                className="nav-item-trash"
-                title="Chat verwijderen"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDeleteChat(null, c.id);
-                }}
-              >
-                <Trash2 size={12} />
-              </span>
-            </button>
-          ))
         )}
       </div>
 
-      <div className="sidebar-footer">
-        <button type="button" className="nav-item" onClick={onOpenVault}>
-          <KeyRound size={15} />
-          <span className="nav-item-label">Password Vault</span>
-          <span className={`badge-soft ${vaultUnlocked ? 'active-pill' : ''}`}>
-            {vaultUnlocked ? 'Open' : 'Slot'}
+      <div className="sidebar-bottom">
+        <button
+          type="button"
+          className="sidebar-tool-btn"
+          title="Password Vault"
+          onClick={onOpenVault}
+        >
+          <span className="sidebar-tool-left">
+            <KeyRound size={15} />
+            {!collapsed && <span>Password Vault</span>}
+          </span>
+          {!collapsed && (
+            <span
+              className="badge-dot"
+              style={{ background: vaultUnlocked ? 'var(--success)' : 'var(--warning)' }}
+              title={vaultUnlocked ? 'Ontgrendeld' : 'Vergrendeld'}
+            />
+          )}
+        </button>
+
+        <button
+          type="button"
+          className="sidebar-tool-btn"
+          title="API-modellen & providers"
+          onClick={onOpenProviders}
+        >
+          <span className="sidebar-tool-left">
+            <ServerCog size={15} />
+            {!collapsed && <span>API & Modellen</span>}
           </span>
         </button>
 
-        <button type="button" className="nav-item" onClick={onOpenProviders}>
-          <ServerCog size={15} />
-          <span className="nav-item-label">API & Modellen</span>
+        <button
+          type="button"
+          className="sidebar-tool-btn"
+          title="Updates & backups"
+          onClick={onOpenUpdates}
+        >
+          <span className="sidebar-tool-left">
+            <Download size={15} />
+            {!collapsed && <span>Updates</span>}
+          </span>
+          {!collapsed && updateAvailable && <span className="badge-dot" />}
         </button>
 
-        <button type="button" className="nav-item" onClick={onOpenUpdates}>
-          <Download size={15} />
-          <span className="nav-item-label">Updates</span>
-          {updateAvailable && <span className="badge-soft active-pill">Nieuw</span>}
-        </button>
-
-        <div className="theme-switch-row" aria-label="Thema">
-          <button
-            type="button"
-            className={`theme-btn ${theme === 'dark' ? 'active' : ''}`}
-            onClick={() => onSelectTheme('dark')}
-            title="Donker thema"
-          >
-            <Moon size={12} />
-            <span>Donker</span>
-          </button>
-          <button
-            type="button"
-            className={`theme-btn ${theme === 'light' ? 'active' : ''}`}
-            onClick={() => onSelectTheme('light')}
-            title="Licht thema"
-          >
-            <Sun size={12} />
-            <span>Licht</span>
-          </button>
-          <button
-            type="button"
-            className={`theme-btn ${theme === 'auto' ? 'active' : ''}`}
-            onClick={() => onSelectTheme('auto')}
-            title="Volgt Windows systeemthema"
-          >
-            <Monitor size={12} />
-            <span>Auto</span>
-          </button>
-        </div>
+        {!collapsed && (
+          <div className="theme-pill-group" role="group" aria-label="Thema">
+            <button
+              type="button"
+              className={`theme-pill-btn ${theme === 'dark' ? 'active' : ''}`}
+              onClick={() => onSelectTheme('dark')}
+            >
+              <Moon size={11} />
+              <span>Donker</span>
+            </button>
+            <button
+              type="button"
+              className={`theme-pill-btn ${theme === 'light' ? 'active' : ''}`}
+              onClick={() => onSelectTheme('light')}
+            >
+              <Sun size={11} />
+              <span>Licht</span>
+            </button>
+            <button
+              type="button"
+              className={`theme-pill-btn ${theme === 'auto' ? 'active' : ''}`}
+              onClick={() => onSelectTheme('auto')}
+            >
+              <Monitor size={11} />
+              <span>Auto</span>
+            </button>
+          </div>
+        )}
       </div>
     </aside>
   );

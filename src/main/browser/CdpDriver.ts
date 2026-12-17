@@ -59,6 +59,51 @@ const FIND_KORA_EL_HELPER = `
   }
 `;
 
+const FIND_SCROLL_ROOT_HELPER = `
+  function findActiveScrollRoot(preferTargetEl) {
+    const marked = document.querySelector('[data-kora-scroll-root="1"]');
+    if (marked && marked.scrollHeight > marked.clientHeight + 10) {
+      return { el: marked, isDocRoot: false };
+    }
+    if (preferTargetEl) {
+      let cur = preferTargetEl.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        try {
+          const st = window.getComputedStyle(cur);
+          const oy = st.overflowY;
+          if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && cur.scrollHeight > cur.clientHeight + 10) {
+            return { el: cur, isDocRoot: false };
+          }
+        } catch {}
+        cur = cur.parentElement;
+      }
+    }
+    let best = null;
+    let bestArea = 0;
+    const candidates = document.querySelectorAll('main, section, article, div, form, [role="main"]');
+    for (let i = 0; i < candidates.length && i < 600; i++) {
+      const c = candidates[i];
+      if (!c) continue;
+      try {
+        const st = window.getComputedStyle(c);
+        const oy = st.overflowY;
+        if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') continue;
+        if (c.scrollHeight <= c.clientHeight + 20) continue;
+        const r = c.getBoundingClientRect();
+        if (r.height < 160 || r.width < 120) continue;
+        const area = r.width * r.height;
+        if (area > bestArea) {
+          bestArea = area;
+          best = c;
+        }
+      } catch {}
+    }
+    if (best) return { el: best, isDocRoot: false };
+    const docRoot = document.scrollingElement || document.documentElement || document.body;
+    return { el: docRoot, isDocRoot: true };
+  }
+`;
+
 const CURSOR_OVERLAY_SCRIPT = `(() => {
   if (window.__koraCursor) return;
   const host = document.createElement('div');
@@ -522,12 +567,17 @@ export class CdpDriver {
     highlightRect?: { left: number; top: number; width: number; height: number } | null
   ): Promise<void> {
     await this.ensureCursorOverlay();
-    const steps = speedMode === 'fast' ? 5 : 14;
-    const totalMs = speedMode === 'fast' ? 90 : 300;
+    const steps = speedMode === 'fast' ? 3 : speedMode === 'balanced' ? 6 : 10;
+    const totalMs = speedMode === 'fast' ? 60 : speedMode === 'balanced' ? 120 : 220;
     const stepDelay = Math.max(8, Math.round(totalMs / steps));
 
-    const startX = this.cursorX;
-    const startY = this.cursorY;
+    const maxX = Math.max(1, (this.lastSnapshot?.viewport.width || 1920) - 1);
+    const maxY = Math.max(1, (this.lastSnapshot?.viewport.height || 1200) - 1);
+    const tx = Math.max(0, Math.min(maxX, Math.round(targetX)));
+    const ty = Math.max(0, Math.min(maxY, Math.round(targetY)));
+
+    const startX = Math.max(0, Math.min(maxX, Math.round(this.cursorX)));
+    const startY = Math.max(0, Math.min(maxY, Math.round(this.cursorY)));
 
     if (highlightRect !== undefined) {
       await this.evalJs(
@@ -539,14 +589,14 @@ export class CdpDriver {
     for (let i = 1; i <= steps; i++) {
       const t = i / steps;
       const eased = 1 - Math.pow(1 - t, 3);
-      const x = Math.round(startX + (targetX - startX) * eased);
-      const y = Math.round(startY + (targetY - startY) * eased);
+      const x = i === steps ? tx : Math.max(0, Math.min(maxX, Math.round(startX + (tx - startX) * eased)));
+      const y = i === steps ? ty : Math.max(0, Math.min(maxY, Math.round(startY + (ty - startY) * eased)));
       if (!this.webContents.isDestroyed()) {
-        this.webContents.sendInputEvent({
-          type: 'mouseMove',
+        await this.cdp('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
           x,
           y,
-        });
+        }).catch(() => undefined);
       }
       await this.evalJs(
         `window.__koraCursor?.move(${x}, ${y}, ${JSON.stringify(label ?? '')})`,
@@ -555,8 +605,16 @@ export class CdpDriver {
       if (i < steps) await sleep(stepDelay);
     }
 
-    this.cursorX = Math.round(targetX);
-    this.cursorY = Math.round(targetY);
+    if (!this.webContents.isDestroyed()) {
+      await this.cdp('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: tx,
+        y: ty,
+      }).catch(() => undefined);
+    }
+
+    this.cursorX = tx;
+    this.cursorY = ty;
   }
 
   async captureSnapshot(): Promise<DomSnapshot> {
@@ -747,6 +805,103 @@ export class CdpDriver {
     }
   }
 
+  async waitForPageTransition(opts: {
+    previousElementId?: number;
+    nextElementId?: number;
+    prevPromptSnippet?: string;
+    prevUrl?: string;
+    timeoutMs?: number;
+  }): Promise<{ transitioned: boolean; reason?: string; elapsedMs: number }> {
+    const start = Date.now();
+    const timeoutMs = opts.timeoutMs ?? 950;
+    const prevUrl = opts.prevUrl || '';
+
+    const initialDelay = Math.min(140, timeoutMs);
+    if (initialDelay > 0) await sleep(initialDelay);
+
+    while (true) {
+      const elapsedMs = Date.now() - start;
+      if (this.webContents.isDestroyed() || this.webContents.isLoading()) {
+        return { transitioned: true, reason: 'navigation_loading', elapsedMs };
+      }
+      if (prevUrl) {
+        try {
+          const curUrl = this.webContents.getURL();
+          if (curUrl && curUrl !== prevUrl) {
+            return { transitioned: true, reason: 'url_changed', elapsedMs };
+          }
+        } catch {
+          return { transitioned: true, reason: 'url_unavailable', elapsedMs };
+        }
+      }
+
+      const domTransitioned = await this.hasPageTransitioned({
+        previousElementId: opts.previousElementId,
+        nextElementId: opts.nextElementId,
+        prevPromptSnippet: opts.prevPromptSnippet,
+      }).catch(() => true);
+
+      if (domTransitioned) {
+        return { transitioned: true, reason: 'dom_changed', elapsedMs: Date.now() - start };
+      }
+
+      if (Date.now() - start >= timeoutMs) {
+        return { transitioned: false, elapsedMs: Date.now() - start };
+      }
+      await sleep(Math.min(90, Math.max(20, timeoutMs - (Date.now() - start))));
+    }
+  }
+
+  private async waitForStableRect(
+    targetFrame: WebFrameMain | null,
+    elementId: number
+  ): Promise<void> {
+    await this.evalInFrame(
+      targetFrame,
+      `(() => new Promise((resolve) => {
+        ${FIND_KORA_EL_HELPER}
+        const hit = findKoraElement(${elementId});
+        if (!hit) { resolve(false); return; }
+        let prev = null;
+        let frames = 0;
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          resolve(ok);
+        };
+        const safety = setTimeout(() => finish(true), 290);
+        const start = performance.now();
+        const step = () => {
+          if (settled) return;
+          frames++;
+          const r = hit.el.getBoundingClientRect();
+          const cur = { l: r.left, t: r.top, w: r.width, h: r.height };
+          if (
+            prev &&
+            Math.abs(cur.l - prev.l) <= 1.5 &&
+            Math.abs(cur.t - prev.t) <= 1.5 &&
+            Math.abs(cur.w - prev.w) <= 1.5 &&
+            Math.abs(cur.h - prev.h) <= 1.5
+          ) {
+            clearTimeout(safety);
+            finish(true);
+            return;
+          }
+          prev = cur;
+          if (frames >= 12 || performance.now() - start >= 260) {
+            clearTimeout(safety);
+            finish(true);
+            return;
+          }
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      }))()`,
+      'waitForStableRect'
+    ).catch(() => undefined);
+  }
+
   private async resolveElementGeometry(elementId: number): Promise<ElementGeometry> {
     const mainFrame = this.getMainFrame();
     const targetFrame = this.getTargetFrame(elementId);
@@ -760,14 +915,47 @@ export class CdpDriver {
       targetFrame,
       `(() => {
         ${FIND_KORA_EL_HELPER}
+        ${FIND_SCROLL_ROOT_HELPER}
         const hit = findKoraElement(${elementId});
         if (!hit) return false;
         hit.el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        const r = hit.el.getBoundingClientRect();
+        const sr = findActiveScrollRoot(hit.el);
+        const topEdge = 84;
+        const bottomEdge = window.innerHeight - 84;
+        let nudgeY = 0;
+        if (r.top < topEdge) {
+          nudgeY = r.top - (topEdge + 24);
+        } else if (r.bottom > bottomEdge) {
+          nudgeY = r.bottom - (bottomEdge - 24);
+        } else if (r.width >= 4 && r.height >= 4) {
+          const cx = Math.max(0, Math.min(window.innerWidth - 1, Math.round(hit.ox + r.left + r.width / 2)));
+          const cy = Math.max(0, Math.min(window.innerHeight - 1, Math.round(hit.oy + r.top + r.height / 2)));
+          const topEl = document.elementFromPoint(cx, cy);
+          if (topEl && topEl !== hit.el && !hit.el.contains(topEl) && !topEl.contains(hit.el)) {
+            const st = window.getComputedStyle(topEl);
+            if (st.position === 'fixed' || st.position === 'sticky') {
+              const barRect = topEl.getBoundingClientRect();
+              if (barRect.top < window.innerHeight / 2) {
+                nudgeY = -(Math.max(84, barRect.height + 24));
+              } else {
+                nudgeY = Math.max(84, barRect.height + 24);
+              }
+            }
+          }
+        }
+        if (nudgeY !== 0) {
+          if (sr.el && !sr.isDocRoot) {
+            sr.el.scrollTop += nudgeY;
+          } else {
+            window.scrollBy({ top: nudgeY, behavior: 'instant' });
+          }
+        }
         return true;
       })()`,
       'scrollIntoView'
     );
-    await sleep(40);
+    await this.waitForStableRect(targetFrame, elementId);
 
     const runHitTest = async (): Promise<(ElementGeometry & { needsScrollAdjust?: number }) | null> => {
       const localGeom = await this.evalInFrame<{
@@ -799,20 +987,71 @@ export class CdpDriver {
             [0.75, 0.5],
             [0.5, 0.25],
             [0.5, 0.75],
+            [0.25, 0.25],
+            [0.75, 0.25],
+            [0.25, 0.75],
+            [0.75, 0.75],
           ];
+
+          const containerTags = { LABEL: 1, DIV: 1, LI: 1, TD: 1, SPAN: 1 };
+          let innerCtrl = null;
+          if (containerTags[hit.el.tagName] && hit.el.querySelectorAll) {
+            const cands = Array.from(
+              hit.el.querySelectorAll('input:not([type="hidden"]), button, a[href], [role="radio"], [role="checkbox"]')
+            ).filter((c) => {
+              try {
+                const st = window.getComputedStyle(c);
+                if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+                const cr = c.getBoundingClientRect();
+                return cr.width >= 6 && cr.height >= 6 && cr.right >= r.left - 4 && cr.left <= r.right + 4 && cr.bottom >= r.top - 4 && cr.top <= r.bottom + 4;
+              } catch {
+                return false;
+              }
+            });
+            if (cands.length === 1) innerCtrl = cands[0];
+          }
+
           let chosenX = Math.round(left + r.width / 2);
           let chosenY = Math.round(top + r.height / 2);
+          let chosenRect = { left, top, width: Math.round(r.width), height: Math.round(r.height) };
           let unoccluded = false;
-          for (const [fx, fy] of pts) {
-            const cx = Math.round(hit.ox + r.left + r.width * fx);
-            const cy = Math.round(hit.oy + r.top + r.height * fy);
-            if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) continue;
-            const topEl = deepElementFromPoint(cx, cy);
-            if (isHitForTarget(topEl, hit.el)) {
-              chosenX = cx;
-              chosenY = cy;
-              unoccluded = true;
-              break;
+
+          if (innerCtrl) {
+            const ir = innerCtrl.getBoundingClientRect();
+            const iLeft = Math.round(hit.ox + ir.left);
+            const iTop = Math.round(hit.oy + ir.top);
+            for (const [fx, fy] of pts) {
+              const cx = Math.round(iLeft + ir.width * fx);
+              const cy = Math.round(iTop + ir.height * fy);
+              if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) continue;
+              const topEl = deepElementFromPoint(cx, cy);
+              if (isHitForTarget(topEl, hit.el) || isHitForTarget(topEl, innerCtrl)) {
+                chosenX = cx;
+                chosenY = cy;
+                chosenRect = {
+                  left: iLeft,
+                  top: iTop,
+                  width: Math.round(ir.width),
+                  height: Math.round(ir.height),
+                };
+                unoccluded = true;
+                break;
+              }
+            }
+          }
+
+          if (!unoccluded) {
+            for (const [fx, fy] of pts) {
+              const cx = Math.round(hit.ox + r.left + r.width * fx);
+              const cy = Math.round(hit.oy + r.top + r.height * fy);
+              if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) continue;
+              const topEl = deepElementFromPoint(cx, cy);
+              if (isHitForTarget(topEl, hit.el)) {
+                chosenX = cx;
+                chosenY = cy;
+                unoccluded = true;
+                break;
+              }
             }
           }
 
@@ -827,17 +1066,17 @@ export class CdpDriver {
             const info = testInteractiveOcclusion(cTopEl);
             occludedByInteractive = info.interactive;
             occludedByLabel = info.label;
-            if (top < 140) needsScrollAdjust = -120;
-            else if (top + r.height > window.innerHeight - 120) needsScrollAdjust = 120;
+            if (top < 140) needsScrollAdjust = -140;
+            else if (top + r.height > window.innerHeight - 140) needsScrollAdjust = 140;
           }
 
           return {
             localX: chosenX,
             localY: chosenY,
-            localLeft: left,
-            localTop: top,
-            width: Math.round(r.width),
-            height: Math.round(r.height),
+            localLeft: chosenRect.left,
+            localTop: chosenRect.top,
+            width: chosenRect.width,
+            height: chosenRect.height,
             tag: hit.el.tagName.toLowerCase(),
             type: hit.el.getAttribute('type') || undefined,
             occluded: !unoccluded,
@@ -919,10 +1158,20 @@ export class CdpDriver {
     if (geom.occluded && geom.needsScrollAdjust) {
       await this.evalInFrame(
         targetFrame,
-        `window.scrollBy(0, ${geom.needsScrollAdjust})`,
+        `(() => {
+          ${FIND_KORA_EL_HELPER}
+          ${FIND_SCROLL_ROOT_HELPER}
+          const hit = findKoraElement(${elementId});
+          const sr = findActiveScrollRoot(hit?.el || null);
+          if (sr.el && !sr.isDocRoot) {
+            sr.el.scrollTop += ${geom.needsScrollAdjust};
+          } else {
+            window.scrollBy({ top: ${geom.needsScrollAdjust}, behavior: 'instant' });
+          }
+        })()`,
         'nudgeScroll'
       ).catch(() => undefined);
-      await sleep(50);
+      await this.waitForStableRect(targetFrame, elementId);
       const retried = await runHitTest();
       if (retried) geom = retried;
     }
@@ -960,7 +1209,7 @@ export class CdpDriver {
         })()`,
         'occludedDomClick'
       );
-      await sleep(speedMode === 'fast' ? 35 : 90);
+      await sleep(speedMode === 'fast' ? 35 : speedMode === 'balanced' ? 60 : 90);
       return;
     }
 
@@ -969,11 +1218,32 @@ export class CdpDriver {
       `(() => {
         ${FIND_KORA_EL_HELPER}
         window.__koraClickFired = false;
+        window.__koraClickPreState = null;
         const hit = findKoraElement(${elementId});
         if (!hit) return;
+        const snapState = (node) => {
+          if (!node) return '';
+          let assoc = null;
+          if (node.tagName === 'LABEL') {
+            const forId = node.getAttribute('for');
+            const doc = node.ownerDocument || document;
+            assoc = (forId ? doc.getElementById(forId) : null) || node.querySelector('input,select,textarea');
+          }
+          const getOne = (n) => n ? JSON.stringify([
+            Boolean(n.checked),
+            n.getAttribute?.('aria-checked') || '',
+            n.getAttribute?.('aria-selected') || '',
+            n.getAttribute?.('aria-pressed') || '',
+            typeof n.className === 'string' ? n.className : '',
+          ]) : '';
+          return getOne(node) + '|' + getOne(assoc);
+        };
+        window.__koraClickPreState = snapState(hit.el);
         const mark = () => { window.__koraClickFired = true; };
         hit.el.addEventListener('click', mark, { capture: true, once: true });
         hit.el.addEventListener('mousedown', mark, { capture: true, once: true });
+        hit.el.addEventListener('pointerdown', mark, { capture: true, once: true });
+        hit.el.addEventListener('change', mark, { capture: true, once: true });
       })()`,
       'armClickListener'
     ).catch(() => undefined);
@@ -981,12 +1251,32 @@ export class CdpDriver {
     await this.clickCoords(geom.x, geom.y, speedMode, label, geom);
 
     try {
-      const fired = await this.evalInFrame<boolean>(
+      const handled = await this.evalInFrame<boolean>(
         targetFrame,
-        'window.__koraClickFired === true',
+        `(() => {
+          if (window.__koraClickFired === true) return true;
+          ${FIND_KORA_EL_HELPER}
+          const hit = findKoraElement(${elementId});
+          if (!hit) return true;
+          let assoc = null;
+          if (hit.el.tagName === 'LABEL') {
+            const forId = hit.el.getAttribute('for');
+            const doc = hit.el.ownerDocument || document;
+            assoc = (forId ? doc.getElementById(forId) : null) || hit.el.querySelector('input,select,textarea');
+          }
+          const getOne = (n) => n ? JSON.stringify([
+            Boolean(n.checked),
+            n.getAttribute?.('aria-checked') || '',
+            n.getAttribute?.('aria-selected') || '',
+            n.getAttribute?.('aria-pressed') || '',
+            typeof n.className === 'string' ? n.className : '',
+          ]) : '';
+          const afterState = getOne(hit.el) + '|' + getOne(assoc);
+          return Boolean(window.__koraClickPreState && afterState !== window.__koraClickPreState);
+        })()`,
         'checkClickFired'
       );
-      if (!fired) {
+      if (!handled) {
         await this.evalInFrame(
           targetFrame,
           `(() => {
@@ -1226,27 +1516,32 @@ export class CdpDriver {
     label = 'Klikken',
     highlightRect?: { left: number; top: number; width: number; height: number } | null
   ): Promise<void> {
-    await this.moveCursorVisualAndCdp(x, y, speedMode, label, highlightRect ?? null);
-    await this.evalJs(`window.__koraCursor?.pulse(${x}, ${y})`, 'cursorPulse').catch(
+    const maxX = Math.max(1, (this.lastSnapshot?.viewport.width || 1920) - 1);
+    const maxY = Math.max(1, (this.lastSnapshot?.viewport.height || 1200) - 1);
+    const cx = Math.max(0, Math.min(maxX, Math.round(x)));
+    const cy = Math.max(0, Math.min(maxY, Math.round(y)));
+
+    await this.moveCursorVisualAndCdp(cx, cy, speedMode, label, highlightRect ?? null);
+    await this.evalJs(`window.__koraCursor?.pulse(${cx}, ${cy})`, 'cursorPulse').catch(
       () => undefined
     );
 
     await this.cdp('Input.dispatchMouseEvent', {
       type: 'mousePressed',
-      x,
-      y,
+      x: cx,
+      y: cy,
       button: 'left',
       clickCount: 1,
     });
-    await sleep(speedMode === 'fast' ? 22 : 55);
+    await sleep(speedMode === 'fast' ? 20 : speedMode === 'balanced' ? 38 : 55);
     await this.cdp('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
-      x,
-      y,
+      x: cx,
+      y: cy,
       button: 'left',
       clickCount: 1,
     });
-    await sleep(speedMode === 'fast' ? 35 : 90);
+    await sleep(speedMode === 'fast' ? 30 : speedMode === 'balanced' ? 55 : 85);
   }
 
   async hoverElement(elementId: number, speedMode: AgentSpeedMode = 'fast'): Promise<void> {
@@ -1835,34 +2130,44 @@ export class CdpDriver {
   }
 
   async scroll(direction: 'up' | 'down' | 'top' | 'bottom', amount = 450): Promise<void> {
-    const canMainScroll = await this.evalJs<boolean>(
-      `(() => {
-        const scrollable = document.documentElement.scrollHeight > window.innerHeight + 10;
-        if (${JSON.stringify(direction)} === 'top') window.scrollTo({ top: 0, behavior: 'smooth' });
-        else if (${JSON.stringify(direction)} === 'bottom') window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
-        else if (${JSON.stringify(direction)} === 'up') window.scrollBy({ top: -${Math.abs(amount)}, behavior: 'smooth' });
-        else window.scrollBy({ top: ${Math.abs(amount)}, behavior: 'smooth' });
-        return scrollable;
-      })()`,
-      'scrollPage'
-    ).catch(() => true);
+    const buildScrollScript = () => `(() => {
+      ${FIND_SCROLL_ROOT_HELPER}
+      const sr = findActiveScrollRoot(null);
+      const el = sr.el;
+      if (!el) return false;
+      const clientH = sr.isDocRoot ? (window.innerHeight || el.clientHeight || 0) : el.clientHeight;
+      const maxScroll = Math.max(0, el.scrollHeight - clientH);
+      if (maxScroll <= 10) return false;
+      const prevTop = sr.isDocRoot ? (window.scrollY || el.scrollTop || 0) : el.scrollTop;
+      let targetTop = prevTop;
+      if (${JSON.stringify(direction)} === 'top') targetTop = 0;
+      else if (${JSON.stringify(direction)} === 'bottom') targetTop = maxScroll;
+      else if (${JSON.stringify(direction)} === 'up') targetTop = Math.max(0, prevTop - ${Math.abs(amount)});
+      else targetTop = Math.min(maxScroll, prevTop + ${Math.abs(amount)});
+      if (!sr.isDocRoot) {
+        el.scrollTop = targetTop;
+      } else {
+        window.scrollTo({ top: targetTop, behavior: 'instant' });
+        if (Math.abs((window.scrollY || el.scrollTop || 0) - prevTop) < 2) {
+          el.scrollTop = targetTop;
+        }
+      }
+      return Math.abs(targetTop - prevTop) >= 2;
+    })()`;
 
-    if (!canMainScroll && this.crossOriginFrames.length > 0) {
+    const mainScrolled = await this.evalJs<boolean>(buildScrollScript(), 'scrollPage').catch(
+      () => true
+    );
+
+    if (!mainScrolled && this.crossOriginFrames.length > 0) {
       for (const frame of this.crossOriginFrames) {
         if (frame.isDestroyed() || frame.detached) continue;
-        await this.evalInFrame(
-          frame,
-          `(() => {
-            if (${JSON.stringify(direction)} === 'top') window.scrollTo({ top: 0, behavior: 'smooth' });
-            else if (${JSON.stringify(direction)} === 'bottom') window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
-            else if (${JSON.stringify(direction)} === 'up') window.scrollBy({ top: -${Math.abs(amount)}, behavior: 'smooth' });
-            else window.scrollBy({ top: ${Math.abs(amount)}, behavior: 'smooth' });
-          })()`,
-          'scrollSubframe'
-        ).catch(() => undefined);
+        await this.evalInFrame(frame, buildScrollScript(), 'scrollSubframe').catch(
+          () => undefined
+        );
       }
     }
-    await sleep(220);
+    await sleep(120);
   }
 
   private async detectLoginElementIds(): Promise<{
@@ -2078,45 +2383,98 @@ export class CdpDriver {
     return { filledUsername, filledPassword, submitted };
   }
 
+  private async captureRawJpeg(quality: number): Promise<string> {
+    try {
+      const res = await this.cdp<{ data: string }>('Page.captureScreenshot', {
+        format: 'jpeg',
+        quality,
+      });
+      return res.data;
+    } catch {
+      const image = await withTimeout(
+        this.webContents.capturePage(),
+        10_000,
+        'capturePage'
+      );
+      return image.toJPEG(quality).toString('base64');
+    }
+  }
+
+  private async collectLiveCrossOriginSomBoxes(): Promise<
+    Array<{ id: number; left: number; top: number; width: number; height: number }>
+  > {
+    const mainFrame = this.getMainFrame();
+    const out: Array<{ id: number; left: number; top: number; width: number; height: number }> = [];
+    for (const frame of this.crossOriginFrames) {
+      if (frame.isDestroyed() || frame.detached) continue;
+      const off = await this.resolveFrameViewportOffset(frame, false).catch(() => null);
+      if (!off) continue;
+      const boxes = await this.evalInFrame<
+        Array<{ id: number; left: number; top: number; width: number; height: number }>
+      >(
+        frame,
+        `(() => {
+          const items = [];
+          function walk(root, ox, oy) {
+            const tagged = root.querySelectorAll ? root.querySelectorAll('[data-kora-id]') : [];
+            tagged.forEach((el) => {
+              const id = parseInt(el.getAttribute('data-kora-id') || '', 10);
+              if (!id) return;
+              const r = el.getBoundingClientRect();
+              if (r.width >= 2 && r.height >= 2) {
+                items.push({
+                  id,
+                  left: Math.round(ox + r.left),
+                  top: Math.round(oy + r.top),
+                  width: Math.round(r.width),
+                  height: Math.round(r.height),
+                });
+              }
+            });
+            const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const n of all) {
+              if (n.shadowRoot) walk(n.shadowRoot, ox, oy);
+            }
+          }
+          walk(document, ${off.ox}, ${off.oy});
+          return items;
+        })()`,
+        'collectCrossOriginSom',
+        3_000
+      ).catch(() => null);
+      if (boxes) out.push(...boxes);
+    }
+
+    if (out.length === 0 && this.lastSnapshot) {
+      return this.lastSnapshot.elements
+        .filter((el) => {
+          const mapped = this.elementFrameMap.get(el.id);
+          return mapped && mainFrame && mapped !== mainFrame;
+        })
+        .map((el) => ({
+          id: el.id,
+          left: Math.round(el.rect.x - el.rect.w / 2),
+          top: Math.round(el.rect.y - el.rect.h / 2),
+          width: el.rect.w,
+          height: el.rect.h,
+        }));
+    }
+    return out;
+  }
+
   async captureScreenshot(withSom = false, quality = 55): Promise<string> {
     if (this.webContents.isDestroyed()) {
       throw new Error('Tabblad is gesloten.');
     }
     try {
       if (withSom) {
-        const mainFrame = this.getMainFrame();
-        const extraBoxes =
-          this.lastSnapshot?.elements
-            .filter((el) => {
-              const mapped = this.elementFrameMap.get(el.id);
-              return mapped && mainFrame && mapped !== mainFrame;
-            })
-            .map((el) => ({
-              id: el.id,
-              left: Math.round(el.rect.x - el.rect.w / 2),
-              top: Math.round(el.rect.y - el.rect.h / 2),
-              width: el.rect.w,
-              height: el.rect.h,
-            })) ?? [];
+        const extraBoxes = await this.collectLiveCrossOriginSomBoxes().catch(() => []);
         await this.evalJs(buildSomOverlayScript(extraBoxes), 'addSomOverlay').catch(
           () => undefined
         );
         await sleep(30);
       }
-      try {
-        const res = await this.cdp<{ data: string }>('Page.captureScreenshot', {
-          format: 'jpeg',
-          quality,
-        });
-        return res.data;
-      } catch {
-        const image = await withTimeout(
-          this.webContents.capturePage(),
-          10_000,
-          'capturePage'
-        );
-        return image.toJPEG(quality).toString('base64');
-      }
+      return await this.captureRawJpeg(quality);
     } finally {
       if (withSom) {
         await this.evalJs(REMOVE_SOM_OVERLAY_SCRIPT, 'removeSomOverlay').catch(
@@ -2124,5 +2482,155 @@ export class CdpDriver {
         );
       }
     }
+  }
+
+  async captureFullPageTiledScreenshots(opts?: {
+    withSom?: boolean;
+    quality?: number;
+    maxTiles?: number;
+  }): Promise<{
+    tiles: string[];
+    totalScrollHeight: number;
+    viewportHeight: number;
+    tilePositions: number[];
+  }> {
+    if (this.webContents.isDestroyed()) {
+      throw new Error('Tabblad is gesloten.');
+    }
+    const withSom = opts?.withSom ?? true;
+    const quality = opts?.quality ?? 55;
+    const maxTiles = Math.max(1, opts?.maxTiles ?? 3);
+
+    const inspectScript = `(() => {
+      ${FIND_SCROLL_ROOT_HELPER}
+      const sr = findActiveScrollRoot(null);
+      const el = sr.el;
+      if (!el) return { origTop: 0, scrollHeight: window.innerHeight || 800, clientHeight: window.innerHeight || 800 };
+      const clientHeight = sr.isDocRoot ? (window.innerHeight || el.clientHeight || 800) : (el.clientHeight || window.innerHeight || 800);
+      const scrollHeight = Math.max(clientHeight, el.scrollHeight || clientHeight);
+      const origTop = sr.isDocRoot ? Math.round(window.scrollY || el.scrollTop || 0) : Math.round(el.scrollTop || 0);
+      return { origTop, scrollHeight, clientHeight };
+    })()`;
+
+    const setScrollTopScript = (pos: number) => `(() => {
+      ${FIND_SCROLL_ROOT_HELPER}
+      const sr = findActiveScrollRoot(null);
+      const el = sr.el;
+      if (!el) return;
+      if (!sr.isDocRoot) {
+        el.scrollTop = ${pos};
+      } else {
+        window.scrollTo({ top: ${pos}, behavior: 'instant' });
+        if (Math.abs((window.scrollY || el.scrollTop || 0) - ${pos}) > 2) {
+          el.scrollTop = ${pos};
+        }
+      }
+    })()`;
+
+    let scrollFrame: WebFrameMain | null = this.getMainFrame();
+    let metrics = await this.evalInFrame<{
+      origTop: number;
+      scrollHeight: number;
+      clientHeight: number;
+    }>(scrollFrame, inspectScript, 'inspectScrollMetrics').catch(() => ({
+      origTop: 0,
+      scrollHeight: 800,
+      clientHeight: 800,
+    }));
+
+    if (
+      metrics.scrollHeight <= metrics.clientHeight * 1.15 &&
+      this.crossOriginFrames.length > 0
+    ) {
+      for (const frame of this.crossOriginFrames) {
+        if (frame.isDestroyed() || frame.detached) continue;
+        const fm = await this.evalInFrame<{
+          origTop: number;
+          scrollHeight: number;
+          clientHeight: number;
+        }>(frame, inspectScript, 'inspectSubframeScrollMetrics', 3_000).catch(() => null);
+        if (fm && fm.scrollHeight > fm.clientHeight * 1.15) {
+          scrollFrame = frame;
+          metrics = fm;
+          break;
+        }
+      }
+    }
+
+    if (metrics.scrollHeight <= metrics.clientHeight * 1.15 || maxTiles === 1) {
+      const single = await this.captureScreenshot(withSom, quality);
+      return {
+        tiles: [single],
+        totalScrollHeight: metrics.scrollHeight,
+        viewportHeight: metrics.clientHeight,
+        tilePositions: [metrics.origTop],
+      };
+    }
+
+    const maxScroll = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
+    const stride = Math.max(100, Math.round(metrics.clientHeight * 0.85));
+    const tilePositions: number[] = [0];
+
+    while (tilePositions.length < maxTiles) {
+      const nextPos = tilePositions[tilePositions.length - 1] + stride;
+      if (nextPos >= maxScroll - 12) {
+        if (maxScroll > tilePositions[tilePositions.length - 1]) {
+          tilePositions.push(maxScroll);
+        }
+        break;
+      }
+      tilePositions.push(nextPos);
+    }
+
+    if (maxTiles >= 2 && tilePositions[tilePositions.length - 1] < maxScroll - 20) {
+      if (tilePositions.length < maxTiles) {
+        tilePositions.push(maxScroll);
+      } else {
+        tilePositions[tilePositions.length - 1] = maxScroll;
+      }
+    }
+
+    const tiles: string[] = [];
+    try {
+      for (const pos of tilePositions) {
+        await this.evalInFrame(scrollFrame, setScrollTopScript(pos), 'tileScroll').catch(
+          () => undefined
+        );
+        await sleep(90);
+        if (withSom) {
+          const extraBoxes = await this.collectLiveCrossOriginSomBoxes().catch(() => []);
+          await this.evalJs(buildSomOverlayScript(extraBoxes), 'addTileSomOverlay').catch(
+            () => undefined
+          );
+          await sleep(25);
+        }
+        const shot = await this.captureRawJpeg(quality);
+        tiles.push(shot);
+        if (withSom) {
+          await this.evalJs(REMOVE_SOM_OVERLAY_SCRIPT, 'removeTileSomOverlay').catch(
+            () => undefined
+          );
+        }
+      }
+    } finally {
+      if (withSom) {
+        await this.evalJs(REMOVE_SOM_OVERLAY_SCRIPT, 'removeTileSomOverlayFinal').catch(
+          () => undefined
+        );
+      }
+      await this.evalInFrame(
+        scrollFrame,
+        setScrollTopScript(metrics.origTop),
+        'restoreScrollAfterTiles'
+      ).catch(() => undefined);
+      await sleep(30);
+    }
+
+    return {
+      tiles,
+      totalScrollHeight: metrics.scrollHeight,
+      viewportHeight: metrics.clientHeight,
+      tilePositions,
+    };
   }
 }

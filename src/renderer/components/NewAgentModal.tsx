@@ -21,7 +21,7 @@ interface Props {
 export const NewAgentModal: React.FC<Props> = ({ open, onClose, onCreate }) => {
   const [name, setName] = useState('');
   const [role, setRole] = useState('Survey-respondent & browser-agent');
-  const [speedMode, setSpeedMode] = useState<AgentSpeedMode>('fast');
+  const [speedMode, setSpeedMode] = useState<AgentSpeedMode>('balanced');
   const [useTemplate, setUseTemplate] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -83,13 +83,14 @@ export const NewAgentModal: React.FC<Props> = ({ open, onClose, onCreate }) => {
           </div>
 
           <div className="field">
-            <label>Snelheid</label>
+            <label>Survey-tempo</label>
             <select
               value={speedMode}
               onChange={(e) => setSpeedMode(e.target.value as AgentSpeedMode)}
             >
-              <option value="fast">Snel (standaard — vlotte surveys)</option>
-              <option value="natural">Natuurlijk (rustig tempo)</option>
+              <option value="balanced">Anti-speeder (aanbevolen — natuurlijke leestijd)</option>
+              <option value="fast">Snel (minimale wachttijd)</option>
+              <option value="natural">Natuurlijk (extra rustig tempo)</option>
             </select>
           </div>
 

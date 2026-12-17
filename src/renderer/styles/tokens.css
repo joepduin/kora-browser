@@ -5,88 +5,93 @@
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 16px;
-  --radius-xl: 22px;
+  --radius-xl: 20px;
   --radius-pill: 9999px;
 
   --transition-fast: 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --topbar-height: 44px;
 }
 
-/* Grok Obsidian Dark */
+/* ChatGPT / Codex Desktop Dark */
 [data-theme='dark'] {
-  --bg-app: #0a0a0a;
-  --bg-sidebar: #000000;
-  --bg-surface: #141416;
-  --bg-surface-2: #1c1c1f;
-  --bg-elevated: #27272b;
+  --bg-sidebar: #171717;
+  --bg-app: #212121;
+  --bg-surface: #262626;
+  --bg-surface-2: #2f2f2f;
+  --bg-elevated: #383838;
+  --bg-popover: #2a2a2a;
   --bg-hover: rgba(255, 255, 255, 0.06);
-  --bg-active: rgba(255, 255, 255, 0.10);
+  --bg-active: rgba(255, 255, 255, 0.11);
 
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.16);
 
-  --text-primary: #f5f5f7;
-  --text-secondary: #a1a1aa;
-  --text-muted: #71717a;
+  --text-primary: #ececec;
+  --text-secondary: #b4b4b4;
+  --text-muted: #8e8ea0;
 
-  --accent: #ffffff;
-  --accent-hover: #e4e4e7;
-  --accent-fg: #0a0a0a;
+  --accent: #ececec;
+  --accent-hover: #ffffff;
+  --accent-fg: #171717;
   --accent-soft: rgba(255, 255, 255, 0.10);
-  --accent-text: #f5f5f7;
+  --accent-text: #f3f3f3;
 
-  --user-bubble: #1b1b1e;
-  --code-bg: #111113;
+  --codex-green: #10a37f;
+  --user-bubble: #2f2f2f;
+  --code-bg: #171717;
 
   --warning: #e5a93c;
-  --warning-soft: rgba(229, 169, 60, 0.12);
-  --success: #34d399;
-  --success-soft: rgba(52, 211, 153, 0.12);
-  --danger: #f05252;
-  --danger-soft: rgba(240, 82, 82, 0.12);
-  --info: #a1a1aa;
+  --warning-soft: rgba(229, 169, 60, 0.14);
+  --success: #10a37f;
+  --success-soft: rgba(16, 163, 127, 0.14);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.14);
+  --info: #b4b4b4;
   --info-soft: rgba(255, 255, 255, 0.08);
 
-  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.36);
-  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.52);
-  --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.68);
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 22px 54px rgba(0, 0, 0, 0.62);
 }
 
-/* Grok Crisp Paper Light */
+/* ChatGPT / Codex Desktop Light */
 [data-theme='light'] {
+  --bg-sidebar: #f9f9f9;
   --bg-app: #ffffff;
-  --bg-sidebar: #f7f7f8;
   --bg-surface: #ffffff;
-  --bg-surface-2: #f2f2f4;
-  --bg-elevated: #e6e6ea;
+  --bg-surface-2: #f4f4f4;
+  --bg-elevated: #eaeaea;
+  --bg-popover: #ffffff;
   --bg-hover: rgba(0, 0, 0, 0.045);
-  --bg-active: rgba(0, 0, 0, 0.08);
+  --bg-active: rgba(0, 0, 0, 0.075);
 
   --border-subtle: rgba(0, 0, 0, 0.08);
   --border-strong: rgba(0, 0, 0, 0.15);
 
-  --text-primary: #0f0f11;
-  --text-secondary: #52525b;
-  --text-muted: #71717a;
+  --text-primary: #0d0d0d;
+  --text-secondary: #5d5d5d;
+  --text-muted: #8e8ea0;
 
-  --accent: #0f0f11;
-  --accent-hover: #27272a;
+  --accent: #0d0d0d;
+  --accent-hover: #2f2f2f;
   --accent-fg: #ffffff;
-  --accent-soft: rgba(15, 15, 17, 0.07);
-  --accent-text: #0f0f11;
+  --accent-soft: rgba(13, 13, 13, 0.065);
+  --accent-text: #0d0d0d;
 
-  --user-bubble: #f2f2f4;
-  --code-bg: #f6f6f8;
+  --codex-green: #10a37f;
+  --user-bubble: #f4f4f4;
+  --code-bg: #f4f4f4;
 
   --warning: #b45309;
-  --warning-soft: rgba(180, 83, 9, 0.09);
-  --success: #15803d;
-  --success-soft: rgba(21, 128, 61, 0.10);
+  --warning-soft: rgba(180, 83, 9, 0.10);
+  --success: #0d8a6a;
+  --success-soft: rgba(16, 163, 127, 0.11);
   --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.09);
-  --info: #52525b;
-  --info-soft: rgba(0, 0, 0, 0.06);
+  --danger-soft: rgba(220, 38, 38, 0.10);
+  --info: #5d5d5d;
+  --info-soft: rgba(0, 0, 0, 0.055);
 
   --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.05);
-  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.09);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.10);
   --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.14);
 }

@@ -109,6 +109,9 @@ const api: KoraApi = {
     tokenUsage: (cb) => subscribe<TokenUsageEvent>(IPC.EVENT_TOKEN_USAGE, cb),
     updateProgress: (cb) => subscribe<UpdateProgressEvent>(IPC.EVENT_UPDATE_PROGRESS, cb),
   },
+  window: {
+    setTitleBarTheme: (theme) => ipcRenderer.invoke(IPC.WINDOW_SET_TITLEBAR_THEME, theme),
+  },
 };
 
 contextBridge.exposeInMainWorld('kora', api);

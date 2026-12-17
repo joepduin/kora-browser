@@ -2,10 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
+  Bot,
   Brain,
   Coins,
+  Cpu,
+  Gauge,
+  Globe,
   KeyRound,
   Layers,
+  MessageSquare,
   PanelRightClose,
   PanelRightOpen,
   Pause,
@@ -15,10 +20,12 @@ import {
   Square,
   Timer,
   UserCog,
+  Zap,
 } from 'lucide-react';
 import type {
   AgentBrainData,
   AgentProfile,
+  AgentSpeedMode,
   AgentStatus,
   ChatMessage,
   ChatMode,
@@ -27,6 +34,7 @@ import type {
 } from '../../shared/types';
 import { MarkdownView } from './MarkdownView';
 import { MemoryCard } from './MemoryCard';
+import { PopoverMenu, type PopoverMenuItem } from './PopoverMenu';
 import { StepTimeline } from './StepTimeline';
 
 interface ChatPanelProps {
@@ -45,6 +53,7 @@ interface ChatPanelProps {
   onOpenProfileTab: () => void;
   onOpenBrainTab?: () => void;
   onChangeMode: (mode: ChatMode) => void;
+  onChangeSpeedMode?: (speedMode: AgentSpeedMode) => void;
   onSendMessage: (content: string, providerId?: string, model?: string) => Promise<void>;
   onPauseAgent: () => void;
   onResumeAgent: (note?: string) => void;
@@ -143,8 +152,8 @@ function formatElapsedMmSs(startedAt: number | undefined, nowMs: number): string
 }
 
 const KoraHeroMark: React.FC = () => (
-  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <circle cx="12" cy="12" r="9.25" stroke="currentColor" strokeWidth="1.75" />
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <circle cx="12" cy="12" r="9.25" stroke="currentColor" strokeWidth="1.8" />
     <path d="M8.5 15.5L15.8 8.2" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
     <circle cx="15.8" cy="15.8" r="1.4" fill="currentColor" />
   </svg>
@@ -155,6 +164,49 @@ function formatUsd(usd: number): string {
   if (usd < 0.01) return `$${usd.toFixed(4)}`;
   return `$${usd.toFixed(3)}`;
 }
+
+const MODE_MENU_ITEMS: PopoverMenuItem<ChatMode>[] = [
+  {
+    value: 'auto',
+    label: 'Auto',
+    description: 'Bepaalt zelf of de browser nodig is',
+    icon: <Sparkles size={14} />,
+  },
+  {
+    value: 'browser',
+    label: 'Browser',
+    description: 'Voert actief web- en survey-acties uit',
+    icon: <Globe size={14} />,
+  },
+  {
+    value: 'chat',
+    label: 'Chat',
+    description: 'Alleen tekstgesprek (0 browser-tokens)',
+    icon: <MessageSquare size={14} />,
+  },
+];
+
+const SPEED_MENU_ITEMS: PopoverMenuItem<AgentSpeedMode>[] = [
+  {
+    value: 'balanced',
+    label: 'Anti-speeder',
+    badge: 'Aanbevolen',
+    description: 'Natuurlijke leestijd per vraag tegen speeder-flags',
+    icon: <ShieldCheck size={14} />,
+  },
+  {
+    value: 'fast',
+    label: 'Snel',
+    description: 'Minimale wachttijd voor directe snelheid',
+    icon: <Zap size={14} />,
+  },
+  {
+    value: 'natural',
+    label: 'Natuurlijk',
+    description: 'Extra rustig leestempo en menselijke cursor',
+    icon: <Gauge size={14} />,
+  },
+];
 
 export const ChatPanel: React.FC<ChatPanelProps> = ({
   chat,
@@ -172,6 +224,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   onOpenProfileTab,
   onOpenBrainTab,
   onChangeMode,
+  onChangeSpeedMode,
   onSendMessage,
   onPauseAgent,
   onResumeAgent,
@@ -181,57 +234,69 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 }) => {
   const [input, setInput] = useState('');
   const [resumeNote, setResumeNote] = useState('');
-  const [showTokens, setShowTokens] = useState(false);
-  const [selectedModelKey, setSelectedModelKey] = useState<string>('');
+  const [tokenPopoverOpen, setTokenPopoverOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const isRunning = agentStatus === 'running';
-  const isWaiting = agentStatus === 'waiting_for_user' || agentStatus === 'paused';
-  const isEmpty = !chat || chat.messages.length === 0;
-
-  useEffect(() => {
-    if (!isRunning || !runStartedAt) return;
-    setNowMs(Date.now());
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [isRunning, runStartedAt]);
-
-  const modelOptions: Array<{ key: string; label: string; providerId: string; model: string }> = [];
-  for (const p of providers) {
-    if (!p.enabled) continue;
-    for (const m of p.models) {
-      modelOptions.push({
+  const modelOptions = providers
+    .filter((p) => p.enabled)
+    .flatMap((p) =>
+      p.models.map((m) => ({
         key: `${p.id}::${m}`,
-        label: `${m} (${p.name})`,
         providerId: p.id,
+        providerName: p.name,
         model: m,
-      });
-    }
-  }
+        label: `${m} (${p.name})`,
+      }))
+    );
+
+  const fallbackProviderId = agentProfile?.providerId || defaultProviderId || providers[0]?.id || '';
+  const fallbackModel = agentProfile?.workerModel || defaultModel || '';
+  const defaultKey = `${fallbackProviderId}::${fallbackModel}`;
+  const [selectedModelKey, setSelectedModelKey] = useState<string>(defaultKey);
 
   useEffect(() => {
-    const targetProv = agentProfile?.providerId || defaultProviderId || providers[0]?.id || '';
-    const targetModel = agentProfile?.workerModel || defaultModel || '';
-    if (targetProv && targetModel) {
-      setSelectedModelKey(`${targetProv}::${targetModel}`);
+    const preferred = modelOptions.find((o) => o.key === defaultKey);
+    if (preferred) {
+      setSelectedModelKey(preferred.key);
     } else if (modelOptions[0]) {
       setSelectedModelKey(modelOptions[0].key);
     }
-  }, [agentProfile?.id, agentProfile?.providerId, agentProfile?.workerModel, defaultProviderId, defaultModel]);
+  }, [agentProfile?.id, defaultProviderId, defaultModel, providers.length]);
 
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [chat?.id, chat?.messages.length, chat?.messages[chat.messages.length - 1]?.content, chat?.messages[chat.messages.length - 1]?.steps?.length]);
+  }, [chat?.messages.length, chat?.messages[chat?.messages.length - 1]?.content]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setTokenPopoverOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const isRunning = agentStatus === 'running';
+  const isPaused = agentStatus === 'paused' || agentStatus === 'waiting_for_user';
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isRunning, runStartedAt]);
 
   const handleSend = async () => {
-    const trimmed = input.trim();
-    if (!trimmed || !chat || isRunning) return;
+    const text = input.trim();
+    if (!text) return;
+    const chosen = modelOptions.find((o) => o.key === selectedModelKey) ?? modelOptions[0];
     setInput('');
-    const chosen = modelOptions.find((o) => o.key === selectedModelKey);
-    await onSendMessage(trimmed, chosen?.providerId, chosen?.model);
+    await onSendMessage(text, chosen?.providerId, chosen?.model);
   };
 
   const usage = chat?.tokenUsage ?? {
@@ -240,11 +305,30 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     completionTokens: 0,
     totalTokens: 0,
     estimatedCostUsd: 0,
-    llmCalls: 0,
   };
+  const cacheRate =
+    usage.promptTokens > 0
+      ? Math.round((usage.cachedTokens / usage.promptTokens) * 100)
+      : 0;
 
+  const isEmpty = !chat || chat.messages.length === 0;
   const lastMessage = chat?.messages[chat.messages.length - 1];
   const activeHelpRequest = lastMessage?.helpRequest;
+  const activeModelMeta = modelOptions.find((o) => o.key === selectedModelKey) ?? modelOptions[0];
+
+  const modelPopoverItems: PopoverMenuItem<string>[] = modelOptions.map((o) => {
+    const isFlash = /deepseek-flash|v4\.1-flash/i.test(o.model);
+    return {
+      value: o.key,
+      label: o.model,
+      description: o.providerName,
+      badge: isFlash ? 'Vision · 98% cache' : undefined,
+      icon: <Cpu size={13} />,
+    };
+  });
+
+  const currentSpeedMode: AgentSpeedMode = agentProfile?.speedMode ?? 'balanced';
+  const rightPaneOpen = Boolean(agentProfile && browserPaneVisible);
 
   const renderComposer = (hero: boolean) => (
     <div className={`composer-box ${hero ? 'hero-composer' : ''}`}>
@@ -267,44 +351,64 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
       <div className="composer-footer">
         <div className="composer-left">
+          <PopoverMenu
+            items={modelPopoverItems}
+            value={selectedModelKey}
+            onSelect={setSelectedModelKey}
+            triggerIcon={<Cpu size={13} />}
+            triggerLabel={activeModelMeta?.model || 'Geen model'}
+            header="Model kiezen"
+            title="Actief model selecteren"
+            disabled={modelOptions.length === 0}
+          />
+
           {agentProfile && chat && (
-            <div className="mode-switch" aria-label="Modus">
-              {(['auto', 'chat', 'browser'] as ChatMode[]).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  className={`mode-pill ${chat.mode === m ? 'active' : ''}`}
-                  onClick={() => onChangeMode(m)}
-                  title={
-                    m === 'auto'
-                      ? 'Bepaalt zelf of de browser nodig is'
-                      : m === 'chat'
-                        ? 'Alleen chatten (0 browser-tokens)'
-                        : 'Browser-taak forceren'
-                  }
-                >
-                  {m === 'auto' ? 'Auto' : m === 'chat' ? 'Chat' : 'Browser'}
-                </button>
-              ))}
-            </div>
+            <PopoverMenu
+              items={MODE_MENU_ITEMS}
+              value={chat.mode}
+              onSelect={onChangeMode}
+              triggerIcon={
+                chat.mode === 'browser' ? (
+                  <Globe size={13} />
+                ) : chat.mode === 'chat' ? (
+                  <MessageSquare size={13} />
+                ) : (
+                  <Sparkles size={13} />
+                )
+              }
+              triggerLabel={
+                chat.mode === 'auto' ? 'Auto' : chat.mode === 'browser' ? 'Browser' : 'Chat'
+              }
+              header="Werkmodus"
+              title="Werkmodus kiezen"
+            />
           )}
 
-          <select
-            className="select-compact"
-            value={selectedModelKey}
-            onChange={(e) => setSelectedModelKey(e.target.value)}
-            title="Model kiezen"
-          >
-            {modelOptions.length === 0 ? (
-              <option value="">Geen provider ingesteld</option>
-            ) : (
-              modelOptions.map((o) => (
-                <option key={o.key} value={o.key}>
-                  {o.label}
-                </option>
-              ))
-            )}
-          </select>
+          {agentProfile && onChangeSpeedMode && (
+            <PopoverMenu
+              items={SPEED_MENU_ITEMS}
+              value={currentSpeedMode}
+              onSelect={onChangeSpeedMode}
+              triggerIcon={
+                currentSpeedMode === 'fast' ? (
+                  <Zap size={13} />
+                ) : currentSpeedMode === 'natural' ? (
+                  <Gauge size={13} />
+                ) : (
+                  <ShieldCheck size={13} />
+                )
+              }
+              triggerLabel={
+                currentSpeedMode === 'fast'
+                  ? 'Snel'
+                  : currentSpeedMode === 'natural'
+                    ? 'Natuurlijk'
+                    : 'Anti-speeder'
+              }
+              header="Survey-tempo"
+              title="Survey-tempo instellen"
+            />
+          )}
         </div>
 
         <div className="composer-right">
@@ -345,151 +449,177 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   return (
     <section className="chat-pane">
-      <header className="chat-header">
+      <header className={`chat-header ${rightPaneOpen ? '' : 'with-window-controls'}`}>
         <div className="chat-header-left">
-          <span className="chat-title">
-            {agentProfile ? agentProfile.name : chat?.title ?? 'Nieuwe chat'}
-          </span>
-          {agentProfile && isRunning && (
-            <span className="chat-live-status">· {statusDetail || 'Bezig…'}</span>
+          <div className="chat-header-title">
+            {agentProfile ? agentProfile.name : chat?.title || 'Algemene chat'}
+          </div>
+          {activeModelMeta && (
+            <span className="chat-header-model">{activeModelMeta.model}</span>
           )}
         </div>
 
-        <div className="chat-header-right">
-          <button
-            type="button"
-            className="header-chip"
-            onClick={() => setShowTokens((s) => !s)}
-            title="Live token- & kostenoverzicht"
-          >
-            <Coins size={13} />
-            <span>
-              {usage.totalTokens.toLocaleString('nl-NL')} tok · {formatUsd(usage.estimatedCostUsd)}
-            </span>
-          </button>
-
-          {showTokens && (
-            <div className="token-popover">
-              <div style={{ fontWeight: 600, marginBottom: 6 }}>Tokenverbruik</div>
-              <div className="token-popover-row">
-                <span>Prompt:</span>
-                <strong>{usage.promptTokens.toLocaleString('nl-NL')}</strong>
-              </div>
-              <div className="token-popover-row">
-                <span>Gecached:</span>
-                <strong>{usage.cachedTokens.toLocaleString('nl-NL')}</strong>
-              </div>
-              <div className="token-popover-row">
-                <span>Output:</span>
-                <strong>{usage.completionTokens.toLocaleString('nl-NL')}</strong>
-              </div>
-              <div className="token-popover-row">
-                <span>Aanroepen:</span>
-                <strong>{usage.llmCalls}</strong>
-              </div>
-              <div
-                className="token-popover-row"
-                style={{ borderTop: '1px solid var(--border-subtle)', marginTop: 4, paddingTop: 6 }}
-              >
-                <span>Geschat:</span>
-                <strong>{formatUsd(usage.estimatedCostUsd)}</strong>
-              </div>
-            </div>
+        <div className="chat-header-actions">
+          {agentProfile && (
+            <button
+              type="button"
+              className="header-chip"
+              onClick={onOpenProfileTab}
+              title="Profiel & info.md openen"
+            >
+              <UserCog size={13} />
+              <span>Profiel</span>
+            </button>
           )}
 
+          {agentProfile && onOpenBrainTab && (
+            <button
+              type="button"
+              className="header-chip"
+              onClick={onOpenBrainTab}
+              title="Zelf-lerend survey-geheugen en domeinlessen bekijken"
+            >
+              <Brain size={13} />
+              <span>
+                Brein
+                {agentBrain && agentBrain.lessons.length > 0
+                  ? ` · ${agentBrain.lessons.length}`
+                  : ''}
+              </span>
+            </button>
+          )}
+
+          <div className="token-pill-wrap" ref={popoverRef}>
+            <button
+              type="button"
+              className={`header-chip tabular-nums ${tokenPopoverOpen ? 'active' : ''}`}
+              onClick={() => setTokenPopoverOpen((v) => !v)}
+              title="Tokenverbruik, cache en kosten bekijken"
+            >
+              <Coins size={13} />
+              <span>{usage.totalTokens.toLocaleString('nl-NL')} tok</span>
+              {cacheRate > 0 && <span style={{ color: 'var(--success)' }}>{cacheRate}%</span>}
+              <span>· {formatUsd(usage.estimatedCostUsd)}</span>
+            </button>
+
+            {tokenPopoverOpen && (
+              <div className="token-popover">
+                <h4>Tokenverbruik van deze chat</h4>
+                <div className="token-row">
+                  <span>Prompt (totaal)</span>
+                  <strong>{usage.promptTokens.toLocaleString('nl-NL')}</strong>
+                </div>
+                <div className="token-row">
+                  <span>Cached (korting)</span>
+                  <strong style={{ color: 'var(--success)' }}>
+                    {usage.cachedTokens.toLocaleString('nl-NL')} ({cacheRate}%)
+                  </strong>
+                </div>
+                <div className="token-row">
+                  <span>Completion</span>
+                  <strong>{usage.completionTokens.toLocaleString('nl-NL')}</strong>
+                </div>
+                <div className="token-divider" />
+                <div className="token-row">
+                  <span>Geschatte kosten</span>
+                  <strong>{formatUsd(usage.estimatedCostUsd)}</strong>
+                </div>
+                {activeModelMeta && (
+                  <div className="token-row">
+                    <span>Model</span>
+                    <strong>{activeModelMeta.model}</strong>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {agentProfile && (
-            <>
-              {onOpenBrainTab && (
-                <button
-                  type="button"
-                  className="header-chip"
-                  onClick={onOpenBrainTab}
-                  title="Zelflerend brein & survey-lessen openen"
-                >
-                  <Brain size={13} />
-                  <span>Brein</span>
-                  {agentBrain && agentBrain.lessons.length > 0 && (
-                    <span className="pill-badge tabular-nums">{agentBrain.lessons.length}</span>
-                  )}
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="header-chip"
-                onClick={onOpenProfileTab}
-                title="Profiel & info.md openen"
-              >
-                <UserCog size={13} />
-                <span>Profiel</span>
-              </button>
-
-              <button
-                type="button"
-                className={`header-chip ${browserPaneVisible ? 'active' : ''}`}
-                onClick={onToggleBrowserPane}
-                title={browserPaneVisible ? 'Browser verbergen' : 'Browser tonen'}
-              >
-                {browserPaneVisible ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
-                <span>Browser</span>
-              </button>
-            </>
+            <button
+              type="button"
+              className={`header-chip ${browserPaneVisible ? 'active' : ''}`}
+              onClick={onToggleBrowserPane}
+              title={browserPaneVisible ? 'Browser verbergen' : 'Browser tonen'}
+            >
+              {browserPaneVisible ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+              <span>Browser</span>
+            </button>
           )}
         </div>
       </header>
 
-      {agentProfile && (isRunning || isWaiting) && (() => {
+      {isPaused && (
+        <div className="help-banner">
+          <div className="help-banner-title">
+            <AlertTriangle size={16} />
+            <span>
+              {activeHelpRequest
+                ? `Hulp gevraagd (${activeHelpRequest.blockerType}): ${activeHelpRequest.reason}`
+                : 'Agent gepauzeerd — jij bedient nu de browser'}
+            </span>
+          </div>
+          <div className="help-banner-row">
+            <input
+              style={{
+                flex: 1,
+                borderRadius: 8,
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--bg-app)',
+                padding: '7px 10px',
+                fontSize: 13,
+              }}
+              placeholder="Optionele opmerking (bijv. 'Ik heb de captcha opgelost, ga verder')…"
+              value={resumeNote}
+              onChange={(e) => setResumeNote(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                onResumeAgent(resumeNote.trim() || undefined);
+                setResumeNote('');
+              }}
+            >
+              <Play size={13} />
+              <span>Hervat taak</span>
+            </button>
+            <button type="button" className="btn-danger" onClick={onStopAgent}>
+              <Square size={12} />
+              <span>Stoppen</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {agentProfile && (isRunning || statusDetail) && !isPaused && (() => {
         const progressPct = parseProgressPercent(agentProgress);
-        const stepCount = lastMessage?.steps?.length ?? 0;
         return (
           <div className="autopilot-hud">
-            <div className="autopilot-hud-main">
-              <div className="autopilot-hud-status">
+            <div className="hud-top-row">
+              <div className="hud-status-wrap">
                 <span className={`status-dot ${agentStatus}`} />
-                <span className="autopilot-hud-text">
-                  {statusDetail || (isRunning ? 'Autopilot actief…' : 'Wacht op gebruiker')}
+                <span className="hud-status-text">
+                  {statusDetail || 'Bezig met enquête…'}
                 </span>
               </div>
-              <div className="autopilot-hud-metrics">
-                {agentProgress && <span className="hud-pill">{agentProgress}</span>}
-                <span className="hud-pill">
-                  <Layers size={11} />
-                  <span>{stepCount} {stepCount === 1 ? 'stap' : 'stappen'}</span>
-                </span>
-                {runStartedAt && (
-                  <span className="hud-pill">
+              <div className="hud-actions">
+                {agentProgress && (
+                  <span className="badge-soft green tabular-nums">{agentProgress}</span>
+                )}
+                {isRunning && (
+                  <span className="header-chip tabular-nums" style={{ height: 24, fontSize: 11.5 }}>
                     <Timer size={11} />
                     <span>{formatElapsedMmSs(runStartedAt, nowMs)}</span>
                   </span>
                 )}
-                {isRunning ? (
-                  <button
-                    type="button"
-                    className="header-chip"
-                    onClick={onPauseAgent}
-                    title="Pauzeren / overnemen"
-                  >
-                    <Pause size={12} />
-                    <span>Overnemen</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="header-chip active"
-                    onClick={() => onResumeAgent()}
-                    title="Hervat autopilot"
-                  >
-                    <Play size={12} />
-                    <span>Hervat</span>
-                  </button>
-                )}
                 <button
                   type="button"
                   className="header-chip"
+                  style={{ height: 24, fontSize: 11.5 }}
                   onClick={onStopAgent}
                   title="Huidige taak stoppen"
                 >
-                  <Square size={11} />
+                  <Square size={10} />
                   <span>Stop</span>
                 </button>
               </div>
@@ -508,7 +638,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         <div className="chat-hero-center">
           <div className="hero-header">
             <div className="hero-mark">
-              <KoraHeroMark />
+              {agentProfile ? <Bot size={20} /> : <KoraHeroMark />}
             </div>
             <h1>
               {agentProfile
@@ -517,7 +647,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             </h1>
             <p>
               {agentProfile
-                ? `${agentProfile.role} · Volledig zelfstandig met browser, geheugen en Password Vault`
+                ? `${agentProfile.role} · Geoptimaliseerd voor DeepSeek V4.1 Flash, volledige scroll-herkenning & anti-speeder`
                 : 'Direct chatten met je eigen lokale of cloud API-modellen'}
             </p>
           </div>
@@ -584,9 +714,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                             <MemoryCard
                               key={mem.id}
                               record={mem}
-                              onEdit={(factId, newFact) =>
-                                onEditFact(msg.id, factId, newFact)
-                              }
+                              onEdit={(factId, txt) => onEditFact(msg.id, factId, txt)}
                               onUndo={(factId) => onUndoFact(msg.id, factId)}
                             />
                           ))}
@@ -594,60 +722,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                         {msg.content ? (
                           <MarkdownView content={msg.content} />
                         ) : isLast && isRunning ? (
-                          <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-                            {statusDetail || 'Bezig…'}
-                          </div>
+                          <span style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                            {agentProfile ? 'Bezig met nadenken / browser-acties…' : 'Aan het typen…'}
+                          </span>
                         ) : null}
                       </div>
                     </div>
                   </div>
                 );
               })}
-
-              {agentProfile && isWaiting && (
-                <div className="help-banner">
-                  <div className="help-banner-title">
-                    <AlertTriangle size={15} color="var(--warning)" />
-                    <span>
-                      {activeHelpRequest?.reason ||
-                        statusDetail ||
-                        'Taak gepauzeerd — jij hebt controle over de browser.'}
-                    </span>
-                  </div>
-                  <div className="help-banner-actions">
-                    <input
-                      type="text"
-                      placeholder="Optionele aanwijzing na overname…"
-                      value={resumeNote}
-                      onChange={(e) => setResumeNote(e.target.value)}
-                      style={{
-                        flex: 1,
-                        padding: '6px 12px',
-                        borderRadius: 999,
-                        border: '1px solid var(--border-strong)',
-                        background: 'var(--bg-app)',
-                        fontSize: 13,
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={() => {
-                        const n = resumeNote.trim();
-                        setResumeNote('');
-                        onResumeAgent(n || undefined);
-                      }}
-                    >
-                      <Play size={13} />
-                      <span>Hervat</span>
-                    </button>
-                    <button type="button" className="btn-danger" onClick={onStopAgent}>
-                      <Square size={12} />
-                      <span>Stop</span>
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
           </div>
 

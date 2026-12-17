@@ -13,24 +13,30 @@ import {
   ListChecks,
   MousePointerClick,
   X,
+  Zap,
 } from 'lucide-react';
 import type { ToolStepRecord } from '../../shared/types';
 
 function renderToolIcon(toolName: string): React.ReactNode {
   switch (toolName) {
+    case 'local_fast_path':
+      return <Zap size={11} />;
     case 'navigate':
       return <Globe size={11} />;
     case 'batch_actions':
       return <ListChecks size={11} />;
     case 'fill_credential':
       return <KeyRound size={11} />;
-    case 'save_memory':
+    case 'save_persona_fact':
     case 'save_survey_learning':
+    case 'save_memory':
       return <Brain size={11} />;
     case 'tab_manage':
       return <Layers size={11} />;
+    case 'inspect_page':
     case 'capture_screenshot':
       return <Camera size={11} />;
+    case 'request_user_help':
     case 'ask_user':
       return <HelpCircle size={11} />;
     case 'finish_task':
@@ -49,6 +55,7 @@ export const StepTimeline: React.FC<{
   if (!steps || steps.length === 0) return null;
 
   const totalTokens = steps.reduce((acc, s) => acc + (s.tokensUsed ?? 0), 0);
+  const fastPathCount = steps.filter((s) => s.localFastPath).length;
   const lastStep = steps[steps.length - 1];
 
   return (
@@ -73,9 +80,14 @@ export const StepTimeline: React.FC<{
             <span className="step-preview-tail">· {lastStep.summary}</span>
           )}
         </span>
-        {totalTokens > 0 && (
-          <span className="step-dur tabular-nums">~{totalTokens.toLocaleString('nl-NL')} tok</span>
-        )}
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          {fastPathCount > 0 && (
+            <span className="step-chip fastpath">{fastPathCount}× lokaal</span>
+          )}
+          {totalTokens > 0 && (
+            <span className="step-dur tabular-nums">~{totalTokens.toLocaleString('nl-NL')} tok</span>
+          )}
+        </span>
       </button>
 
       {expanded && (
@@ -90,15 +102,21 @@ export const StepTimeline: React.FC<{
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
               >
                 {renderToolIcon(step.toolName)}
-                <span>{step.toolName}</span>
+                <span>{step.toolName === 'local_fast_path' ? 'lokaal' : step.toolName}</span>
               </span>
-              {step.screenshotPreview && (
-                <Camera size={12} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} aria-label="Screenshot" />
+              {step.localFastPath && <span className="step-chip fastpath">0 tok</span>}
+              {step.thinkingUsed && <span className="step-chip thinking">Thinking</span>}
+              {step.tileCount && step.tileCount > 1 ? (
+                <span className="step-chip vision">Vision · {step.tileCount}</span>
+              ) : (
+                step.screenshotPreview && (
+                  <span className="step-chip vision">Vision</span>
+                )
               )}
               <span className="step-summary" title={step.summary}>
                 {step.summary}
               </span>
-              <span className="step-dur tabular-nums">{step.durationMs}ms</span>
+              <span className="step-dur tabular-nums">{(step.durationMs / 1000).toFixed(1)}s</span>
             </div>
           ))}
         </div>

@@ -20,6 +20,7 @@ export interface OpenAIMessage {
   tool_calls?: OpenAIToolCall[];
   tool_call_id?: string;
   name?: string;
+  reasoning_content?: string | null;
 }
 
 export interface OpenAIToolDefinition {
@@ -40,6 +41,7 @@ export interface ChatCompletionRequest {
   temperature?: number;
   maxTokens?: number;
   stream?: boolean;
+  thinking?: 'enabled' | 'disabled';
   customPricing?: Record<string, ModelPricing>;
   signal?: AbortSignal;
   onDelta?: (delta: string) => void;
@@ -47,9 +49,112 @@ export interface ChatCompletionRequest {
 
 export interface ChatCompletionResponse {
   content: string;
+  reasoningContent?: string;
   toolCalls: OpenAIToolCall[];
   usage: TokenUsageStats;
   model: string;
+}
+
+export function isDeepSeekEndpoint(baseUrl: string, model: string): boolean {
+  const cleanUrl = (baseUrl || '').trim();
+  const cleanModel = (model || '').trim();
+  if (/deepseek\.com/i.test(cleanUrl)) return true;
+  if (/openrouter|groq|together|fireworks|localhost:11434/i.test(cleanUrl)) return false;
+  return /^(deepseek-flash|deepseek-v4|deepseek-chat|deepseek-reasoner)/i.test(cleanModel);
+}
+
+export function modelSupportsVision(baseUrl: string, model: string): boolean {
+  const lower = (model || '').trim().toLowerCase();
+  if (isDeepSeekEndpoint(baseUrl, model)) {
+    if (
+      lower === 'deepseek-flash' ||
+      lower.includes('deepseek-flash') ||
+      lower.includes('v4.1-flash') ||
+      lower.includes('vision')
+    ) {
+      return true;
+    }
+    if (
+      lower.includes('v4-pro') ||
+      lower === 'deepseek-chat' ||
+      lower === 'deepseek-reasoner' ||
+      lower === 'deepseek-v4-flash'
+    ) {
+      return false;
+    }
+    return false;
+  }
+
+  // Known text-only models on third-party/OpenRouter/Groq endpoints
+  if (
+    (/llama-3\.[13]-70b|llama-3\.1-8b|mixtral|deepseek-chat-v3|deepseek-v4-pro|\bdeepseek-chat\b|\bdeepseek-reasoner\b/i.test(
+      lower
+    ) &&
+      !lower.includes('vision') &&
+      !lower.includes('v4.1-flash'))
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+export function resolveEffectiveModelForRequest(
+  baseUrl: string,
+  model: string,
+  hasImages: boolean
+): { model: string; allowImages: boolean; reroutedForVision: boolean } {
+  if (!hasImages) {
+    return { model, allowImages: true, reroutedForVision: false };
+  }
+  if (modelSupportsVision(baseUrl, model)) {
+    return { model, allowImages: true, reroutedForVision: false };
+  }
+  if (isDeepSeekEndpoint(baseUrl, model)) {
+    return { model: 'deepseek-flash', allowImages: true, reroutedForVision: true };
+  }
+  return { model, allowImages: false, reroutedForVision: false };
+}
+
+function messagesContainImages(messages: OpenAIMessage[]): boolean {
+  return messages.some(
+    (m) =>
+      Array.isArray(m.content) &&
+      m.content.some((part) => part.type === 'image_url')
+  );
+}
+
+function sanitizeMessagesForEndpoint(
+  messages: OpenAIMessage[],
+  useDeepSeek: boolean,
+  allowImages: boolean
+): OpenAIMessage[] {
+  return messages.map((m) => {
+    let content = m.content;
+    if (!allowImages && Array.isArray(content)) {
+      const converted = content.map((part) =>
+        part.type === 'image_url'
+          ? {
+              type: 'text' as const,
+              text: '[afbeelding overgeslagen: huidig model ondersteunt geen vision]',
+            }
+          : part
+      );
+      content = converted;
+    }
+
+    const out: OpenAIMessage = {
+      role: m.role,
+      content,
+    };
+    if (m.tool_calls && m.tool_calls.length > 0) out.tool_calls = m.tool_calls;
+    if (m.tool_call_id !== undefined) out.tool_call_id = m.tool_call_id;
+    if (m.name !== undefined) out.name = m.name;
+    if (useDeepSeek && m.role === 'assistant' && m.reasoning_content !== undefined) {
+      out.reasoning_content = m.reasoning_content;
+    }
+    return out;
+  });
 }
 
 function buildUrl(baseUrl: string, suffix: string): string {
@@ -156,12 +261,30 @@ export async function requestChatCompletion(
     headers['Authorization'] = `Bearer ${req.apiKey}`;
   }
 
+  const hasImages = messagesContainImages(req.messages);
+  const resolved = resolveEffectiveModelForRequest(req.baseUrl, req.model, hasImages);
+  const useDeepSeek = isDeepSeekEndpoint(req.baseUrl, resolved.model);
+  const sanitizedMessages = sanitizeMessagesForEndpoint(
+    req.messages,
+    useDeepSeek,
+    resolved.allowImages
+  );
+
   const bodyObj: Record<string, unknown> = {
-    model: req.model,
-    messages: req.messages,
-    temperature: req.temperature ?? 0.3,
+    model: resolved.model,
+    messages: sanitizedMessages,
     stream: Boolean(req.stream),
   };
+
+  if (useDeepSeek && req.thinking) {
+    bodyObj.thinking = { type: req.thinking };
+    if (req.thinking !== 'enabled') {
+      bodyObj.temperature = req.temperature ?? 0.3;
+    }
+  } else {
+    bodyObj.temperature = req.temperature ?? 0.3;
+  }
+
   if (typeof req.maxTokens === 'number') {
     bodyObj.max_tokens = req.maxTokens;
   }
@@ -210,6 +333,7 @@ export async function requestChatCompletion(
         const decoder = new TextDecoder();
         let buffer = '';
         let content = '';
+        let reasoningContent = '';
         const toolCallAcc = new Map<
           number,
           { id: string; name: string; arguments: string }
@@ -236,6 +360,10 @@ export async function requestChatCompletion(
               const choices = parsed.choices as Array<Record<string, unknown>> | undefined;
               const delta = choices?.[0]?.delta as Record<string, unknown> | undefined;
               if (!delta) continue;
+
+              if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+                reasoningContent += delta.reasoning_content;
+              }
 
               if (typeof delta.content === 'string' && delta.content.length > 0) {
                 content += delta.content;
@@ -277,16 +405,17 @@ export async function requestChatCompletion(
 
         return {
           content,
+          reasoningContent: reasoningContent || undefined,
           toolCalls,
           usage: extractUsage(
             rawUsage,
-            req.messages,
+            sanitizedMessages,
             content,
-            req.model,
+            resolved.model,
             req.baseUrl,
             req.customPricing
           ),
-          model: req.model,
+          model: resolved.model,
         };
       }
 
@@ -295,6 +424,8 @@ export async function requestChatCompletion(
       const choices = data.choices as Array<Record<string, unknown>> | undefined;
       const msg = choices?.[0]?.message as Record<string, unknown> | undefined;
       const content = typeof msg?.content === 'string' ? msg.content : '';
+      const reasoningContent =
+        typeof msg?.reasoning_content === 'string' ? msg.reasoning_content : '';
       if (content && req.onDelta) {
         req.onDelta(content);
       }
@@ -321,18 +452,22 @@ export async function requestChatCompletion(
         toolCalls = tryParseFallbackToolCall(content);
       }
 
+      const returnedModel =
+        (typeof data.model === 'string' && data.model) || resolved.model;
+
       return {
         content,
+        reasoningContent: reasoningContent || undefined,
         toolCalls,
         usage: extractUsage(
           data.usage as Record<string, unknown> | undefined,
-          req.messages,
+          sanitizedMessages,
           content,
-          req.model,
+          returnedModel,
           req.baseUrl,
           req.customPricing
         ),
-        model: (typeof data.model === 'string' ? data.model : req.model) || req.model,
+        model: returnedModel,
       };
     } catch (err) {
       if (req.signal?.aborted) {

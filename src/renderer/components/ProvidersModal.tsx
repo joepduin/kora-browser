@@ -136,6 +136,21 @@ export const ProvidersModal: React.FC<Props> = ({
                 </button>
               ))}
             </div>
+            <div
+              style={{
+                marginTop: 8,
+                fontSize: 12,
+                padding: '8px 11px',
+                borderRadius: 9,
+                background: 'var(--success-soft)',
+                color: 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <strong style={{ color: 'var(--success)' }}>Aanbevolen voor surveys:</strong>{' '}
+              DeepSeek preset met <code style={{ fontSize: 11.5 }}>deepseek-flash</code> (native
+              vision, 98% cache-korting $0,003/1M & adaptieve thinking-mode).
+            </div>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

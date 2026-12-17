@@ -50,7 +50,7 @@ export interface AppSettings {
   browserSplitRatio: number;
 }
 
-export type AgentSpeedMode = 'fast' | 'natural';
+export type AgentSpeedMode = 'fast' | 'balanced' | 'natural';
 
 export type AgentStatus =
   | 'idle'
@@ -145,6 +145,9 @@ export interface ToolStepRecord {
   durationMs: number;
   tokensUsed?: number;
   screenshotPreview?: boolean;
+  localFastPath?: boolean;
+  thinkingUsed?: boolean;
+  tileCount?: number;
   timestamp: number;
 }
 
@@ -483,5 +486,8 @@ export interface KoraApi {
     brainUpdated(cb: (ev: BrainUpdatedEvent) => void): () => void;
     tokenUsage(cb: (ev: TokenUsageEvent) => void): () => void;
     updateProgress(cb: (ev: UpdateProgressEvent) => void): () => void;
+  };
+  window?: {
+    setTitleBarTheme(theme: 'dark' | 'light'): Promise<void>;
   };
 }
