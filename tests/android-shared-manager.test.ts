@@ -3,7 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AndroidDriver } from '../src/main/android/AndroidDriver';
-import { SharedAndroidManager } from '../src/main/android/SharedAndroidManager';
+import {
+  buildEmulatorLaunchProfiles,
+  formatEmulatorBootError,
+  isVirtualizationBootError,
+  parseAccelCheckOutput,
+  SharedAndroidManager,
+} from '../src/main/android/SharedAndroidManager';
 import type { AndroidPhoneStatus } from '../src/shared/types';
 
 const tempDirs: string[] = [];
@@ -139,5 +145,67 @@ describe('SharedAndroidManager', () => {
     expect(persistedWindowStates).toEqual([true]);
 
     manager.destroy();
+  });
+
+  it('parses emulator -accel-check output accurately across WHPX, KVM, and disabled hypervisor states', () => {
+    const okWhpx = parseAccelCheckOutput('accel:\n0\nWHPX(10.0.26100) is installed and usable.\naccel');
+    expect(okWhpx.recognized).toBe(true);
+    expect(okWhpx.usable).toBe(true);
+    expect(okWhpx.detail).toContain('WHPX(10.0.26100) is installed and usable');
+
+    const okKvm = parseAccelCheckOutput('accel:\n0\nKVM (version 12) is installed and usable.');
+    expect(okKvm.recognized).toBe(true);
+    expect(okKvm.usable).toBe(true);
+
+    const badWhpx = parseAccelCheckOutput('accel:\n1\nPlease ensure Windows Hypervisor Platform is turned on.');
+    expect(badWhpx.recognized).toBe(true);
+    expect(badWhpx.usable).toBe(false);
+  });
+
+  it('does not mask GPU or memory failures as virtualization errors when INFO | WHPX operational is present', () => {
+    const gpuCrashLogs = [
+      'INFO | Android emulator version 35.1.20',
+      'INFO | WHPX on Windows 10.0.26100 detected.',
+      'INFO | Windows Hypervisor Platform accelerator is operational',
+      'ERROR | Failed to initialize GL emulation',
+    ].join('\n');
+
+    expect(isVirtualizationBootError(gpuCrashLogs)).toBe(false);
+    const gpuMsg = formatEmulatorBootError(gpuCrashLogs);
+    expect(gpuMsg).toContain('Failed to initialize GL emulation');
+    expect(gpuMsg).not.toContain('Windows-hypervisor nog niet actief');
+
+    const oomLogs = [
+      'INFO | WHPX on Windows 10.0.26100 detected.',
+      'INFO | Windows Hypervisor Platform accelerator is operational',
+      'ERROR | Failed to allocate memory: ERROR_NOT_ENOUGH_MEMORY',
+    ].join('\n');
+    const oomMsg = formatEmulatorBootError(oomLogs);
+    expect(oomMsg).toContain('Onvoldoende vrij werkgeheugen (RAM)');
+    expect(oomMsg).toContain('ERROR_NOT_ENOUGH_MEMORY');
+
+    const virtFailureLogs = [
+      'ERROR | x86_64 emulation currently requires hardware acceleration!',
+      'WHPX: No accelerator found, please ensure Windows Hypervisor Platform is installed.',
+    ].join('\n');
+    expect(isVirtualizationBootError(virtFailureLogs)).toBe(true);
+    const virtMsg = formatEmulatorBootError(virtFailureLogs);
+    expect(virtMsg).toContain('Windows Hypervisor-platform');
+    expect(virtMsg).toContain('Details:');
+  });
+
+  it('builds ordered GPU fallback launch profiles with and without -no-window', () => {
+    const headless = buildEmulatorLaunchProfiles('Kora_Phone', false);
+    expect(headless.map((p) => p.name)).toEqual(['gpu-auto', 'gpu-software', 'gpu-swiftshader']);
+    expect(headless[0].args).toContain('-no-window');
+    expect(headless[0].args).toContain('-gpu');
+    expect(headless[0].args).toContain('auto');
+    expect(headless[1].args).toContain('software');
+    expect(headless[1].args).toContain('-no-snapshot-load');
+    expect(headless[2].args).toContain('swiftshader_indirect');
+    expect(headless[2].args).toContain('-no-snapshot-load');
+
+    const windowed = buildEmulatorLaunchProfiles('Kora_Phone', true);
+    expect(windowed[0].args).not.toContain('-no-window');
   });
 });
