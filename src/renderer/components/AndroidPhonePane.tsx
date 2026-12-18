@@ -267,7 +267,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
             <button
               type="button"
               className="icon-btn phone-pill-btn danger"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null && busyAction !== 'start'}
               onClick={() => void runAction('stop', () => window.kora.android.stop())}
               title="Telefoon uitschakelen"
             >
@@ -449,7 +449,8 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
             </h3>
             <p>
               {status.state === 'starting'
-                ? 'Een ogenblik geduld terwijl het Android-systeem en Play Services opstarten.'
+                ? status.setupMessage ||
+                  'Een ogenblik geduld terwijl het Android-systeem en Play Services opstarten.'
                 : 'Klik op Start of laat een agent een telefoon-opdracht uitvoeren om automatisch op te starten.'}
             </p>
             {status.state !== 'starting' && (
