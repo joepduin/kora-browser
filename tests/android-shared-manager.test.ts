@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { AndroidDriver } from '../src/main/android/AndroidDriver';
 import {
   buildEmulatorLaunchProfiles,
+  extractEmulatorErrorDetail,
   formatEmulatorBootError,
+  formatEmulatorTimeoutError,
   isVirtualizationBootError,
   parseAccelCheckOutput,
   SharedAndroidManager,
@@ -194,18 +196,92 @@ describe('SharedAndroidManager', () => {
     expect(virtMsg).toContain('Details:');
   });
 
-  it('builds ordered GPU fallback launch profiles with and without -no-window', () => {
-    const headless = buildEmulatorLaunchProfiles('Kora_Phone', false);
-    expect(headless.map((p) => p.name)).toEqual(['gpu-auto', 'gpu-software', 'gpu-swiftshader']);
-    expect(headless[0].args).toContain('-no-window');
-    expect(headless[0].args).toContain('-gpu');
-    expect(headless[0].args).toContain('auto');
-    expect(headless[1].args).toContain('software');
-    expect(headless[1].args).toContain('-no-snapshot-load');
-    expect(headless[2].args).toContain('swiftshader_indirect');
-    expect(headless[2].args).toContain('-no-snapshot-load');
+  it('builds ordered GPU fallback launch profiles per platform and window mode', () => {
+    const winHeadless = buildEmulatorLaunchProfiles('Kora_Phone', false, 'win32');
+    expect(winHeadless.map((p) => p.name)).toEqual([
+      'gpu-software',
+      'gpu-swiftshader-cold',
+      'gpu-auto-cold',
+    ]);
+    expect(winHeadless[0].args).toContain('-no-window');
+    expect(winHeadless[0].args).toContain('-no-metrics');
+    expect(winHeadless[0].args).toContain('-gpu');
+    expect(winHeadless[0].args).toContain('software');
+    expect(winHeadless[0].adbAttachTimeoutMs).toBeLessThanOrEqual(55_000);
+    expect(winHeadless[0].bootCompleteTimeoutMs).toBeGreaterThanOrEqual(150_000);
+    expect(winHeadless[1].args).toContain('swiftshader');
+    expect(winHeadless[1].args).toContain('-no-snapshot-load');
+    expect(winHeadless[1].args).toContain('-feature');
+    expect(winHeadless[1].args).toContain('-Vulkan');
+    expect(winHeadless[2].args).toContain('auto');
+    expect(winHeadless[2].args).toContain('-no-snapshot-load');
 
-    const windowed = buildEmulatorLaunchProfiles('Kora_Phone', true);
-    expect(windowed[0].args).not.toContain('-no-window');
+    const winWindowed = buildEmulatorLaunchProfiles('Kora_Phone', true, 'win32');
+    expect(winWindowed.map((p) => p.name)).toEqual([
+      'gpu-auto',
+      'gpu-software-cold',
+      'gpu-swiftshader-cold',
+    ]);
+    expect(winWindowed[0].args).not.toContain('-no-window');
+    expect(winWindowed[0].args).toContain('-no-metrics');
+    expect(winWindowed[0].args).toContain('auto');
+
+    const linuxHeadless = buildEmulatorLaunchProfiles('Kora_Phone', false, 'linux');
+    expect(linuxHeadless.map((p) => p.name)).toEqual([
+      'gpu-auto',
+      'gpu-software-cold',
+      'gpu-swiftshader-cold',
+    ]);
+    expect(linuxHeadless[0].args).toContain('-no-window');
+    expect(linuxHeadless[0].args).toContain('auto');
+  });
+
+  it('formats actionable Dutch timeout diagnostics for each boot timeout stage', () => {
+    const attachMsg = formatEmulatorTimeoutError({
+      stage: 'adb_attach',
+      attemptedProfiles: ['gpu-software', 'gpu-swiftshader-cold'],
+      adbState: 'geen apparaten',
+      adbError: 'daemon not running; starting now at tcp:5037',
+      lastOutput: 'ERROR | Could not open display',
+      logFilePath: 'C:\\Users\\joepd\\AppData\\Roaming\\Kora\\kora-data\\android\\last-emulator-boot.log',
+    });
+    expect(attachMsg).toContain('de emulator meldde zich niet aan bij ADB');
+    expect(attachMsg).toContain('Geprobeerd: gpu-software → gpu-swiftshader-cold');
+    expect(attachMsg).toContain('ADB: geen apparaten');
+    expect(attachMsg).toContain('ADB-fout: daemon not running');
+    expect(attachMsg).toContain('Log: ERROR | Could not open display');
+    expect(attachMsg).toContain('Logbestand:');
+
+    const offlineMsg = formatEmulatorTimeoutError({
+      stage: 'adb_offline',
+      attemptedProfiles: ['gpu-software'],
+      adbState: 'emulator-5554:offline',
+    });
+    expect(offlineMsg).toContain('de emulator bleef offline in ADB');
+    expect(offlineMsg).toContain('ADB: emulator-5554:offline');
+
+    const bootMsg = formatEmulatorTimeoutError({
+      stage: 'boot_completed',
+      attemptedProfiles: ['gpu-software', 'gpu-swiftshader-cold', 'gpu-auto-cold'],
+      adbState: 'emulator-5554:device',
+    });
+    expect(bootMsg).toContain('Android rondde het opstarten niet op tijd af');
+  });
+
+  it('strips metrics collection warning banners while preserving real emulator log lines', () => {
+    const rawLogs = [
+      'INFO | Android emulator version 37.3.10.0',
+      '##############################################################################',
+      '## Please use the \'-no-metrics\' flag to turn off anonymized usage data    ##',
+      '## Please see \'-help-metrics-collection\' or \'-metrics-to-file\' for details. ##',
+      '##############################################################################',
+      'ERROR | Failed to initialize Vulkan swapchain',
+    ].join('\n');
+
+    const detail = extractEmulatorErrorDetail(rawLogs);
+    expect(detail).toContain('ERROR | Failed to initialize Vulkan swapchain');
+    expect(detail).not.toContain('no-metrics');
+    expect(detail).not.toContain('######');
   });
 });
+

@@ -114,6 +114,11 @@ export function extractEmulatorErrorDetail(raw: string): string {
     (l) =>
       !/^INFO\s*\|.*(WHPX on Windows|Windows Hypervisor Platform accelerator is operational|Storing crashdata|Android emulator version|Found AVD|Duplicate loglines|Checking for updates|Boot completed)/i.test(
         l
+      ) &&
+      !/^#+$/.test(l) &&
+      !/^##(?:\s|$)/i.test(l) &&
+      !/(?:-no-metrics|help-metrics-collection|metrics-to-file|anonymized usage data|metrics collection)/i.test(
+        l
       )
   );
   const pool = nonBenign.length > 0 ? nonBenign : rawLines;
@@ -156,36 +161,244 @@ export function formatEmulatorBootError(
     : 'Virtuele telefoon kon niet worden gestart.';
 }
 
+export interface EmulatorLaunchProfile {
+  name: string;
+  label: string;
+  args: string[];
+  adbAttachTimeoutMs: number;
+  adbOnlineTimeoutMs: number;
+  bootCompleteTimeoutMs: number;
+}
+
+export type EmulatorTimeoutStage = 'adb_attach' | 'adb_offline' | 'boot_completed';
+
+export interface EmulatorBootTimeoutContext {
+  stage: EmulatorTimeoutStage;
+  attemptedProfiles: string[];
+  lastOutput?: string;
+  adbState?: string;
+  adbError?: string;
+  logFilePath?: string;
+}
+
+export function formatEmulatorTimeoutError(ctx: EmulatorBootTimeoutContext): string {
+  const headline =
+    ctx.stage === 'adb_attach'
+      ? 'Time-out tijdens opstarten van de virtuele Android telefoon: de emulator meldde zich niet aan bij ADB.'
+      : ctx.stage === 'adb_offline'
+        ? 'Time-out tijdens opstarten van de virtuele Android telefoon: de emulator bleef offline in ADB.'
+        : 'Time-out tijdens opstarten van de virtuele Android telefoon: Android rondde het opstarten niet op tijd af.';
+
+  const parts: string[] = [];
+  if (ctx.attemptedProfiles.length > 0) {
+    parts.push(`Geprobeerd: ${ctx.attemptedProfiles.join(' → ')}`);
+  }
+  if (ctx.adbState) {
+    parts.push(`ADB: ${ctx.adbState}`);
+  }
+  if (ctx.adbError && ctx.adbError.trim()) {
+    parts.push(`ADB-fout: ${ctx.adbError.trim().slice(0, 160)}`);
+  }
+  const logDetail = ctx.lastOutput ? extractEmulatorErrorDetail(ctx.lastOutput) : '';
+  if (logDetail) {
+    parts.push(`Log: ${logDetail}`);
+  }
+  if (ctx.logFilePath) {
+    parts.push(`Logbestand: ${ctx.logFilePath}`);
+  }
+
+  return parts.length > 0 ? `${headline} (${parts.join(' · ')})` : headline;
+}
+
 export function buildEmulatorLaunchProfiles(
   avdName: string,
-  showWindow: boolean
-): Array<{ name: string; args: string[] }> {
+  showWindow: boolean,
+  platform: NodeJS.Platform = process.platform
+): EmulatorLaunchProfile[] {
   const base = [
     '-avd',
     avdName,
     '-no-boot-anim',
     '-no-audio',
+    '-no-metrics',
     '-netfast',
     ...(showWindow ? [] : ['-no-window']),
   ];
+
+  if (platform === 'win32' && !showWindow) {
+    return [
+      {
+        name: 'gpu-software',
+        label: 'software-rendering',
+        args: [...base, '-gpu', 'software'],
+        adbAttachTimeoutMs: 45_000,
+        adbOnlineTimeoutMs: 75_000,
+        bootCompleteTimeoutMs: 180_000,
+      },
+      {
+        name: 'gpu-swiftshader-cold',
+        label: 'swiftshader (koud, zonder Vulkan)',
+        args: [...base, '-gpu', 'swiftshader', '-no-snapshot-load', '-feature', '-Vulkan'],
+        adbAttachTimeoutMs: 50_000,
+        adbOnlineTimeoutMs: 80_000,
+        bootCompleteTimeoutMs: 180_000,
+      },
+      {
+        name: 'gpu-auto-cold',
+        label: 'auto (koud)',
+        args: [...base, '-gpu', 'auto', '-no-snapshot-load'],
+        adbAttachTimeoutMs: 45_000,
+        adbOnlineTimeoutMs: 75_000,
+        bootCompleteTimeoutMs: 150_000,
+      },
+    ];
+  }
+
   return [
-    { name: 'gpu-auto', args: [...base, '-gpu', 'auto'] },
-    { name: 'gpu-software', args: [...base, '-gpu', 'software', '-no-snapshot-load'] },
-    { name: 'gpu-swiftshader', args: [...base, '-gpu', 'swiftshader_indirect', '-no-snapshot-load'] },
+    {
+      name: 'gpu-auto',
+      label: 'auto',
+      args: [...base, '-gpu', 'auto'],
+      adbAttachTimeoutMs: 45_000,
+      adbOnlineTimeoutMs: 75_000,
+      bootCompleteTimeoutMs: 150_000,
+    },
+    {
+      name: 'gpu-software-cold',
+      label: 'software (koud)',
+      args: [...base, '-gpu', 'software', '-no-snapshot-load'],
+      adbAttachTimeoutMs: 50_000,
+      adbOnlineTimeoutMs: 80_000,
+      bootCompleteTimeoutMs: 180_000,
+    },
+    {
+      name: 'gpu-swiftshader-cold',
+      label: 'swiftshader (koud, zonder Vulkan)',
+      args: [...base, '-gpu', 'swiftshader', '-no-snapshot-load', '-feature', '-Vulkan'],
+      adbAttachTimeoutMs: 50_000,
+      adbOnlineTimeoutMs: 80_000,
+      bootCompleteTimeoutMs: 180_000,
+    },
   ];
 }
 
-function cleanStaleAvdLocks(avdDir: string, avdName: string): void {
+function cleanStaleAvdLocks(
+  avdDir: string,
+  avdName: string
+): { locked: boolean; lockedFiles: string[] } {
+  const lockedFiles: string[] = [];
   try {
     const dir = path.join(avdDir, `${avdName}.avd`);
-    if (!fs.existsSync(dir)) return;
+    if (!fs.existsSync(dir)) return { locked: false, lockedFiles };
     for (const entry of fs.readdirSync(dir)) {
       if (entry.endsWith('.lock')) {
-        fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+        const lockPath = path.join(dir, entry);
+        try {
+          fs.rmSync(lockPath, { recursive: true, force: true });
+        } catch {
+          lockedFiles.push(entry);
+        }
       }
     }
   } catch {
     // best-effort stale lock cleanup
+  }
+  return { locked: lockedFiles.length > 0, lockedFiles };
+}
+
+async function killOrphanedAvdQemuProcesses(avdName: string): Promise<void> {
+  if (process.platform !== 'win32') return;
+  if (!/^[A-Za-z0-9_.-]+$/.test(avdName)) return;
+  const cmd = `Get-CimInstance Win32_Process -Filter "Name LIKE 'qemu-system-%'" | Where-Object { $_.CommandLine -like '*${avdName}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+  await execFileCombinedOutput(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', cmd],
+    8000
+  ).catch(() => undefined);
+}
+
+async function killProcessTree(
+  child: ChildProcess | null,
+  adbPath: string | null,
+  serial: string | null,
+  env?: NodeJS.ProcessEnv,
+  gracefulWaitMs = 2000
+): Promise<void> {
+  if (adbPath && serial) {
+    await execFileCombinedOutput(adbPath, ['-s', serial, 'emu', 'kill'], 4000, env).catch(
+      () => undefined
+    );
+  }
+  if (child) {
+    const waitUntil = Date.now() + gracefulWaitMs;
+    while (
+      child.exitCode === null &&
+      child.signalCode === null &&
+      Date.now() < waitUntil
+    ) {
+      await sleep(200);
+    }
+  }
+  if (process.platform === 'win32' && child?.pid) {
+    await execFileCombinedOutput(
+      'taskkill',
+      ['/PID', String(child.pid), '/T', '/F'],
+      6000
+    ).catch(() => undefined);
+  }
+  try {
+    child?.kill();
+  } catch {
+    // ignore
+  }
+}
+
+function disableWindowsQemuPowerThrottling(): void {
+  if (process.platform !== 'win32') return;
+  const script = `
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class KoraWin32 {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_POWER_THROTTLING_STATE {
+    public uint Version;
+    public uint ControlMask;
+    public uint StateMask;
+  }
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool SetProcessInformation(IntPtr hProcess, int infoClass, ref PROCESS_POWER_THROTTLING_STATE info, int size);
+  [DllImport("kernel32.dll")]
+  public static extern bool CloseHandle(IntPtr h);
+}
+"@ -ErrorAction SilentlyContinue
+  Get-Process -Name 'qemu-system-*' -ErrorAction SilentlyContinue | ForEach-Object {
+    $h = [KoraWin32]::OpenProcess(0x0200, $false, $_.Id)
+    if ($h -ne [IntPtr]::Zero) {
+      $s = New-Object KoraWin32+PROCESS_POWER_THROTTLING_STATE
+      $s.Version = 1
+      $s.ControlMask = 5
+      $s.StateMask = 0
+      [void][KoraWin32]::SetProcessInformation($h, 4, [ref]$s, 12)
+      [void][KoraWin32]::CloseHandle($h)
+    }
+  }
+} catch {}
+`.trim();
+  execFile(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
+    { windowsHide: true, timeout: 8000 },
+    () => undefined
+  );
+}
+
+class StartCancelledError extends Error {
+  constructor() {
+    super('Starten van virtuele telefoon geannuleerd.');
   }
 }
 
@@ -231,6 +444,8 @@ export class SharedAndroidManager {
 
   private setupPromise: Promise<AndroidPhoneStatus> | null = null;
   private startPromise: Promise<AndroidPhoneStatus> | null = null;
+  private preferredProfileName: string | null = null;
+  private startCancelled = false;
 
   private leaseOwnerAgentId: string | null = null;
   private leaseOwnerAgentName: string | null = null;
@@ -312,21 +527,66 @@ export class SharedAndroidManager {
     return null;
   }
 
+  private async listAdbDevices(
+    adbPath: string,
+    env?: NodeJS.ProcessEnv
+  ): Promise<{ devices: Array<{ serial: string; state: string }>; error?: string }> {
+    const resolvedEnv = env ?? this.provisioner.buildSdkEnv(this.provisioner.inspectInstallation().javaHome);
+    const res = await execFileCombinedOutput(adbPath, ['devices'], 8000, resolvedEnv);
+    const devices = parseAdbDevicesOutput(res.stdout || res.combined);
+    const error = res.code !== 0 ? (res.stderr || res.combined).trim() : undefined;
+    return { devices, error };
+  }
+
   private async detectRunningAdbDevice(adbPath: string): Promise<string | null> {
     try {
-      const paths = this.provisioner.inspectInstallation();
-      const out = await execFileOutput(
-        adbPath,
-        ['devices'],
-        6000,
-        this.provisioner.buildSdkEnv(paths.javaHome)
-      );
-      const list = parseAdbDevicesOutput(out).filter((d) => d.state === 'device');
+      const { devices } = await this.listAdbDevices(adbPath);
+      const list = devices.filter((d) => d.state === 'device');
       const emu = list.find((d) => d.serial.startsWith('emulator-'));
       return (emu ?? list[0])?.serial ?? null;
     } catch {
       return null;
     }
+  }
+
+  private async waitForBootCompleted(
+    adbPath: string,
+    serial: string,
+    env: NodeJS.ProcessEnv,
+    timeoutMs: number,
+    shouldStop: () => boolean,
+    onElapsedSec?: (elapsedSec: number) => void
+  ): Promise<{ booted: boolean; lastError?: string }> {
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    let lastReportedBucket = 0;
+    let lastError: string | undefined;
+
+    while (Date.now() < deadline) {
+      if (shouldStop()) return { booted: false, lastError };
+      const res = await execFileCombinedOutput(
+        adbPath,
+        ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'],
+        8000,
+        env
+      );
+      if (res.code === 0 && res.stdout.trim() === '1') {
+        return { booted: true };
+      }
+      if (res.code !== 0 && res.combined.trim()) {
+        lastError = res.combined.trim();
+      }
+      const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+      const bucket = Math.floor(elapsedSec / 15) * 15;
+      if (bucket >= 15 && bucket > lastReportedBucket) {
+        lastReportedBucket = bucket;
+        onElapsedSec?.(bucket);
+      }
+      if (shouldStop() || Date.now() >= deadline) break;
+      await sleep(1200);
+    }
+
+    return { booted: false, lastError };
   }
 
   async setupManagedPhone(): Promise<AndroidPhoneStatus> {
@@ -389,34 +649,134 @@ export class SharedAndroidManager {
     }
 
     this.startPromise = (async () => {
+      this.startCancelled = false;
       this.lastError = undefined;
       this.state = 'starting';
       this.booted = false;
+      this.setupMessage = 'ADB-server voorbereiden…';
       this.emitStatus();
 
       try {
         const paths = this.provisioner.inspectInstallation();
         const env = this.provisioner.buildSdkEnv(paths.javaHome);
         const adbPath = this.resolveAdbBinary();
+        let lastAdbError: string | undefined;
 
-        // Check if an ADB emulator/device is already active first
         if (adbPath) {
-          const existingSerial = await this.detectRunningAdbDevice(adbPath);
-          if (existingSerial) {
-            const drv = new AndroidDriver({ adbPath, serial: existingSerial, env });
-            this.driver = drv;
-            this.deviceSerial = existingSerial;
-            this.externalDeviceConnected = !this.emulatorProc;
-            await this.configureBootedDevice(drv);
-            this.state = 'running';
-            this.booted = true;
-            this.emitStatus();
-            return this.getStatus();
+          const startSrv = await execFileCombinedOutput(
+            adbPath,
+            ['start-server'],
+            15_000,
+            env
+          );
+          if (startSrv.code !== 0 && startSrv.combined.trim()) {
+            lastAdbError = startSrv.combined.trim();
+          }
+
+          if (this.startCancelled) {
+            throw new StartCancelledError();
+          }
+
+          // Check if an ADB emulator/device is already active first
+          const initialList = await this.listAdbDevices(adbPath, env);
+          if (initialList.error) lastAdbError = initialList.error;
+          const onlineDevices = initialList.devices.filter((d) => d.state === 'device');
+          let candidateOnline =
+            onlineDevices.find((d) => d.serial.startsWith('emulator-')) ??
+            onlineDevices[0] ??
+            null;
+
+          if (!candidateOnline) {
+            const offlineEmu = initialList.devices.find(
+              (d) => d.serial.startsWith('emulator-') && d.state === 'offline'
+            );
+            if (offlineEmu) {
+              this.setupMessage = `Bestaande emulator (${offlineEmu.serial}) wordt online verwacht…`;
+              this.emitStatus();
+              const offlineWaitUntil = Date.now() + 6000;
+              while (Date.now() < offlineWaitUntil && !this.startCancelled) {
+                await sleep(1000);
+                const recheck = await this.listAdbDevices(adbPath, env);
+                if (recheck.error) lastAdbError = recheck.error;
+                const nowOnline = recheck.devices.find(
+                  (d) => d.serial === offlineEmu.serial && d.state === 'device'
+                );
+                if (nowOnline) {
+                  candidateOnline = nowOnline;
+                  break;
+                }
+              }
+              if (!candidateOnline && !this.startCancelled) {
+                await execFileCombinedOutput(
+                  adbPath,
+                  ['-s', offlineEmu.serial, 'emu', 'kill'],
+                  4000,
+                  env
+                ).catch(() => undefined);
+                await sleep(1500);
+              }
+            }
+          }
+
+          if (this.startCancelled) {
+            throw new StartCancelledError();
+          }
+
+          if (candidateOnline) {
+            const bootCheck = await execFileCombinedOutput(
+              adbPath,
+              ['-s', candidateOnline.serial, 'shell', 'getprop', 'sys.boot_completed'],
+              8000,
+              env
+            );
+            let isBooted = bootCheck.code === 0 && bootCheck.stdout.trim() === '1';
+            if (!isBooted) {
+              this.setupMessage = 'Bestaande virtuele telefoon rondt opstarten af…';
+              this.emitStatus();
+              const bootRes = await this.waitForBootCompleted(
+                adbPath,
+                candidateOnline.serial,
+                env,
+                90_000,
+                () => this.startCancelled,
+                (elapsedSec) => {
+                  this.setupMessage = `Bestaande virtuele telefoon rondt opstarten af (${elapsedSec}s)…`;
+                  this.emitStatus();
+                }
+              );
+              isBooted = bootRes.booted;
+              if (bootRes.lastError) lastAdbError = bootRes.lastError;
+            }
+            if (this.startCancelled) {
+              throw new StartCancelledError();
+            }
+            if (isBooted) {
+              const drv = new AndroidDriver({ adbPath, serial: candidateOnline.serial, env });
+              this.driver = drv;
+              this.deviceSerial = candidateOnline.serial;
+              this.externalDeviceConnected = !this.emulatorProc;
+              await this.configureBootedDevice(drv);
+              this.state = 'running';
+              this.booted = true;
+              this.setupMessage = undefined;
+              this.emitStatus();
+              return this.getStatus();
+            }
+            if (candidateOnline.serial.startsWith('emulator-')) {
+              await execFileCombinedOutput(
+                adbPath,
+                ['-s', candidateOnline.serial, 'emu', 'kill'],
+                4000,
+                env
+              ).catch(() => undefined);
+              await sleep(1500);
+            }
           }
         }
 
         if (!paths.installed || !paths.emulatorPath || !paths.adbPath) {
           this.state = 'not_installed';
+          this.setupMessage = undefined;
           this.emitStatus();
           throw new Error(
             'De gedeelde Android telefoon is nog niet ingesteld. Open het tabblad Telefoon en klik op "Telefoon instellen".'
@@ -434,19 +794,42 @@ export class SharedAndroidManager {
           throw new Error(formatEmulatorBootError(accelOut.combined, accelCheck));
         }
 
-        const deadline = Date.now() + 120_000;
-        const profiles = buildEmulatorLaunchProfiles(paths.avdName, this.showWindow);
+        let profiles = buildEmulatorLaunchProfiles(paths.avdName, this.showWindow);
+        if (this.preferredProfileName) {
+          const idx = profiles.findIndex((p) => p.name === this.preferredProfileName);
+          if (idx > 0) {
+            const [preferred] = profiles.splice(idx, 1);
+            profiles = [preferred, ...profiles];
+          }
+        }
+
         let serial: string | null = null;
         let lastExitRaw = '';
+        let lastOutput = '';
+        let lastAdbState = '';
+        let lastTimeoutStage: EmulatorTimeoutStage | null = null;
+        const attemptedProfiles: string[] = [];
+        const logFilePath = path.join(paths.rootDir, 'last-emulator-boot.log');
 
         for (let pIdx = 0; pIdx < profiles.length; pIdx++) {
-          const profile = profiles[pIdx];
-          cleanStaleAvdLocks(paths.avdDir, paths.avdName);
+          if (this.startCancelled) {
+            throw new StartCancelledError();
+          }
 
-          const beforeOut = await execFileOutput(paths.adbPath, ['devices'], 6000, env).catch(
-            () => ''
-          );
-          const beforeSerials = new Set(parseAdbDevicesOutput(beforeOut).map((d) => d.serial));
+          const profile = profiles[pIdx];
+          const lockRes = cleanStaleAvdLocks(paths.avdDir, paths.avdName);
+          if (lockRes.locked) {
+            await killOrphanedAvdQemuProcesses(paths.avdName);
+            await sleep(800);
+            cleanStaleAvdLocks(paths.avdDir, paths.avdName);
+          }
+
+          this.setupMessage = `Virtuele telefoon starten (${pIdx + 1}/${profiles.length}: ${profile.label})…`;
+          this.emitStatus();
+
+          const beforeRes = await this.listAdbDevices(paths.adbPath, env);
+          if (beforeRes.error) lastAdbError = beforeRes.error;
+          const beforeSerials = new Set(beforeRes.devices.map((d) => d.serial));
 
           let earlyExitRaw: string | null = null;
           let outputBuffer = '';
@@ -459,24 +842,39 @@ export class SharedAndroidManager {
           this.emulatorProc = child;
           this.externalDeviceConnected = false;
 
+          const throttleTimer = setTimeout(() => {
+            if (this.emulatorProc === child && !this.startCancelled) {
+              disableWindowsQemuPowerThrottling();
+            }
+          }, 3500);
+          throttleTimer.unref?.();
+
           child.on('error', (spawnErr) => {
-            this.emulatorProc = null;
-            if (this.state === 'starting') {
+            clearTimeout(throttleTimer);
+            const isCurrent = this.emulatorProc === child;
+            if (isCurrent) {
+              this.emulatorProc = null;
+            }
+            if (this.state === 'starting' && isCurrent) {
               earlyExitRaw = spawnErr.message;
             }
           });
           child.stdout.on('data', (d: Buffer) => {
-            outputBuffer = (outputBuffer + d.toString('utf8')).slice(-6000);
+            outputBuffer = (outputBuffer + d.toString('utf8')).slice(-16_000);
           });
           child.stderr.on('data', (d: Buffer) => {
-            outputBuffer = (outputBuffer + d.toString('utf8')).slice(-6000);
+            outputBuffer = (outputBuffer + d.toString('utf8')).slice(-16_000);
           });
           child.on('exit', (code) => {
+            clearTimeout(throttleTimer);
+            const isCurrent = this.emulatorProc === child;
             const wasRunning = this.state === 'running';
-            this.emulatorProc = null;
-            if (this.state === 'starting') {
+            if (isCurrent) {
+              this.emulatorProc = null;
+            }
+            if (this.state === 'starting' && isCurrent) {
               earlyExitRaw = outputBuffer || `exit code ${code ?? -1}`;
-            } else if (wasRunning) {
+            } else if (wasRunning && isCurrent) {
               this.driver = null;
               this.deviceSerial = null;
               this.booted = false;
@@ -487,70 +885,158 @@ export class SharedAndroidManager {
           });
 
           let bootedSerial: string | null = null;
-          while (Date.now() < deadline) {
-            if (earlyExitRaw) break;
-            const devOut = await execFileOutput(paths.adbPath, ['devices'], 5000, env).catch(
-              () => ''
-            );
-            const list = parseAdbDevicesOutput(devOut).filter((d) => d.state === 'device');
-            const newlyAppeared = list.find(
-              (d) => d.serial.startsWith('emulator-') && !beforeSerials.has(d.serial)
-            );
-            const anyEmu = list.find((d) => d.serial.startsWith('emulator-'));
-            if (newlyAppeared || anyEmu) {
-              bootedSerial = (newlyAppeared ?? anyEmu)!.serial;
-              break;
-            }
-            await sleep(800);
-          }
+          let seenOfflineSerial: string | null = null;
+          let timeoutStage: EmulatorTimeoutStage | null = null;
 
-          if (!earlyExitRaw && !bootedSerial) {
-            throw new Error('Time-out tijdens opstarten van de virtuele Android telefoon.');
-          }
+          try {
+            const attachDeadline = Date.now() + profile.adbAttachTimeoutMs;
+            let onlineDeadline: number | null = null;
 
-          if (!earlyExitRaw && bootedSerial) {
-            while (Date.now() < deadline) {
-              if (earlyExitRaw) break;
-              const bootProp = await execFileOutput(
-                paths.adbPath,
-                ['-s', bootedSerial, 'shell', 'getprop', 'sys.boot_completed'],
-                5000,
-                env
-              ).catch(() => '');
-              if (bootProp.trim() === '1') {
-                serial = bootedSerial;
+            while (!earlyExitRaw && !this.startCancelled) {
+              const devRes = await this.listAdbDevices(paths.adbPath, env);
+              if (devRes.error) lastAdbError = devRes.error;
+              lastAdbState =
+                devRes.devices.map((d) => `${d.serial}:${d.state}`).join(', ') ||
+                'geen apparaten';
+
+              const emuMatches = devRes.devices.filter((d) => d.serial.startsWith('emulator-'));
+              const candidate =
+                emuMatches.find((d) => !beforeSerials.has(d.serial) && d.state === 'device') ??
+                emuMatches.find((d) => d.state === 'device') ??
+                emuMatches.find((d) => !beforeSerials.has(d.serial)) ??
+                emuMatches[0];
+
+              if (candidate?.state === 'device') {
+                bootedSerial = candidate.serial;
                 break;
               }
-              await sleep(800);
+
+              if (candidate?.state === 'offline') {
+                if (seenOfflineSerial !== candidate.serial) {
+                  seenOfflineSerial = candidate.serial;
+                  this.setupMessage = `Emulator gestart (${seenOfflineSerial}), wachten op ADB-verbinding…`;
+                  this.emitStatus();
+                }
+                if (onlineDeadline === null) {
+                  onlineDeadline = Date.now() + profile.adbOnlineTimeoutMs;
+                }
+                if (Date.now() >= onlineDeadline) {
+                  timeoutStage = 'adb_offline';
+                  break;
+                }
+              } else if (Date.now() >= attachDeadline) {
+                timeoutStage = 'adb_attach';
+                break;
+              }
+
+              await sleep(1000);
             }
-            if (!earlyExitRaw && !serial) {
-              throw new Error('Time-out tijdens opstarten van de virtuele Android telefoon.');
+
+            if (!earlyExitRaw && !this.startCancelled && bootedSerial) {
+              this.setupMessage =
+                'Android-systeem en Google Play Services laden (eerste keer kan 1–3 min duren)…';
+              this.emitStatus();
+
+              const bootRes = await this.waitForBootCompleted(
+                paths.adbPath,
+                bootedSerial,
+                env,
+                profile.bootCompleteTimeoutMs,
+                () => Boolean(earlyExitRaw) || this.startCancelled,
+                (elapsedSec) => {
+                  this.setupMessage = `Android-systeem en Play Services opstarten (${elapsedSec}s)…`;
+                  this.emitStatus();
+                }
+              );
+
+              if (bootRes.booted) {
+                serial = bootedSerial;
+                this.preferredProfileName = profile.name;
+              } else {
+                if (bootRes.lastError) lastAdbError = bootRes.lastError;
+                if (!earlyExitRaw && !this.startCancelled) {
+                  timeoutStage = 'boot_completed';
+                }
+              }
             }
+          } finally {
+            clearTimeout(throttleTimer);
           }
 
           if (serial) {
             break;
           }
 
-          if (this.emulatorProc) {
-            try {
-              this.emulatorProc.kill();
-            } catch {
-              // ignore
-            }
+          try {
+            fs.mkdirSync(paths.rootDir, { recursive: true });
+            const logContent = [
+              `Timestamp: ${new Date().toISOString()}`,
+              `Profile: ${profile.name} (${profile.label})`,
+              `Args: ${profile.args.join(' ')}`,
+              `Stage/Exit: ${timeoutStage ?? (earlyExitRaw ? 'early_exit' : 'cancelled')}`,
+              `ADB state: ${lastAdbState || 'unknown'}`,
+              `ADB error: ${lastAdbError || 'none'}`,
+              '--- Emulator output ---',
+              outputBuffer || earlyExitRaw || '(no output)',
+            ].join('\n');
+            fs.writeFileSync(logFilePath, logContent, 'utf8');
+          } catch {
+            // best-effort boot log write
+          }
+
+          await killProcessTree(child, paths.adbPath, bootedSerial ?? seenOfflineSerial, env, 2000);
+          if (this.emulatorProc === child) {
             this.emulatorProc = null;
           }
-          cleanStaleAvdLocks(paths.avdDir, paths.avdName);
+          const afterLockRes = cleanStaleAvdLocks(paths.avdDir, paths.avdName);
+          if (afterLockRes.locked) {
+            await killOrphanedAvdQemuProcesses(paths.avdName);
+            await sleep(500);
+            cleanStaleAvdLocks(paths.avdDir, paths.avdName);
+          }
 
-          lastExitRaw = earlyExitRaw || outputBuffer;
-          const isFatalNonGpu =
-            isVirtualizationBootError(lastExitRaw, accelCheck) ||
-            /disk space|not enough space|no space left|not enough memory|out of memory|ERROR_NOT_ENOUGH_MEMORY|0x8007000e/i.test(
-              lastExitRaw
-            );
-          if (isFatalNonGpu || pIdx === profiles.length - 1 || Date.now() >= deadline) {
+          if (this.startCancelled) {
+            throw new StartCancelledError();
+          }
+
+          attemptedProfiles.push(profile.name);
+          lastOutput = outputBuffer || earlyExitRaw || lastOutput;
+          if (timeoutStage) {
+            lastTimeoutStage = timeoutStage;
+          }
+
+          if (earlyExitRaw) {
+            lastExitRaw = earlyExitRaw;
+            const isFatalNonGpu =
+              isVirtualizationBootError(lastExitRaw, accelCheck) ||
+              /disk space|not enough space|no space left|not enough memory|out of memory|ERROR_NOT_ENOUGH_MEMORY|0x8007000e/i.test(
+                lastExitRaw
+              );
+            if (isFatalNonGpu) {
+              throw new Error(formatEmulatorBootError(lastExitRaw, accelCheck));
+            }
+          }
+
+          if (pIdx < profiles.length - 1) {
+            this.setupMessage = `Profiel ${profile.label} mislukt — opnieuw proberen met ${profiles[pIdx + 1].label}…`;
+            this.emitStatus();
+            continue;
+          }
+
+          if (earlyExitRaw && !timeoutStage) {
             throw new Error(formatEmulatorBootError(lastExitRaw, accelCheck));
           }
+
+          throw new Error(
+            formatEmulatorTimeoutError({
+              stage: lastTimeoutStage ?? 'adb_attach',
+              attemptedProfiles,
+              lastOutput,
+              adbState: lastAdbState,
+              adbError: lastAdbError,
+              logFilePath,
+            })
+          );
         }
 
         if (!serial) {
@@ -568,21 +1054,32 @@ export class SharedAndroidManager {
 
         this.state = 'running';
         this.booted = true;
+        this.setupMessage = undefined;
         this.emitStatus();
         return this.getStatus();
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (this.emulatorProc) {
-          try {
-            this.emulatorProc.kill();
-          } catch {
-            // ignore
-          }
-          this.emulatorProc = null;
-        }
+        await killProcessTree(
+          this.emulatorProc,
+          this.resolveAdbBinary(),
+          this.deviceSerial,
+          undefined,
+          2000
+        );
+        this.emulatorProc = null;
         this.driver = null;
         this.deviceSerial = null;
         this.booted = false;
+        this.setupMessage = undefined;
+
+        if (err instanceof StartCancelledError) {
+          const currentPaths = this.provisioner.inspectInstallation();
+          this.state = currentPaths.installed ? 'stopped' : 'not_installed';
+          this.lastError = undefined;
+          this.emitStatus();
+          return this.getStatus();
+        }
+
+        const msg = err instanceof Error ? err.message : String(err);
         this.state = 'error';
         this.lastError = msg;
         this.emitStatus();
@@ -628,26 +1125,15 @@ export class SharedAndroidManager {
   }
 
   async stopPhone(): Promise<AndroidPhoneStatus> {
+    this.startCancelled = true;
     const adbPath = this.resolveAdbBinary();
     const paths = this.provisioner.inspectInstallation();
     const env = this.provisioner.buildSdkEnv(paths.javaHome);
 
-    if (adbPath && this.deviceSerial && this.emulatorProc) {
-      await execFileOutput(adbPath, ['-s', this.deviceSerial, 'emu', 'kill'], 6000, env).catch(
-        () => undefined
-      );
-      const waitUntil = Date.now() + 8000;
-      while (this.emulatorProc && Date.now() < waitUntil) {
-        await sleep(200);
-      }
-    }
-
-    if (this.emulatorProc) {
-      try {
-        this.emulatorProc.kill();
-      } catch {
-        // ignore
-      }
+    const proc = this.emulatorProc;
+    const serial = this.deviceSerial;
+    await killProcessTree(proc, adbPath, serial, env, 8000);
+    if (this.emulatorProc === proc) {
       this.emulatorProc = null;
     }
 
@@ -655,6 +1141,8 @@ export class SharedAndroidManager {
     this.deviceSerial = null;
     this.booted = false;
     this.externalDeviceConnected = false;
+    this.setupMessage = undefined;
+    this.lastError = undefined;
     this.state = paths.installed ? 'stopped' : 'not_installed';
     this.releaseAllLeasesOnStop();
     this.emitStatus();
@@ -893,6 +1381,7 @@ export class SharedAndroidManager {
   }
 
   destroy(): void {
+    this.startCancelled = true;
     this.releaseAllLeasesOnStop();
     if (this.emulatorProc) {
       const adbPath = this.resolveAdbBinary();
@@ -901,6 +1390,14 @@ export class SharedAndroidManager {
           adbPath,
           ['-s', this.deviceSerial, 'emu', 'kill'],
           { windowsHide: true, timeout: 3000 },
+          () => undefined
+        );
+      }
+      if (process.platform === 'win32' && this.emulatorProc.pid) {
+        execFile(
+          'taskkill',
+          ['/PID', String(this.emulatorProc.pid), '/T', '/F'],
+          { windowsHide: true, timeout: 4000 },
           () => undefined
         );
       }
