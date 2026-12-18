@@ -103,6 +103,89 @@ export function parseAccelCheckOutput(raw: string): AccelCheckResult {
   return { recognized, usable, detail };
 }
 
+export interface EmulatorLogCapture {
+  append(chunk: string): void;
+  getText(): string;
+}
+
+const QUERY_CONFIGS_SPAM_RE = /^INFO\s*\|\s*queryConfigs:\s*Host EGL config\b/i;
+
+export function createEmulatorLogCapture(
+  headLimit = 6_000,
+  tailLimit = 48_000
+): EmulatorLogCapture {
+  let head = '';
+  let tail = '';
+  let overflowed = false;
+  let remainder = '';
+  let suppressedQueryConfigLines = 0;
+
+  const isSpamLine = (line: string): boolean => QUERY_CONFIGS_SPAM_RE.test(line);
+
+  const pushLine = (rawLine: string): void => {
+    const line = rawLine.replace(/\r$/, '');
+    if (isSpamLine(line.trim())) {
+      suppressedQueryConfigLines += 1;
+      return;
+    }
+
+    const lineWithNl = `${line}\n`;
+    if (!overflowed && head.length + lineWithNl.length <= headLimit) {
+      head += lineWithNl;
+      return;
+    }
+
+    overflowed = true;
+    tail += lineWithNl;
+    if (tail.length > tailLimit) {
+      const sliced = tail.slice(-tailLimit);
+      const firstNl = sliced.indexOf('\n');
+      tail =
+        firstNl >= 0 && firstNl + 1 < sliced.length
+          ? sliced.slice(firstNl + 1)
+          : sliced;
+    }
+  };
+
+  return {
+    append(chunk: string): void {
+      if (!chunk) return;
+      const parts = (remainder + chunk).split('\n');
+      remainder = parts.pop() ?? '';
+      for (const part of parts) {
+        pushLine(part);
+      }
+    },
+    getText(): string {
+      let text = head;
+      if (overflowed) {
+        if (text.length > 0 && !text.endsWith('\n')) {
+          text += '\n';
+        }
+        text += '[... middle log truncated ...]\n';
+        if (tail.length > 0) {
+          text += tail;
+        }
+      }
+
+      const trailing = remainder.replace(/\r$/, '');
+      const trailingIsSpam = Boolean(trailing && isSpamLine(trailing.trim()));
+      if (trailing && !trailingIsSpam) {
+        text += trailing;
+      } else {
+        text = text.replace(/\n$/, '');
+      }
+
+      const omittedCount = suppressedQueryConfigLines + (trailingIsSpam ? 1 : 0);
+      if (omittedCount > 0) {
+        const note = `[... ${omittedCount} queryConfigs lines omitted ...]`;
+        text = text ? `${text}\n${note}` : note;
+      }
+      return text;
+    },
+  };
+}
+
 export function extractEmulatorErrorDetail(raw: string): string {
   const rawLines = raw
     .split(/\r?\n/)
@@ -115,6 +198,15 @@ export function extractEmulatorErrorDetail(raw: string): string {
       !/^INFO\s*\|.*(WHPX on Windows|Windows Hypervisor Platform accelerator is operational|Storing crashdata|Android emulator version|Found AVD|Duplicate loglines|Checking for updates|Boot completed)/i.test(
         l
       ) &&
+      !QUERY_CONFIGS_SPAM_RE.test(l) &&
+      !/^netsim\s+I\b/i.test(l) &&
+      !/^(?:Args|WifiConfig)\s*\{$/.test(l) &&
+      !/^[\}\]),]+$/.test(l) &&
+      !/^(?:fd_startup_str|connector_instance|instance|logtostderr|dev|no_cli_ui|no_web_ui|http_proxy|no_shutdown|idle_shutdown_timeout|startup_timeout|pcap|disable_address_reuse|verbose|version|grpc_port|http_port|hci_port|tcp_port|ws_port|host_dns|forward_host_mdns|test_beacons|no_test_beacons|slirp_native|no_slirp_native|wifi|wifi_ssid|wifi_password|wifi_channel|wifi_beacon_interval|wifi_mode)\s*:/i.test(
+        l
+      ) &&
+      !/^"[^"]+",?$/.test(l) &&
+      !/^\[\.\.\.\s*(?:middle log truncated|\d+\s+queryConfigs)/i.test(l) &&
       !/^#+$/.test(l) &&
       !/^##(?:\s|$)/i.test(l) &&
       !/(?:-no-metrics|help-metrics-collection|metrics-to-file|anonymized usage data|metrics collection)/i.test(
@@ -123,7 +215,7 @@ export function extractEmulatorErrorDetail(raw: string): string {
   );
   const pool = nonBenign.length > 0 ? nonBenign : rawLines;
   const criticalLines = pool.filter((l) =>
-    /\b(ERROR|FATAL|PANIC|CRITICAL|FAIL(?:ED)?|ABORT|cannot|could not|unable to|missing|not found|not installed|requires hardware acceleration|no accelerator|invalid|denied|out of memory|not enough|broken avd)\b/i.test(
+    /\b(ERROR|FATAL|PANIC|CRITICAL|FAIL(?:ED)?|ABORT|cannot|could not|unable to|missing|not found|not installed|requires hardware acceleration|no accelerator|invalid|denied|out of memory|not enough|broken avd)\b|(?:Kernel panic|Bad FPU state|Call Trace|Unable to mount|fs_mgr|e2fsck|ext4.*error|init:\s+.*(?:failed|fatal|critical|crash|reboot)|adbd.*(?:error|fail|exit|crash)|segfault|general protection fault|traps:)/i.test(
       l
     )
   );
@@ -210,11 +302,17 @@ export function formatEmulatorTimeoutError(ctx: EmulatorBootTimeoutContext): str
   return parts.length > 0 ? `${headline} (${parts.join(' · ')})` : headline;
 }
 
+export interface BuildEmulatorLaunchProfilesOptions {
+  hasBootedOnce?: boolean;
+}
+
 export function buildEmulatorLaunchProfiles(
   avdName: string,
   showWindow: boolean,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  options: BuildEmulatorLaunchProfilesOptions = {}
 ): EmulatorLaunchProfile[] {
+  const neverBooted = options.hasBootedOnce === false;
   const base = [
     '-avd',
     avdName,
@@ -222,6 +320,7 @@ export function buildEmulatorLaunchProfiles(
     '-no-audio',
     '-no-metrics',
     '-netfast',
+    '-show-kernel',
     ...(showWindow ? [] : ['-no-window']),
   ];
 
@@ -229,27 +328,58 @@ export function buildEmulatorLaunchProfiles(
     return [
       {
         name: 'gpu-software',
-        label: 'software-rendering',
-        args: [...base, '-gpu', 'software'],
+        label: neverBooted ? 'software-rendering (koud)' : 'software-rendering',
+        args: [
+          ...base,
+          '-gpu',
+          'software',
+          '-feature',
+          '-WiFiPacketStream',
+          ...(neverBooted ? ['-no-snapshot-load'] : []),
+        ],
         adbAttachTimeoutMs: 45_000,
-        adbOnlineTimeoutMs: 75_000,
+        adbOnlineTimeoutMs: neverBooted ? 105_000 : 85_000,
         bootCompleteTimeoutMs: 180_000,
       },
       {
         name: 'gpu-swiftshader-cold',
-        label: 'swiftshader (koud, zonder Vulkan)',
-        args: [...base, '-gpu', 'swiftshader', '-no-snapshot-load', '-feature', '-Vulkan'],
+        label: neverBooted
+          ? 'swiftshader (koud, reset /data, 2 cores)'
+          : 'swiftshader (koud, zonder Vulkan, 2 cores)',
+        args: [
+          ...base,
+          '-gpu',
+          'swiftshader',
+          '-no-snapshot-load',
+          ...(neverBooted ? ['-wipe-data'] : []),
+          '-cores',
+          '2',
+          '-feature',
+          '-WiFiPacketStream,-Vulkan',
+        ],
         adbAttachTimeoutMs: 50_000,
-        adbOnlineTimeoutMs: 80_000,
-        bootCompleteTimeoutMs: 180_000,
+        adbOnlineTimeoutMs: 120_000,
+        bootCompleteTimeoutMs: 210_000,
       },
       {
         name: 'gpu-auto-cold',
-        label: 'auto (koud)',
-        args: [...base, '-gpu', 'auto', '-no-snapshot-load'],
-        adbAttachTimeoutMs: 45_000,
-        adbOnlineTimeoutMs: 75_000,
-        bootCompleteTimeoutMs: 150_000,
+        label: neverBooted
+          ? 'auto (koud, reset /data, 2 cores)'
+          : 'auto (koud, 2 cores)',
+        args: [
+          ...base,
+          '-gpu',
+          'auto',
+          '-no-snapshot-load',
+          ...(neverBooted ? ['-wipe-data'] : []),
+          '-cores',
+          '2',
+          '-feature',
+          '-WiFiPacketStream',
+        ],
+        adbAttachTimeoutMs: 50_000,
+        adbOnlineTimeoutMs: 120_000,
+        bootCompleteTimeoutMs: 180_000,
       },
     ];
   }
@@ -257,29 +387,95 @@ export function buildEmulatorLaunchProfiles(
   return [
     {
       name: 'gpu-auto',
-      label: 'auto',
-      args: [...base, '-gpu', 'auto'],
+      label: neverBooted ? 'auto (koud)' : 'auto',
+      args: [
+        ...base,
+        '-gpu',
+        'auto',
+        '-feature',
+        '-WiFiPacketStream',
+        ...(neverBooted ? ['-no-snapshot-load'] : []),
+      ],
       adbAttachTimeoutMs: 45_000,
-      adbOnlineTimeoutMs: 75_000,
+      adbOnlineTimeoutMs: neverBooted ? 105_000 : 85_000,
       bootCompleteTimeoutMs: 150_000,
     },
     {
       name: 'gpu-software-cold',
-      label: 'software (koud)',
-      args: [...base, '-gpu', 'software', '-no-snapshot-load'],
+      label: neverBooted
+        ? 'software (koud, reset /data, 2 cores)'
+        : 'software (koud, 2 cores)',
+      args: [
+        ...base,
+        '-gpu',
+        'software',
+        '-no-snapshot-load',
+        ...(neverBooted ? ['-wipe-data'] : []),
+        '-cores',
+        '2',
+        '-feature',
+        '-WiFiPacketStream',
+      ],
       adbAttachTimeoutMs: 50_000,
-      adbOnlineTimeoutMs: 80_000,
-      bootCompleteTimeoutMs: 180_000,
+      adbOnlineTimeoutMs: 120_000,
+      bootCompleteTimeoutMs: 210_000,
     },
     {
       name: 'gpu-swiftshader-cold',
-      label: 'swiftshader (koud, zonder Vulkan)',
-      args: [...base, '-gpu', 'swiftshader', '-no-snapshot-load', '-feature', '-Vulkan'],
+      label: neverBooted
+        ? 'swiftshader (koud, reset /data, 2 cores)'
+        : 'swiftshader (koud, zonder Vulkan, 2 cores)',
+      args: [
+        ...base,
+        '-gpu',
+        'swiftshader',
+        '-no-snapshot-load',
+        ...(neverBooted ? ['-wipe-data'] : []),
+        '-cores',
+        '2',
+        '-feature',
+        '-WiFiPacketStream,-Vulkan',
+      ],
       adbAttachTimeoutMs: 50_000,
-      adbOnlineTimeoutMs: 80_000,
-      bootCompleteTimeoutMs: 180_000,
+      adbOnlineTimeoutMs: 120_000,
+      bootCompleteTimeoutMs: 210_000,
     },
   ];
+}
+
+const BOOTED_ONCE_MARKER = '.kora-booted-once';
+
+export function getAvdBootedOnceMarkerPath(avdDir: string, avdName: string): string {
+  return path.join(avdDir, `${avdName}.avd`, BOOTED_ONCE_MARKER);
+}
+
+export function hasAvdBootedOnce(avdDir: string, avdName: string): boolean {
+  return fs.existsSync(getAvdBootedOnceMarkerPath(avdDir, avdName));
+}
+
+function markAvdBootedOnce(avdDir: string, avdName: string): void {
+  try {
+    const avdFolder = path.join(avdDir, `${avdName}.avd`);
+    if (!fs.existsSync(avdFolder)) return;
+    fs.writeFileSync(
+      getAvdBootedOnceMarkerPath(avdDir, avdName),
+      `${new Date().toISOString()}\n`,
+      'utf8'
+    );
+  } catch {
+    // best-effort marker write
+  }
+}
+
+function cleanCorruptAvdSnapshots(avdDir: string, avdName: string): void {
+  try {
+    const snapshotsDir = path.join(avdDir, `${avdName}.avd`, 'snapshots');
+    if (fs.existsSync(snapshotsDir)) {
+      fs.rmSync(snapshotsDir, { recursive: true, force: true });
+    }
+  } catch {
+    // best-effort snapshot cleanup
+  }
 }
 
 function cleanStaleAvdLocks(
@@ -656,9 +852,11 @@ export class SharedAndroidManager {
       this.setupMessage = 'ADB-server voorbereiden…';
       this.emitStatus();
 
+      let activeEnv: NodeJS.ProcessEnv | undefined;
       try {
         const paths = this.provisioner.inspectInstallation();
         const env = this.provisioner.buildSdkEnv(paths.javaHome);
+        activeEnv = env;
         const adbPath = this.resolveAdbBinary();
         let lastAdbError: string | undefined;
 
@@ -756,6 +954,9 @@ export class SharedAndroidManager {
               this.deviceSerial = candidateOnline.serial;
               this.externalDeviceConnected = !this.emulatorProc;
               await this.configureBootedDevice(drv);
+              if (candidateOnline.serial.startsWith('emulator-')) {
+                markAvdBootedOnce(paths.avdDir, paths.avdName);
+              }
               this.state = 'running';
               this.booted = true;
               this.setupMessage = undefined;
@@ -794,7 +995,13 @@ export class SharedAndroidManager {
           throw new Error(formatEmulatorBootError(accelOut.combined, accelCheck));
         }
 
-        let profiles = buildEmulatorLaunchProfiles(paths.avdName, this.showWindow);
+        const hasBootedOnce = hasAvdBootedOnce(paths.avdDir, paths.avdName);
+        let profiles = buildEmulatorLaunchProfiles(
+          paths.avdName,
+          this.showWindow,
+          process.platform,
+          { hasBootedOnce }
+        );
         if (this.preferredProfileName) {
           const idx = profiles.findIndex((p) => p.name === this.preferredProfileName);
           if (idx > 0) {
@@ -809,6 +1016,7 @@ export class SharedAndroidManager {
         let lastAdbState = '';
         let lastTimeoutStage: EmulatorTimeoutStage | null = null;
         const attemptedProfiles: string[] = [];
+        const attemptLogs: string[] = [];
         const logFilePath = path.join(paths.rootDir, 'last-emulator-boot.log');
 
         for (let pIdx = 0; pIdx < profiles.length; pIdx++) {
@@ -824,6 +1032,10 @@ export class SharedAndroidManager {
             cleanStaleAvdLocks(paths.avdDir, paths.avdName);
           }
 
+          if (!hasBootedOnce && profile.args.includes('-wipe-data')) {
+            cleanCorruptAvdSnapshots(paths.avdDir, paths.avdName);
+          }
+
           this.setupMessage = `Virtuele telefoon starten (${pIdx + 1}/${profiles.length}: ${profile.label})…`;
           this.emitStatus();
 
@@ -832,7 +1044,7 @@ export class SharedAndroidManager {
           const beforeSerials = new Set(beforeRes.devices.map((d) => d.serial));
 
           let earlyExitRaw: string | null = null;
-          let outputBuffer = '';
+          const logCapture = createEmulatorLogCapture();
 
           const child = spawn(paths.emulatorPath, profile.args, {
             env,
@@ -860,10 +1072,10 @@ export class SharedAndroidManager {
             }
           });
           child.stdout.on('data', (d: Buffer) => {
-            outputBuffer = (outputBuffer + d.toString('utf8')).slice(-16_000);
+            logCapture.append(d.toString('utf8'));
           });
           child.stderr.on('data', (d: Buffer) => {
-            outputBuffer = (outputBuffer + d.toString('utf8')).slice(-16_000);
+            logCapture.append(d.toString('utf8'));
           });
           child.on('exit', (code) => {
             clearTimeout(throttleTimer);
@@ -873,7 +1085,7 @@ export class SharedAndroidManager {
               this.emulatorProc = null;
             }
             if (this.state === 'starting' && isCurrent) {
-              earlyExitRaw = outputBuffer || `exit code ${code ?? -1}`;
+              earlyExitRaw = logCapture.getText() || `exit code ${code ?? -1}`;
             } else if (wasRunning && isCurrent) {
               this.driver = null;
               this.deviceSerial = null;
@@ -891,6 +1103,9 @@ export class SharedAndroidManager {
           try {
             const attachDeadline = Date.now() + profile.adbAttachTimeoutMs;
             let onlineDeadline: number | null = null;
+            let offlineSince: number | null = null;
+            let offlineReconnectCount = 0;
+            let lastOfflineReportBucket = 0;
 
             while (!earlyExitRaw && !this.startCancelled) {
               const devRes = await this.listAdbDevices(paths.adbPath, env);
@@ -919,6 +1134,28 @@ export class SharedAndroidManager {
                 }
                 if (onlineDeadline === null) {
                   onlineDeadline = Date.now() + profile.adbOnlineTimeoutMs;
+                }
+                if (offlineSince === null) {
+                  offlineSince = Date.now();
+                }
+                const offlineSec = Math.floor((Date.now() - offlineSince) / 1000);
+                const offlineBucket = Math.floor(offlineSec / 15) * 15;
+                if (offlineBucket >= 15 && offlineBucket > lastOfflineReportBucket) {
+                  lastOfflineReportBucket = offlineBucket;
+                  this.setupMessage = `Emulator gestart (${seenOfflineSerial}), Android-kernel laadt (${offlineSec}s)…`;
+                  this.emitStatus();
+                }
+                if (
+                  (offlineSec >= 25 && offlineReconnectCount === 0) ||
+                  (offlineSec >= 60 && offlineReconnectCount === 1)
+                ) {
+                  offlineReconnectCount += 1;
+                  await execFileCombinedOutput(
+                    paths.adbPath,
+                    ['reconnect', 'offline'],
+                    5000,
+                    env
+                  ).catch(() => undefined);
                 }
                 if (Date.now() >= onlineDeadline) {
                   timeoutStage = 'adb_offline';
@@ -967,19 +1204,26 @@ export class SharedAndroidManager {
             break;
           }
 
+          const capturedOutput = logCapture.getText();
+          const attemptLog = [
+            `Timestamp: ${new Date().toISOString()}`,
+            `Profile: ${profile.name} (${profile.label})`,
+            `Args: ${profile.args.join(' ')}`,
+            `Stage/Exit: ${timeoutStage ?? (earlyExitRaw ? 'early_exit' : 'cancelled')}`,
+            `ADB state: ${lastAdbState || 'unknown'}`,
+            `ADB error: ${lastAdbError || 'none'}`,
+            '--- Emulator output ---',
+            capturedOutput || earlyExitRaw || '(no output)',
+          ].join('\n');
+          attemptLogs.push(attemptLog);
+
           try {
             fs.mkdirSync(paths.rootDir, { recursive: true });
-            const logContent = [
-              `Timestamp: ${new Date().toISOString()}`,
-              `Profile: ${profile.name} (${profile.label})`,
-              `Args: ${profile.args.join(' ')}`,
-              `Stage/Exit: ${timeoutStage ?? (earlyExitRaw ? 'early_exit' : 'cancelled')}`,
-              `ADB state: ${lastAdbState || 'unknown'}`,
-              `ADB error: ${lastAdbError || 'none'}`,
-              '--- Emulator output ---',
-              outputBuffer || earlyExitRaw || '(no output)',
-            ].join('\n');
-            fs.writeFileSync(logFilePath, logContent, 'utf8');
+            fs.writeFileSync(
+              logFilePath,
+              attemptLogs.join('\n\n========================================\n\n'),
+              'utf8'
+            );
           } catch {
             // best-effort boot log write
           }
@@ -1000,7 +1244,7 @@ export class SharedAndroidManager {
           }
 
           attemptedProfiles.push(profile.name);
-          lastOutput = outputBuffer || earlyExitRaw || lastOutput;
+          lastOutput = capturedOutput || earlyExitRaw || lastOutput;
           if (timeoutStage) {
             lastTimeoutStage = timeoutStage;
           }
@@ -1018,6 +1262,30 @@ export class SharedAndroidManager {
           }
 
           if (pIdx < profiles.length - 1) {
+            if (timeoutStage === 'adb_offline' || timeoutStage === 'adb_attach') {
+              const killSrv = await execFileCombinedOutput(
+                paths.adbPath,
+                ['kill-server'],
+                6000,
+                env
+              );
+              if (killSrv.code !== 0 && killSrv.combined.trim()) {
+                lastAdbError = killSrv.combined.trim();
+              }
+              await sleep(600);
+              if (this.startCancelled) {
+                throw new StartCancelledError();
+              }
+              const restartSrv = await execFileCombinedOutput(
+                paths.adbPath,
+                ['start-server'],
+                15_000,
+                env
+              );
+              if (restartSrv.code !== 0 && restartSrv.combined.trim()) {
+                lastAdbError = restartSrv.combined.trim();
+              }
+            }
             this.setupMessage = `Profiel ${profile.label} mislukt — opnieuw proberen met ${profiles[pIdx + 1].label}…`;
             this.emitStatus();
             continue;
@@ -1051,6 +1319,7 @@ export class SharedAndroidManager {
         this.driver = drv;
         this.deviceSerial = serial;
         await this.configureBootedDevice(drv);
+        markAvdBootedOnce(paths.avdDir, paths.avdName);
 
         this.state = 'running';
         this.booted = true;
@@ -1062,7 +1331,7 @@ export class SharedAndroidManager {
           this.emulatorProc,
           this.resolveAdbBinary(),
           this.deviceSerial,
-          undefined,
+          activeEnv,
           2000
         );
         this.emulatorProc = null;

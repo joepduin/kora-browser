@@ -5,9 +5,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { AndroidDriver } from '../src/main/android/AndroidDriver';
 import {
   buildEmulatorLaunchProfiles,
+  createEmulatorLogCapture,
   extractEmulatorErrorDetail,
   formatEmulatorBootError,
   formatEmulatorTimeoutError,
+  getAvdBootedOnceMarkerPath,
+  hasAvdBootedOnce,
   isVirtualizationBootError,
   parseAccelCheckOutput,
   SharedAndroidManager,
@@ -205,18 +208,34 @@ describe('SharedAndroidManager', () => {
     ]);
     expect(winHeadless[0].args).toContain('-no-window');
     expect(winHeadless[0].args).toContain('-no-metrics');
+    expect(winHeadless[0].args).toContain('-show-kernel');
     expect(winHeadless[0].args).toContain('-gpu');
     expect(winHeadless[0].args).toContain('software');
+    expect(winHeadless[0].args).toContain('-feature');
+    expect(winHeadless[0].args).toContain('-WiFiPacketStream');
     expect(winHeadless[0].adbAttachTimeoutMs).toBeLessThanOrEqual(55_000);
     expect(winHeadless[0].bootCompleteTimeoutMs).toBeGreaterThanOrEqual(150_000);
+
     expect(winHeadless[1].args).toContain('swiftshader');
     expect(winHeadless[1].args).toContain('-no-snapshot-load');
-    expect(winHeadless[1].args).toContain('-feature');
-    expect(winHeadless[1].args).toContain('-Vulkan');
+    expect(winHeadless[1].args).toContain('-cores');
+    expect(winHeadless[1].args).toContain('2');
+    expect(winHeadless[1].args.filter((a) => a === '-feature')).toHaveLength(1);
+    expect(winHeadless[1].args).toContain('-WiFiPacketStream,-Vulkan');
+
     expect(winHeadless[2].args).toContain('auto');
     expect(winHeadless[2].args).toContain('-no-snapshot-load');
+    expect(winHeadless[2].args).toContain('-cores');
+    expect(winHeadless[2].args).toContain('2');
+    expect(winHeadless[2].args).toContain('-WiFiPacketStream');
 
-    const winWindowed = buildEmulatorLaunchProfiles('Kora_Phone', true, 'win32');
+    for (const p of winHeadless) {
+      expect(p.args).not.toContain('-wipe-data');
+    }
+
+    const winWindowed = buildEmulatorLaunchProfiles('Kora_Phone', true, 'win32', {
+      hasBootedOnce: true,
+    });
     expect(winWindowed.map((p) => p.name)).toEqual([
       'gpu-auto',
       'gpu-software-cold',
@@ -224,7 +243,14 @@ describe('SharedAndroidManager', () => {
     ]);
     expect(winWindowed[0].args).not.toContain('-no-window');
     expect(winWindowed[0].args).toContain('-no-metrics');
+    expect(winWindowed[0].args).toContain('-show-kernel');
+    expect(winWindowed[0].args).toContain('-WiFiPacketStream');
     expect(winWindowed[0].args).toContain('auto');
+    expect(winWindowed[2].args.filter((a) => a === '-feature')).toHaveLength(1);
+    expect(winWindowed[2].args).toContain('-WiFiPacketStream,-Vulkan');
+    for (const p of winWindowed) {
+      expect(p.args).not.toContain('-wipe-data');
+    }
 
     const linuxHeadless = buildEmulatorLaunchProfiles('Kora_Phone', false, 'linux');
     expect(linuxHeadless.map((p) => p.name)).toEqual([
@@ -233,7 +259,52 @@ describe('SharedAndroidManager', () => {
       'gpu-swiftshader-cold',
     ]);
     expect(linuxHeadless[0].args).toContain('-no-window');
+    expect(linuxHeadless[0].args).toContain('-show-kernel');
     expect(linuxHeadless[0].args).toContain('auto');
+    for (const p of linuxHeadless) {
+      expect(p.args).not.toContain('-wipe-data');
+    }
+  });
+
+  it('adds -wipe-data and longer offline timeouts only on fallback profiles when AVD has never booted', () => {
+    const neverBootedWin = buildEmulatorLaunchProfiles('Kora_Phone', false, 'win32', {
+      hasBootedOnce: false,
+    });
+    expect(neverBootedWin[0].args).toContain('-no-snapshot-load');
+    expect(neverBootedWin[0].args).not.toContain('-wipe-data');
+
+    for (const fallback of [neverBootedWin[1], neverBootedWin[2]]) {
+      expect(fallback.args).toContain('-wipe-data');
+      expect(fallback.args).toContain('-cores');
+      expect(fallback.args).toContain('2');
+      expect(fallback.adbOnlineTimeoutMs).toBeGreaterThanOrEqual(120_000);
+    }
+
+    const avdDir = makeTempDir();
+    fs.mkdirSync(path.join(avdDir, 'Kora_Phone.avd'), { recursive: true });
+    expect(hasAvdBootedOnce(avdDir, 'Kora_Phone')).toBe(false);
+    const markerPath = getAvdBootedOnceMarkerPath(avdDir, 'Kora_Phone');
+    fs.writeFileSync(markerPath, '2026-12-18T00:00:00.000Z\n', 'utf8');
+    expect(hasAvdBootedOnce(avdDir, 'Kora_Phone')).toBe(true);
+  });
+
+  it('filters queryConfigs EGL spam across chunks while preserving head and tail kernel logs', () => {
+    const capture = createEmulatorLogCapture(80, 90);
+    capture.append('WHPX on Windows 10.0.26300 detected.\n');
+    capture.append('INFO | queryConfigs: Host EGL ');
+    capture.append('config 0000022ACEADE884 was not added\n');
+    capture.append('INFO | queryConfigs: Host EGL config 0000022ACEADD384 was not added\n');
+    capture.append('[ 0.123456] Linux version 6.1.23-android14\n');
+    capture.append('mid-line-1-padding-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n');
+    capture.append('mid-line-2-padding-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n');
+    capture.append('[ 9.999999] init: critical service adbd crashed\n');
+
+    const text = capture.getText();
+    expect(text).toContain('WHPX on Windows 10.0.26300 detected.');
+    expect(text).toContain('[... middle log truncated ...]');
+    expect(text).toContain('[ 9.999999] init: critical service adbd crashed');
+    expect(text).toContain('[... 2 queryConfigs lines omitted ...]');
+    expect(text).not.toContain('Host EGL config');
   });
 
   it('formats actionable Dutch timeout diagnostics for each boot timeout stage', () => {
@@ -268,13 +339,14 @@ describe('SharedAndroidManager', () => {
     expect(bootMsg).toContain('Android rondde het opstarten niet op tijd af');
   });
 
-  it('strips metrics collection warning banners while preserving real emulator log lines', () => {
+  it('strips metrics banners, queryConfigs, and netsim config noise while surfacing kernel errors', () => {
     const rawLogs = [
       'INFO | Android emulator version 37.3.10.0',
       '##############################################################################',
       '## Please use the \'-no-metrics\' flag to turn off anonymized usage data    ##',
       '## Please see \'-help-metrics-collection\' or \'-metrics-to-file\' for details. ##',
       '##############################################################################',
+      'INFO | queryConfigs: Host EGL config 0000022ACEADE884 was not added',
       'ERROR | Failed to initialize Vulkan swapchain',
     ].join('\n');
 
@@ -282,6 +354,31 @@ describe('SharedAndroidManager', () => {
     expect(detail).toContain('ERROR | Failed to initialize Vulkan swapchain');
     expect(detail).not.toContain('no-metrics');
     expect(detail).not.toContain('######');
+    expect(detail).not.toContain('queryConfigs');
+
+    const kernelLogs = [
+      'INFO | queryConfigs: Host EGL config 0000022ACEADB534 was not added',
+      'netsim I 12-18 09:00:37.936 netsimd.rs:537 - Args {',
+      '    fd_startup_str: None,',
+      '    host_dns: Some(',
+      '        "9.9.9.9",',
+      '    ),',
+      '    wifi: WifiConfig {',
+      '        wifi_mode: None,',
+      '    },',
+      '}',
+      '[ 1.234567] Bad FPU state detected at restore_fpregs_from_fpstate+0x5d/0xc0',
+      '[ 2.345678] fs_mgr: Failed to mount /data',
+      '[ 3.456789] Kernel panic - not syncing: Attempted to kill init!',
+    ].join('\n');
+
+    const kernelDetail = extractEmulatorErrorDetail(kernelLogs);
+    expect(kernelDetail).toContain('Bad FPU state');
+    expect(kernelDetail).toContain('fs_mgr');
+    expect(kernelDetail).toContain('Kernel panic');
+    expect(kernelDetail).not.toContain('wifi_mode');
+    expect(kernelDetail).not.toContain('netsimd.rs');
   });
 });
+
 
