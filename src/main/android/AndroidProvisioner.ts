@@ -249,6 +249,81 @@ async function detectSystemJavaHome(): Promise<string | null> {
   return null;
 }
 
+function normalizeWinDirForCompare(dir: string): string {
+  const unquoted = dir.trim().replace(/^"+|"+$/g, '').trim();
+  if (!unquoted) return '';
+  const slashed = unquoted.replace(/\//g, '\\');
+  // Preserve drive root like "c:\" while stripping trailing backslashes from folder paths.
+  const stripped = /^[A-Za-z]:\\+$/.test(slashed)
+    ? `${slashed.slice(0, 2)}\\`
+    : slashed.replace(/\\+$/, '');
+  return stripped.toLowerCase();
+}
+
+export function stripPathKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const copy: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === 'path') continue;
+    copy[key] = value;
+  }
+  return copy;
+}
+
+export function getInheritedPathValue(env: NodeJS.ProcessEnv, pathSep = path.delimiter): string {
+  const chunks: string[] = [];
+  if (typeof env.PATH === 'string' && env.PATH.length > 0) {
+    chunks.push(env.PATH);
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (key !== 'PATH' && key.toLowerCase() === 'path' && typeof value === 'string' && value.length > 0) {
+      chunks.push(value);
+    }
+  }
+  return chunks.join(pathSep);
+}
+
+export function buildCleanPathValue(
+  extraEntries: string[],
+  rawPath: string | undefined,
+  opts?: {
+    platform?: NodeJS.Platform;
+    excludeDirs?: string[];
+    pathSep?: string;
+  }
+): string {
+  const platform = opts?.platform ?? process.platform;
+  const pathSep = opts?.pathSep ?? (platform === 'win32' ? ';' : ':');
+  const excludedWin = new Set(
+    platform === 'win32'
+      ? (opts?.excludeDirs ?? []).map(normalizeWinDirForCompare).filter(Boolean)
+      : []
+  );
+  const excludedPosix = new Set(
+    platform !== 'win32'
+      ? (opts?.excludeDirs ?? []).map((d) => d.trim().replace(/\/+$/, '') || '/').filter(Boolean)
+      : []
+  );
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const rawEntries = rawPath ? rawPath.split(pathSep) : [];
+  for (const rawEntry of [...extraEntries, ...rawEntries]) {
+    const trimmed = rawEntry.trim();
+    if (!trimmed) continue;
+    if (platform === 'win32') {
+      const norm = normalizeWinDirForCompare(trimmed);
+      if (!norm || excludedWin.has(norm) || seen.has(norm)) continue;
+      seen.add(norm);
+    } else {
+      const norm = trimmed.replace(/\/+$/, '') || '/';
+      if (excludedPosix.has(norm) || seen.has(norm)) continue;
+      seen.add(norm);
+    }
+    result.push(trimmed);
+  }
+  return result.join(pathSep);
+}
+
 export class AndroidProvisioner {
   readonly rootDir: string;
   readonly sdkDir: string;
@@ -325,23 +400,32 @@ export class AndroidProvisioner {
   }
 
   buildSdkEnv(javaHome?: string | null): NodeJS.ProcessEnv {
+    const platform = process.platform;
     const pathSep = path.delimiter;
-    const extraPath = [
+    const extraEntries = [
       javaHome ? path.join(javaHome, 'bin') : '',
       path.join(this.sdkDir, 'cmdline-tools', 'latest', 'bin'),
       path.join(this.sdkDir, 'platform-tools'),
       path.join(this.sdkDir, 'emulator'),
-    ]
-      .filter(Boolean)
-      .join(pathSep);
+    ].filter(Boolean);
+
+    const excludeDirs =
+      platform === 'win32' && Boolean(process.versions.electron)
+        ? [path.dirname(process.execPath)]
+        : [];
+    const inheritedPath = getInheritedPathValue(process.env, pathSep);
 
     return {
-      ...process.env,
+      ...stripPathKeys(process.env),
       ...(javaHome ? { JAVA_HOME: javaHome } : {}),
       ANDROID_HOME: this.sdkDir,
       ANDROID_SDK_ROOT: this.sdkDir,
       ANDROID_AVD_HOME: this.avdDir,
-      PATH: `${extraPath}${pathSep}${process.env.PATH ?? ''}`,
+      PATH: buildCleanPathValue(extraEntries, inheritedPath, {
+        platform,
+        excludeDirs,
+        pathSep,
+      }),
     };
   }
 
@@ -433,14 +517,19 @@ export class AndroidProvisioner {
         /[\s"&|<>^();]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a;
 
       const cmdLine = `"${[quoteArg(exePath), ...args.map(quoteArg)].join(' ')}"`;
+      const exeDir = path.dirname(exePath);
+      const spawnCwd =
+        path.isAbsolute(exePath) && fs.existsSync(exeDir) ? exeDir : undefined;
       const child = isWinBatch
         ? spawn('cmd.exe', ['/d', '/s', '/c', cmdLine], {
+            cwd: spawnCwd,
             env: opts.env,
             windowsHide: true,
             windowsVerbatimArguments: true,
             stdio: ['pipe', 'pipe', 'pipe'],
           })
         : spawn(exePath, args, {
+            cwd: spawnCwd,
             env: opts.env,
             windowsHide: true,
             stdio: ['pipe', 'pipe', 'pipe'],

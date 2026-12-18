@@ -4,6 +4,10 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AndroidDriver } from '../src/main/android/AndroidDriver';
 import {
+  AndroidProvisioner,
+  buildCleanPathValue,
+} from '../src/main/android/AndroidProvisioner';
+import {
   buildEmulatorLaunchProfiles,
   createEmulatorLogCapture,
   extractEmulatorErrorDetail,
@@ -15,6 +19,8 @@ import {
   isOutOfMemoryBootError,
   isVirtualizationBootError,
   parseAccelCheckOutput,
+  resolveEmulatorSpawnCwd,
+  sanitizeEmulatorEnv,
   SharedAndroidManager,
 } from '../src/main/android/SharedAndroidManager';
 import type { AndroidPhoneStatus } from '../src/shared/types';
@@ -432,6 +438,58 @@ describe('SharedAndroidManager', () => {
     expect(kernelDetail).toContain('Kernel panic');
     expect(kernelDetail).not.toContain('wifi_mode');
     expect(kernelDetail).not.toContain('netsimd.rs');
+  });
+
+  it('resolves emulator spawn cwd to the directory containing emulator.exe', () => {
+    expect(
+      resolveEmulatorSpawnCwd(
+        'C:\\Users\\joepd\\AppData\\Roaming\\Kora\\kora-data\\android\\sdk\\emulator\\emulator.exe'
+      )
+    ).toBe('C:\\Users\\joepd\\AppData\\Roaming\\Kora\\kora-data\\android\\sdk\\emulator');
+  });
+
+  it('deduplicates mixed-case Path/PATH and strips Electron install dir on win32', () => {
+    const koraAppDir = 'C:\\Users\\joepd\\AppData\\Local\\Programs\\Kora';
+    const sdkEmulatorDir =
+      'C:\\Users\\joepd\\AppData\\Roaming\\Kora\\kora-data\\android\\sdk\\emulator';
+    const sdkPlatformToolsDir =
+      'C:\\Users\\joepd\\AppData\\Roaming\\Kora\\kora-data\\android\\sdk\\platform-tools';
+
+    const rawEnv: NodeJS.ProcessEnv = {
+      ANDROID_HOME: 'C:\\Users\\joepd\\AppData\\Roaming\\Kora\\kora-data\\android\\sdk',
+      Path: `${koraAppDir}\\;C:\\WINDOWS\\system32;c:\\users\\joepd\\appdata\\local\\programs\\kora`,
+      PATH: `${sdkPlatformToolsDir};${sdkEmulatorDir};${koraAppDir}`,
+    };
+
+    const sanitized = sanitizeEmulatorEnv(rawEnv, {
+      platform: 'win32',
+      execPath: `${koraAppDir}\\Kora.exe`,
+      currentCwd: koraAppDir,
+      isElectron: true,
+    });
+
+    const pathKeys = Object.keys(sanitized).filter((k) => k.toLowerCase() === 'path');
+    expect(pathKeys).toEqual(['PATH']);
+    expect(sanitized.PATH).toBe(
+      `${sdkPlatformToolsDir};${sdkEmulatorDir};C:\\WINDOWS\\system32`
+    );
+
+    // Also verify buildCleanPathValue preserves order and deduplicates case-insensitively on win32
+    const cleaned = buildCleanPathValue(
+      [sdkPlatformToolsDir, sdkEmulatorDir],
+      `${sdkEmulatorDir};${koraAppDir}\\;C:\\WINDOWS\\System32;c:\\windows\\system32`,
+      {
+        platform: 'win32',
+        excludeDirs: [koraAppDir],
+        pathSep: ';',
+      }
+    );
+    expect(cleaned).toBe(`${sdkPlatformToolsDir};${sdkEmulatorDir};C:\\WINDOWS\\System32`);
+
+    const provisioner = new AndroidProvisioner(makeTempDir());
+    const sdkEnv = provisioner.buildSdkEnv(null);
+    const sdkPathKeys = Object.keys(sdkEnv).filter((k) => k.toLowerCase() === 'path');
+    expect(sdkPathKeys).toEqual(['PATH']);
   });
 });
 

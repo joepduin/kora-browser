@@ -11,7 +11,10 @@ import type {
 import { AndroidDriver } from './AndroidDriver';
 import {
   AndroidProvisioner,
+  buildCleanPathValue,
+  getInheritedPathValue,
   SHARED_AVD_NAME,
+  stripPathKeys,
 } from './AndroidProvisioner';
 
 function sleep(ms: number): Promise<void> {
@@ -57,13 +60,14 @@ function execFileCombinedOutput(
   exe: string,
   args: string[],
   timeoutMs = 8000,
-  env?: NodeJS.ProcessEnv
+  env?: NodeJS.ProcessEnv,
+  cwd?: string
 ): Promise<{ code: number | null; stdout: string; stderr: string; combined: string }> {
   return new Promise((resolve) => {
     execFile(
       exe,
       args,
-      { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024, env },
+      { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024, env, cwd },
       (err, stdout, stderr) => {
         const outStr = String(stdout ?? '');
         const errStr = String(stderr ?? (err ? err.message : ''));
@@ -78,6 +82,57 @@ function execFileCombinedOutput(
       }
     );
   });
+}
+
+export function resolveEmulatorSpawnCwd(emulatorPath: string): string {
+  return /^[A-Za-z]:\\/.test(emulatorPath)
+    ? path.win32.dirname(emulatorPath)
+    : path.dirname(emulatorPath);
+}
+
+export function sanitizeEmulatorEnv(
+  env: NodeJS.ProcessEnv,
+  opts?: {
+    platform?: NodeJS.Platform;
+    execPath?: string;
+    currentCwd?: string;
+    isElectron?: boolean;
+  }
+): NodeJS.ProcessEnv {
+  const platform = opts?.platform ?? process.platform;
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const execPath = opts?.execPath ?? process.execPath;
+  const currentCwd = opts?.currentCwd ?? process.cwd();
+  const isElectron = opts?.isElectron ?? Boolean(process.versions.electron);
+
+  const excludeDirs: string[] = [];
+  if (platform === 'win32') {
+    const execDir = execPath ? pathMod.dirname(execPath) : '';
+    if ((opts?.execPath || isElectron) && execDir) {
+      excludeDirs.push(execDir);
+    }
+    if (currentCwd) {
+      const sameAsExecDir =
+        Boolean(execDir) && currentCwd.toLowerCase() === execDir.toLowerCase();
+      const hasElectronGlesDlls =
+        fs.existsSync(pathMod.join(currentCwd, 'libEGL.dll')) ||
+        fs.existsSync(pathMod.join(currentCwd, 'libGLESv2.dll'));
+      if (sameAsExecDir || hasElectronGlesDlls) {
+        excludeDirs.push(currentCwd);
+      }
+    }
+  }
+
+  const inheritedPath = getInheritedPathValue(env, pathSep);
+  return {
+    ...stripPathKeys(env),
+    PATH: buildCleanPathValue([], inheritedPath, {
+      platform,
+      excludeDirs,
+      pathSep,
+    }),
+  };
 }
 
 export interface AccelCheckResult {
@@ -1042,11 +1097,15 @@ export class SharedAndroidManager {
           );
         }
 
+        const emulatorCwd = resolveEmulatorSpawnCwd(paths.emulatorPath);
+        const emulatorEnv = sanitizeEmulatorEnv(env);
+
         const accelOut = await execFileCombinedOutput(
           paths.emulatorPath,
           ['-accel-check'],
           8000,
-          env
+          emulatorEnv,
+          emulatorCwd
         );
         const accelCheck = parseAccelCheckOutput(accelOut.combined);
         if (accelCheck.recognized && !accelCheck.usable) {
@@ -1107,7 +1166,8 @@ export class SharedAndroidManager {
           const logCapture = createEmulatorLogCapture();
 
           const child = spawn(paths.emulatorPath, profile.args, {
-            env,
+            cwd: emulatorCwd,
+            env: emulatorEnv,
             windowsHide: !this.showWindow,
             stdio: ['ignore', 'pipe', 'pipe'],
           });
@@ -1270,6 +1330,7 @@ export class SharedAndroidManager {
           const attemptLog = [
             `Timestamp: ${new Date().toISOString()}`,
             `Profile: ${profile.name} (${profile.label})`,
+            `CWD: ${emulatorCwd}`,
             `Args: ${profile.args.join(' ')}`,
             `Stage/Exit: ${
               timeoutStage ??
