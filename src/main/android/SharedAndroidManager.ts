@@ -198,6 +198,18 @@ export function extractEmulatorErrorDetail(raw: string): string {
       !/^INFO\s*\|.*(WHPX on Windows|Windows Hypervisor Platform accelerator is operational|Storing crashdata|Android emulator version|Found AVD|Duplicate loglines|Checking for updates|Boot completed)/i.test(
         l
       ) &&
+      !/^INFO\s*\|\s*(?:Checking:|Ok:\s*(?:Hypervisor|System|Hardware GPU|Disk space)|IPv4 server found|Ignore IPv6 address|Feature '|Graphics backend:|Found systemPath|Guest GLES Driver:|emuglConfig_init:|Initializing|startOpenglesRendererImpl:|GPU #|Disabling |initIcdPaths:|Setting ICD|SharedLibrary::open|Added library:|Selecting Vulkan|Using Vulkan|Graphics Adapter|Graphics API|Graphics Device|Sending adb public key)/i.test(
+        l
+      ) &&
+      !/^\[\s*[\d.]+\]\s*servicemanager:\s*(?:Found|Could not find)\s+android\./i.test(l) &&
+      !/^\[\s*[\d.]+\]\s*init:\s*(?:Could not open file '\/d\/mmc0|Could not create socket 'pdx\/|Command '[^']+'\s+action=.*took \d+ms and failed:|Could not start service 'goldfish-logcat'|Service 'exec \d+ \([^)]*otapreopt_slot\)' exited)/i.test(
+        l
+      ) &&
+      !/^\[\s*[\d.]+\]\s*healthd:\s*battery.*not found/i.test(l) &&
+      !/^\[\s*[\d.]+\]\s*selinux:\s*SELinux:\s*(?:Could not stat|Skipping restorecon)/i.test(
+        l
+      ) &&
+      !/^\[\s*[\d.]+\]\s*type=1400\s+audit\(/i.test(l) &&
       !QUERY_CONFIGS_SPAM_RE.test(l) &&
       !/^netsim\s+I\b/i.test(l) &&
       !/^(?:Args|WifiConfig)\s*\{$/.test(l) &&
@@ -234,23 +246,49 @@ export function isVirtualizationBootError(
   return false;
 }
 
+export function isDiskSpaceBootError(raw: string): boolean {
+  return /(?:not enough (?:disk )?space|insufficient (?:disk )?space|no space left on device|not enough space to create userdata|ERROR_DISK_FULL|0x80070070|disk full|failed[^\n]*disk space)/i.test(
+    raw
+  );
+}
+
+export function isOutOfMemoryBootError(raw: string): boolean {
+  return /(?:not enough memory|insufficient ram|ERROR_NOT_ENOUGH_MEMORY|0x8007000e|(?:FATAL|ERROR|qemu)[^\n]*out of memory)/i.test(
+    raw
+  );
+}
+
 export function formatEmulatorBootError(
   raw: string,
-  accelCheck?: AccelCheckResult | null
+  accelCheck?: AccelCheckResult | null,
+  logFilePath?: string
 ): string {
   const detail = extractEmulatorErrorDetail(raw) || accelCheck?.detail || '';
-  if (/disk space|not enough space|no space left/i.test(raw)) {
-    return `Onvoldoende vrije schijfruimte om de gedeelde Android telefoon te starten.${detail ? ` (Details: ${detail})` : ''}`;
+  const suffixParts: string[] = [];
+  if (detail) {
+    suffixParts.push(`Details: ${detail}`);
   }
-  if (/not enough memory|out of memory|ERROR_NOT_ENOUGH_MEMORY|0x8007000e/i.test(raw)) {
-    return `Onvoldoende vrij werkgeheugen (RAM) om de virtuele telefoon te starten. Sluit zware apps en probeer opnieuw.${detail ? ` (Details: ${detail})` : ''}`;
+  if (logFilePath) {
+    suffixParts.push(`Logbestand: ${logFilePath}`);
+  }
+  const suffix = suffixParts.length > 0 ? ` (${suffixParts.join(' · ')})` : '';
+
+  if (isDiskSpaceBootError(raw)) {
+    return `Onvoldoende vrije schijfruimte om de gedeelde Android telefoon te starten.${suffix}`;
+  }
+  if (isOutOfMemoryBootError(raw)) {
+    return `Onvoldoende vrij werkgeheugen (RAM) om de virtuele telefoon te starten. Sluit zware apps en probeer opnieuw.${suffix}`;
   }
   if (isVirtualizationBootError(raw, accelCheck)) {
-    return `Virtuele telefoon kon niet starten omdat de Windows-hypervisor nog niet actief is. Vink in Windows-onderdelen (Win+R → optionalfeatures) zowel "Windows Hypervisor-platform" als "Platform voor virtuele machines" aan, controleer of Virtualisatie in BIOS/Taakbeheer aanstaat, voer zo nodig "bcdedit /set hypervisorlaunchtype auto" uit als Administrator en herstart je pc.${detail ? ` (Details: ${detail})` : ''}`;
+    return `Virtuele telefoon kon niet starten omdat de Windows-hypervisor nog niet actief is. Vink in Windows-onderdelen (Win+R → optionalfeatures) zowel "Windows Hypervisor-platform" als "Platform voor virtuele machines" aan, controleer of Virtualisatie in BIOS/Taakbeheer aanstaat, voer zo nodig "bcdedit /set hypervisorlaunchtype auto" uit als Administrator en herstart je pc.${suffix}`;
   }
-  return detail
-    ? `Virtuele telefoon kon niet worden gestart: ${detail}`
-    : 'Virtuele telefoon kon niet worden gestart.';
+  if (detail || logFilePath) {
+    const infoParts = [detail, logFilePath ? `Logbestand: ${logFilePath}` : ''].filter(
+      Boolean
+    );
+    return `Virtuele telefoon kon niet worden gestart: ${infoParts.join(' · ')}`;
+  }
+  return 'Virtuele telefoon kon niet worden gestart.';
 }
 
 export interface EmulatorLaunchProfile {
@@ -327,12 +365,12 @@ export function buildEmulatorLaunchProfiles(
   if (platform === 'win32' && !showWindow) {
     return [
       {
-        name: 'gpu-software',
-        label: neverBooted ? 'software-rendering (koud)' : 'software-rendering',
+        name: 'gpu-swangle',
+        label: neverBooted ? 'swangle (koud)' : 'swangle',
         args: [
           ...base,
           '-gpu',
-          'software',
+          'swangle',
           '-feature',
           '-WiFiPacketStream',
           ...(neverBooted ? ['-no-snapshot-load'] : []),
@@ -342,14 +380,14 @@ export function buildEmulatorLaunchProfiles(
         bootCompleteTimeoutMs: 180_000,
       },
       {
-        name: 'gpu-swiftshader-cold',
+        name: 'gpu-auto-no-vulkan',
         label: neverBooted
-          ? 'swiftshader (koud, reset /data, 2 cores)'
-          : 'swiftshader (koud, zonder Vulkan, 2 cores)',
+          ? 'auto (koud, reset /data, zonder Vulkan, 2 cores)'
+          : 'auto (koud, zonder Vulkan, 2 cores)',
         args: [
           ...base,
           '-gpu',
-          'swiftshader',
+          'auto',
           '-no-snapshot-load',
           ...(neverBooted ? ['-wipe-data'] : []),
           '-cores',
@@ -362,14 +400,14 @@ export function buildEmulatorLaunchProfiles(
         bootCompleteTimeoutMs: 210_000,
       },
       {
-        name: 'gpu-auto-cold',
+        name: 'gpu-lavapipe-cold',
         label: neverBooted
-          ? 'auto (koud, reset /data, 2 cores)'
-          : 'auto (koud, 2 cores)',
+          ? 'lavapipe (koud, reset /data, 2 cores)'
+          : 'lavapipe (koud, 2 cores)',
         args: [
           ...base,
           '-gpu',
-          'auto',
+          'lavapipe',
           '-no-snapshot-load',
           ...(neverBooted ? ['-wipe-data'] : []),
           '-cores',
@@ -379,7 +417,27 @@ export function buildEmulatorLaunchProfiles(
         ],
         adbAttachTimeoutMs: 50_000,
         adbOnlineTimeoutMs: 120_000,
-        bootCompleteTimeoutMs: 180_000,
+        bootCompleteTimeoutMs: 210_000,
+      },
+      {
+        name: 'gpu-guest-cold',
+        label: neverBooted
+          ? 'guest-software (koud, reset /data, 2 cores)'
+          : 'guest-software (koud, 2 cores)',
+        args: [
+          ...base,
+          '-gpu',
+          'guest',
+          '-no-snapshot-load',
+          ...(neverBooted ? ['-wipe-data'] : []),
+          '-cores',
+          '2',
+          '-feature',
+          '-WiFiPacketStream,-Vulkan',
+        ],
+        adbAttachTimeoutMs: 50_000,
+        adbOnlineTimeoutMs: 135_000,
+        bootCompleteTimeoutMs: 240_000,
       },
     ];
   }
@@ -401,14 +459,14 @@ export function buildEmulatorLaunchProfiles(
       bootCompleteTimeoutMs: 150_000,
     },
     {
-      name: 'gpu-software-cold',
+      name: 'gpu-swangle-cold',
       label: neverBooted
-        ? 'software (koud, reset /data, 2 cores)'
-        : 'software (koud, 2 cores)',
+        ? 'swangle (koud, reset /data, 2 cores)'
+        : 'swangle (koud, 2 cores)',
       args: [
         ...base,
         '-gpu',
-        'software',
+        'swangle',
         '-no-snapshot-load',
         ...(neverBooted ? ['-wipe-data'] : []),
         '-cores',
@@ -421,20 +479,20 @@ export function buildEmulatorLaunchProfiles(
       bootCompleteTimeoutMs: 210_000,
     },
     {
-      name: 'gpu-swiftshader-cold',
+      name: 'gpu-lavapipe-cold',
       label: neverBooted
-        ? 'swiftshader (koud, reset /data, 2 cores)'
-        : 'swiftshader (koud, zonder Vulkan, 2 cores)',
+        ? 'lavapipe (koud, reset /data, 2 cores)'
+        : 'lavapipe (koud, 2 cores)',
       args: [
         ...base,
         '-gpu',
-        'swiftshader',
+        'lavapipe',
         '-no-snapshot-load',
         ...(neverBooted ? ['-wipe-data'] : []),
         '-cores',
         '2',
         '-feature',
-        '-WiFiPacketStream,-Vulkan',
+        '-WiFiPacketStream',
       ],
       adbAttachTimeoutMs: 50_000,
       adbOnlineTimeoutMs: 120_000,
@@ -1044,6 +1102,8 @@ export class SharedAndroidManager {
           const beforeSerials = new Set(beforeRes.devices.map((d) => d.serial));
 
           let earlyExitRaw: string | null = null;
+          let earlyExitCode: number | null = null;
+          let earlyExitSignal: NodeJS.Signals | null = null;
           const logCapture = createEmulatorLogCapture();
 
           const child = spawn(paths.emulatorPath, profile.args, {
@@ -1077,7 +1137,7 @@ export class SharedAndroidManager {
           child.stderr.on('data', (d: Buffer) => {
             logCapture.append(d.toString('utf8'));
           });
-          child.on('exit', (code) => {
+          child.on('exit', (code, signal) => {
             clearTimeout(throttleTimer);
             const isCurrent = this.emulatorProc === child;
             const wasRunning = this.state === 'running';
@@ -1085,6 +1145,8 @@ export class SharedAndroidManager {
               this.emulatorProc = null;
             }
             if (this.state === 'starting' && isCurrent) {
+              earlyExitCode = code;
+              earlyExitSignal = signal;
               earlyExitRaw = logCapture.getText() || `exit code ${code ?? -1}`;
             } else if (wasRunning && isCurrent) {
               this.driver = null;
@@ -1209,7 +1271,12 @@ export class SharedAndroidManager {
             `Timestamp: ${new Date().toISOString()}`,
             `Profile: ${profile.name} (${profile.label})`,
             `Args: ${profile.args.join(' ')}`,
-            `Stage/Exit: ${timeoutStage ?? (earlyExitRaw ? 'early_exit' : 'cancelled')}`,
+            `Stage/Exit: ${
+              timeoutStage ??
+              (earlyExitRaw
+                ? `early_exit (code=${earlyExitCode ?? 'null'}, signal=${earlyExitSignal ?? 'none'})`
+                : 'cancelled')
+            }`,
             `ADB state: ${lastAdbState || 'unknown'}`,
             `ADB error: ${lastAdbError || 'none'}`,
             '--- Emulator output ---',
@@ -1253,16 +1320,20 @@ export class SharedAndroidManager {
             lastExitRaw = earlyExitRaw;
             const isFatalNonGpu =
               isVirtualizationBootError(lastExitRaw, accelCheck) ||
-              /disk space|not enough space|no space left|not enough memory|out of memory|ERROR_NOT_ENOUGH_MEMORY|0x8007000e/i.test(
-                lastExitRaw
-              );
+              isDiskSpaceBootError(lastExitRaw) ||
+              isOutOfMemoryBootError(lastExitRaw);
             if (isFatalNonGpu) {
-              throw new Error(formatEmulatorBootError(lastExitRaw, accelCheck));
+              throw new Error(formatEmulatorBootError(lastExitRaw, accelCheck, logFilePath));
             }
           }
 
           if (pIdx < profiles.length - 1) {
-            if (timeoutStage === 'adb_offline' || timeoutStage === 'adb_attach') {
+            if (
+              timeoutStage === 'adb_offline' ||
+              timeoutStage === 'adb_attach' ||
+              Boolean(seenOfflineSerial) ||
+              /adb protocol fault/i.test(lastOutput)
+            ) {
               const killSrv = await execFileCombinedOutput(
                 paths.adbPath,
                 ['kill-server'],
@@ -1292,7 +1363,7 @@ export class SharedAndroidManager {
           }
 
           if (earlyExitRaw && !timeoutStage) {
-            throw new Error(formatEmulatorBootError(lastExitRaw, accelCheck));
+            throw new Error(formatEmulatorBootError(lastExitRaw, accelCheck, logFilePath));
           }
 
           throw new Error(
@@ -1310,7 +1381,7 @@ export class SharedAndroidManager {
         if (!serial) {
           throw new Error(
             lastExitRaw
-              ? formatEmulatorBootError(lastExitRaw, accelCheck)
+              ? formatEmulatorBootError(lastExitRaw, accelCheck, logFilePath)
               : 'Virtuele telefoon kon niet worden gestart.'
           );
         }

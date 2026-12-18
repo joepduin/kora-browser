@@ -11,6 +11,8 @@ import {
   formatEmulatorTimeoutError,
   getAvdBootedOnceMarkerPath,
   hasAvdBootedOnce,
+  isDiskSpaceBootError,
+  isOutOfMemoryBootError,
   isVirtualizationBootError,
   parseAccelCheckOutput,
   SharedAndroidManager,
@@ -202,32 +204,41 @@ describe('SharedAndroidManager', () => {
   it('builds ordered GPU fallback launch profiles per platform and window mode', () => {
     const winHeadless = buildEmulatorLaunchProfiles('Kora_Phone', false, 'win32');
     expect(winHeadless.map((p) => p.name)).toEqual([
-      'gpu-software',
-      'gpu-swiftshader-cold',
-      'gpu-auto-cold',
+      'gpu-swangle',
+      'gpu-auto-no-vulkan',
+      'gpu-lavapipe-cold',
+      'gpu-guest-cold',
     ]);
     expect(winHeadless[0].args).toContain('-no-window');
     expect(winHeadless[0].args).toContain('-no-metrics');
     expect(winHeadless[0].args).toContain('-show-kernel');
     expect(winHeadless[0].args).toContain('-gpu');
-    expect(winHeadless[0].args).toContain('software');
-    expect(winHeadless[0].args).toContain('-feature');
+    expect(winHeadless[0].args).toContain('swangle');
+    expect(winHeadless[0].args.filter((a) => a === '-feature')).toHaveLength(1);
     expect(winHeadless[0].args).toContain('-WiFiPacketStream');
     expect(winHeadless[0].adbAttachTimeoutMs).toBeLessThanOrEqual(55_000);
     expect(winHeadless[0].bootCompleteTimeoutMs).toBeGreaterThanOrEqual(150_000);
 
-    expect(winHeadless[1].args).toContain('swiftshader');
+    expect(winHeadless[1].args).toContain('auto');
     expect(winHeadless[1].args).toContain('-no-snapshot-load');
     expect(winHeadless[1].args).toContain('-cores');
     expect(winHeadless[1].args).toContain('2');
     expect(winHeadless[1].args.filter((a) => a === '-feature')).toHaveLength(1);
     expect(winHeadless[1].args).toContain('-WiFiPacketStream,-Vulkan');
 
-    expect(winHeadless[2].args).toContain('auto');
+    expect(winHeadless[2].args).toContain('lavapipe');
     expect(winHeadless[2].args).toContain('-no-snapshot-load');
     expect(winHeadless[2].args).toContain('-cores');
     expect(winHeadless[2].args).toContain('2');
+    expect(winHeadless[2].args.filter((a) => a === '-feature')).toHaveLength(1);
     expect(winHeadless[2].args).toContain('-WiFiPacketStream');
+
+    expect(winHeadless[3].args).toContain('guest');
+    expect(winHeadless[3].args).toContain('-no-snapshot-load');
+    expect(winHeadless[3].args).toContain('-cores');
+    expect(winHeadless[3].args).toContain('2');
+    expect(winHeadless[3].args.filter((a) => a === '-feature')).toHaveLength(1);
+    expect(winHeadless[3].args).toContain('-WiFiPacketStream,-Vulkan');
 
     for (const p of winHeadless) {
       expect(p.args).not.toContain('-wipe-data');
@@ -238,16 +249,20 @@ describe('SharedAndroidManager', () => {
     });
     expect(winWindowed.map((p) => p.name)).toEqual([
       'gpu-auto',
-      'gpu-software-cold',
-      'gpu-swiftshader-cold',
+      'gpu-swangle-cold',
+      'gpu-lavapipe-cold',
     ]);
     expect(winWindowed[0].args).not.toContain('-no-window');
     expect(winWindowed[0].args).toContain('-no-metrics');
     expect(winWindowed[0].args).toContain('-show-kernel');
     expect(winWindowed[0].args).toContain('-WiFiPacketStream');
     expect(winWindowed[0].args).toContain('auto');
+    expect(winWindowed[1].args).toContain('swangle');
+    expect(winWindowed[1].args).toContain('-cores');
+    expect(winWindowed[1].args).toContain('2');
+    expect(winWindowed[2].args).toContain('lavapipe');
     expect(winWindowed[2].args.filter((a) => a === '-feature')).toHaveLength(1);
-    expect(winWindowed[2].args).toContain('-WiFiPacketStream,-Vulkan');
+    expect(winWindowed[2].args).toContain('-WiFiPacketStream');
     for (const p of winWindowed) {
       expect(p.args).not.toContain('-wipe-data');
     }
@@ -255,8 +270,8 @@ describe('SharedAndroidManager', () => {
     const linuxHeadless = buildEmulatorLaunchProfiles('Kora_Phone', false, 'linux');
     expect(linuxHeadless.map((p) => p.name)).toEqual([
       'gpu-auto',
-      'gpu-software-cold',
-      'gpu-swiftshader-cold',
+      'gpu-swangle-cold',
+      'gpu-lavapipe-cold',
     ]);
     expect(linuxHeadless[0].args).toContain('-no-window');
     expect(linuxHeadless[0].args).toContain('-show-kernel');
@@ -273,7 +288,7 @@ describe('SharedAndroidManager', () => {
     expect(neverBootedWin[0].args).toContain('-no-snapshot-load');
     expect(neverBootedWin[0].args).not.toContain('-wipe-data');
 
-    for (const fallback of [neverBootedWin[1], neverBootedWin[2]]) {
+    for (const fallback of neverBootedWin.slice(1)) {
       expect(fallback.args).toContain('-wipe-data');
       expect(fallback.args).toContain('-cores');
       expect(fallback.args).toContain('2');
@@ -286,6 +301,37 @@ describe('SharedAndroidManager', () => {
     const markerPath = getAvdBootedOnceMarkerPath(avdDir, 'Kora_Phone');
     fs.writeFileSync(markerPath, '2026-12-18T00:00:00.000Z\n', 'utf8');
     expect(hasAvdBootedOnce(avdDir, 'Kora_Phone')).toBe(true);
+  });
+
+  it('does not misclassify passing disk space checks as disk-full errors', () => {
+    const okBootLogs = [
+      'INFO | Checking: hasSufficientDiskSpace',
+      "INFO | Ok: Disk space requirements to run avd: 'Kora_Phone' are met",
+      "ERROR | adb protocol fault (couldn't read status length)",
+    ].join('\n');
+
+    expect(isDiskSpaceBootError(okBootLogs)).toBe(false);
+    const msg = formatEmulatorBootError(
+      okBootLogs,
+      null,
+      'C:\\Users\\joepd\\AppData\\Roaming\\Kora\\kora-data\\android\\last-emulator-boot.log'
+    );
+    expect(msg).not.toContain('Onvoldoende vrije schijfruimte');
+    expect(msg).toContain("ERROR | adb protocol fault (couldn't read status length)");
+    expect(msg).toContain('Logbestand:');
+
+    expect(
+      isDiskSpaceBootError(
+        'FATAL | Not enough space to create userdata partition. Available: 2076.00 MB, need 7372.80 MB'
+      )
+    ).toBe(true);
+    expect(
+      isDiskSpaceBootError("ERROR | Not enough disk space to run AVD 'Kora_Phone'. Exiting...")
+    ).toBe(true);
+    expect(isDiskSpaceBootError('FATAL | Write failed: no space left on device')).toBe(true);
+
+    expect(isOutOfMemoryBootError('FATAL | out of memory allocating guest RAM')).toBe(true);
+    expect(isOutOfMemoryBootError('ERROR | Failed to allocate memory: ERROR_NOT_ENOUGH_MEMORY')).toBe(true);
   });
 
   it('filters queryConfigs EGL spam across chunks while preserving head and tail kernel logs', () => {
@@ -310,14 +356,14 @@ describe('SharedAndroidManager', () => {
   it('formats actionable Dutch timeout diagnostics for each boot timeout stage', () => {
     const attachMsg = formatEmulatorTimeoutError({
       stage: 'adb_attach',
-      attemptedProfiles: ['gpu-software', 'gpu-swiftshader-cold'],
+      attemptedProfiles: ['gpu-swangle', 'gpu-auto-no-vulkan'],
       adbState: 'geen apparaten',
       adbError: 'daemon not running; starting now at tcp:5037',
       lastOutput: 'ERROR | Could not open display',
       logFilePath: 'C:\\Users\\joepd\\AppData\\Roaming\\Kora\\kora-data\\android\\last-emulator-boot.log',
     });
     expect(attachMsg).toContain('de emulator meldde zich niet aan bij ADB');
-    expect(attachMsg).toContain('Geprobeerd: gpu-software → gpu-swiftshader-cold');
+    expect(attachMsg).toContain('Geprobeerd: gpu-swangle → gpu-auto-no-vulkan');
     expect(attachMsg).toContain('ADB: geen apparaten');
     expect(attachMsg).toContain('ADB-fout: daemon not running');
     expect(attachMsg).toContain('Log: ERROR | Could not open display');
@@ -325,7 +371,7 @@ describe('SharedAndroidManager', () => {
 
     const offlineMsg = formatEmulatorTimeoutError({
       stage: 'adb_offline',
-      attemptedProfiles: ['gpu-software'],
+      attemptedProfiles: ['gpu-swangle'],
       adbState: 'emulator-5554:offline',
     });
     expect(offlineMsg).toContain('de emulator bleef offline in ADB');
@@ -333,13 +379,13 @@ describe('SharedAndroidManager', () => {
 
     const bootMsg = formatEmulatorTimeoutError({
       stage: 'boot_completed',
-      attemptedProfiles: ['gpu-software', 'gpu-swiftshader-cold', 'gpu-auto-cold'],
+      attemptedProfiles: ['gpu-swangle', 'gpu-auto-no-vulkan', 'gpu-lavapipe-cold'],
       adbState: 'emulator-5554:device',
     });
     expect(bootMsg).toContain('Android rondde het opstarten niet op tijd af');
   });
 
-  it('strips metrics banners, queryConfigs, and netsim config noise while surfacing kernel errors', () => {
+  it('strips benign Android 14 boot lines, queryConfigs, and netsim noise while surfacing real errors', () => {
     const rawLogs = [
       'INFO | Android emulator version 37.3.10.0',
       '##############################################################################',
@@ -347,6 +393,11 @@ describe('SharedAndroidManager', () => {
       '## Please see \'-help-metrics-collection\' or \'-metrics-to-file\' for details. ##',
       '##############################################################################',
       'INFO | queryConfigs: Host EGL config 0000022ACEADE884 was not added',
+      'INFO | Checking: hasSufficientDiskSpace',
+      "INFO | Ok: Disk space requirements to run avd: 'Kora_Phone' are met",
+      '[ 13.536906] servicemanager: Could not find android.hardware.graphics.allocator.IAllocator/default in the VINTF manifest.',
+      "[ 13.570561] init: Could not open file '/d/mmc0/mmc0:0001/ext_csd': Failed to open file '/d/mmc0/mmc0:0001/ext_csd': No such file or directory",
+      "[ 13.682351] servicemanager: Could not find android.hardware.net.nlinterceptor.IInterceptor/default in the VINTF manifest.",
       'ERROR | Failed to initialize Vulkan swapchain',
     ].join('\n');
 
@@ -355,6 +406,9 @@ describe('SharedAndroidManager', () => {
     expect(detail).not.toContain('no-metrics');
     expect(detail).not.toContain('######');
     expect(detail).not.toContain('queryConfigs');
+    expect(detail).not.toContain('IAllocator');
+    expect(detail).not.toContain('ext_csd');
+    expect(detail).not.toContain('hasSufficientDiskSpace');
 
     const kernelLogs = [
       'INFO | queryConfigs: Host EGL config 0000022ACEADB534 was not added',
@@ -380,5 +434,6 @@ describe('SharedAndroidManager', () => {
     expect(kernelDetail).not.toContain('netsimd.rs');
   });
 });
+
 
 
