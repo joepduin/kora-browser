@@ -439,7 +439,7 @@ const ANDROID_TOOLS: OpenAIToolDefinition[] = [
     function: {
       name: 'android_actions',
       description:
-        'Voer acties uit op de gedeelde Android telefoon (Play Store, Pawns.app, WhatsApp, Instagram, mobiele enquêtes).',
+        'Voer acties uit op de gedeelde Android telefoon (Play Store, Pawns.app, WhatsApp, Instagram, mobiele enquêtes). Voor typen: gebruik type (met element_id, (x, y) of zonder doel voor het actieve invoerveld; clear/press_enter optioneel) en press_key (enter, backspace, delete, tab, back, home, select_all, up, down, left, right).',
       parameters: {
         type: 'object',
         properties: {
@@ -465,10 +465,14 @@ const ANDROID_TOOLS: OpenAIToolDefinition[] = [
                   ],
                 },
                 element_id: { type: 'integer' },
-                text: { type: 'string' },
+                text: { type: 'string', description: 'Tekst om te typen (of voor tap_text).' },
                 app: { type: 'string' },
                 url: { type: 'string' },
-                key: { type: 'string' },
+                key: {
+                  type: 'string',
+                  description:
+                    'Toets voor press_key: enter, backspace, delete, tab, back, home, select_all, up, down, left, right.',
+                },
                 direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
                 x: { type: 'number' },
                 y: { type: 'number' },
@@ -530,6 +534,17 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+function parseNumericField(v: unknown): number | undefined {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1258,7 +1273,7 @@ export class AgentOrchestrator {
       );
       if (this.android) {
         lines.push(
-          '12. GEDEELDE ANDROID TELEFOON (GOOGLE PLAY STORE): Alle agents delen 1 virtuele telefoon (automatisch vergrendeld tijdens gebruik). Gebruik android_screen / android_actions / android_fill_credential om apps via Google Play Store te installeren (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram) en mobiele enquêtes uit te voeren. Vraag de gebruiker pas om hulp als Google-inloggen/Play Store verificatie ontbreekt; geef de telefoon vrij met android_screen(action="release") of bij overstap naar de desktop-browser.'
+          '12. GEDEELDE ANDROID TELEFOON (GOOGLE PLAY STORE): Alle agents delen 1 virtuele telefoon (automatisch vergrendeld tijdens gebruik). Gebruik android_screen / android_actions / android_fill_credential om apps via Google Play Store te installeren (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram) en mobiele enquêtes uit te voeren. Typ tekst met android_actions(type="type", text="...", element_id=... of (x,y), of zonder doel in het actieve invoerveld; clear/press_enter optioneel) en stuur toetsen met press_key (enter, backspace, tab, back, home, select_all). Vraag de gebruiker pas om hulp als Google-inloggen/Play Store verificatie ontbreekt; geef de telefoon vrij met android_screen(action="release") of bij overstap naar de desktop-browser.'
         );
       }
 
@@ -3338,32 +3353,38 @@ export class AgentOrchestrator {
                 if (opts.ctrl.stopRequested || opts.ctrl.pauseRequested) break;
                 const actType = String(act.type ?? '');
                 try {
+                  const elementId = parseNumericField(act.element_id);
+                  const ax = parseNumericField(act.x);
+                  const ay = parseNumericField(act.y);
+                  const ax2 = parseNumericField(act.x2);
+                  const ay2 = parseNumericField(act.y2);
+
                   if (actType === 'tap') {
                     mutatesScreen = true;
-                    if (typeof act.element_id === 'number') {
+                    if (elementId !== undefined) {
                       if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
-                      let el = curSnap.elements.find((e) => e.id === act.element_id);
+                      let el = curSnap.elements.find((e) => e.id === elementId);
                       if (!el) {
                         curSnap = await aDrv.captureUiSnapshot();
-                        el = curSnap.elements.find((e) => e.id === act.element_id);
+                        el = curSnap.elements.find((e) => e.id === elementId);
                       }
                       if (!el) {
-                        throw new Error(`Android element [${act.element_id}] niet gevonden.`);
+                        throw new Error(`Android element [${elementId}] niet gevonden.`);
                       }
                       await aDrv.tap(el.bounds.cx, el.bounds.cy, opts.profile.speedMode);
                       if (el.label) {
                         recordSessionAnswer(curSnap.textBlocks[0] || curSnap.packageName, el.label);
                       }
                       results.push(`tap([${el.id}] "${el.label || el.resourceId || 'node'}")`);
-                    } else if (typeof act.x === 'number' && typeof act.y === 'number') {
-                      await aDrv.tap(act.x, act.y, opts.profile.speedMode);
-                      results.push(`tap(${Math.round(act.x)}, ${Math.round(act.y)})`);
+                    } else if (ax !== undefined && ay !== undefined) {
+                      await aDrv.tap(ax, ay, opts.profile.speedMode);
+                      results.push(`tap(${Math.round(ax)}, ${Math.round(ay)})`);
                     } else {
                       throw new Error('tap vereist element_id of (x, y).');
                     }
                   } else if (actType === 'tap_text') {
                     mutatesScreen = true;
-                    const needle = String(act.text ?? '').trim();
+                    const needle = String(act.text ?? act.value ?? '').trim();
                     if (!needle) throw new Error('tap_text vereist text.');
                     if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
                     let found = findAndroidNodeByText(curSnap, needle);
@@ -3381,12 +3402,12 @@ export class AgentOrchestrator {
                     results.push(`tap_text("${found.label || needle}")`);
                   } else if (actType === 'long_press') {
                     mutatesScreen = true;
-                    let tx = typeof act.x === 'number' ? act.x : undefined;
-                    let ty = typeof act.y === 'number' ? act.y : undefined;
-                    if (typeof act.element_id === 'number') {
+                    let tx = ax;
+                    let ty = ay;
+                    if (elementId !== undefined) {
                       if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
-                      const el = curSnap.elements.find((e) => e.id === act.element_id);
-                      if (!el) throw new Error(`Android element [${act.element_id}] niet gevonden.`);
+                      const el = curSnap.elements.find((e) => e.id === elementId);
+                      if (!el) throw new Error(`Android element [${elementId}] niet gevonden.`);
                       tx = el.bounds.cx;
                       ty = el.bounds.cy;
                     }
@@ -3397,23 +3418,23 @@ export class AgentOrchestrator {
                     results.push(`long_press(${Math.round(tx)}, ${Math.round(ty)})`);
                   } else if (actType === 'type') {
                     mutatesScreen = true;
-                    const text = String(act.text ?? '');
+                    const text = String(act.text ?? act.value ?? '');
                     let focusedLabel = 'Invoer';
                     let isPw = false;
-                    if (typeof act.element_id === 'number') {
+                    if (elementId !== undefined) {
                       if (!curSnap) curSnap = await aDrv.captureUiSnapshot();
-                      let el = curSnap.elements.find((e) => e.id === act.element_id);
+                      let el = curSnap.elements.find((e) => e.id === elementId);
                       if (!el) {
                         curSnap = await aDrv.captureUiSnapshot();
-                        el = curSnap.elements.find((e) => e.id === act.element_id);
+                        el = curSnap.elements.find((e) => e.id === elementId);
                       }
-                      if (!el) throw new Error(`Android element [${act.element_id}] niet gevonden.`);
+                      if (!el) throw new Error(`Android element [${elementId}] niet gevonden.`);
                       focusedLabel = el.label || el.resourceId || focusedLabel;
                       isPw = Boolean(el.isPassword);
                       await aDrv.tap(el.bounds.cx, el.bounds.cy, opts.profile.speedMode);
                       await sleep(160);
-                    } else if (typeof act.x === 'number' && typeof act.y === 'number') {
-                      await aDrv.tap(act.x, act.y, opts.profile.speedMode);
+                    } else if (ax !== undefined && ay !== undefined) {
+                      await aDrv.tap(ax, ay, opts.profile.speedMode);
                       await sleep(160);
                     }
                     await aDrv.typeText(text, {
@@ -3427,19 +3448,19 @@ export class AgentOrchestrator {
                   } else if (actType === 'swipe') {
                     mutatesScreen = true;
                     if (
-                      typeof act.x === 'number' &&
-                      typeof act.y === 'number' &&
-                      typeof act.x2 === 'number' &&
-                      typeof act.y2 === 'number'
+                      ax !== undefined &&
+                      ay !== undefined &&
+                      ax2 !== undefined &&
+                      ay2 !== undefined
                     ) {
                       await aDrv.swipe(
-                        act.x,
-                        act.y,
-                        act.x2,
-                        act.y2,
+                        ax,
+                        ay,
+                        ax2,
+                        ay2,
                         typeof act.ms === 'number' ? act.ms : 320
                       );
-                      results.push(`swipe(${Math.round(act.x)},${Math.round(act.y)}->${Math.round(act.x2)},${Math.round(act.y2)})`);
+                      results.push(`swipe(${Math.round(ax)},${Math.round(ay)}->${Math.round(ax2)},${Math.round(ay2)})`);
                     } else {
                       const dir =
                         act.direction === 'up' ||

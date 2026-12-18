@@ -210,6 +210,7 @@ describe('SharedAndroidManager', () => {
   it('builds ordered GPU fallback launch profiles per platform and window mode', () => {
     const winHeadless = buildEmulatorLaunchProfiles('Kora_Phone', false, 'win32');
     expect(winHeadless.map((p) => p.name)).toEqual([
+      'gpu-host',
       'gpu-swangle',
       'gpu-auto-no-vulkan',
       'gpu-lavapipe-cold',
@@ -219,32 +220,36 @@ describe('SharedAndroidManager', () => {
     expect(winHeadless[0].args).toContain('-no-metrics');
     expect(winHeadless[0].args).toContain('-show-kernel');
     expect(winHeadless[0].args).toContain('-gpu');
-    expect(winHeadless[0].args).toContain('swangle');
+    expect(winHeadless[0].args).toContain('host');
     expect(winHeadless[0].args.filter((a) => a === '-feature')).toHaveLength(1);
     expect(winHeadless[0].args).toContain('-WiFiPacketStream');
     expect(winHeadless[0].adbAttachTimeoutMs).toBeLessThanOrEqual(55_000);
     expect(winHeadless[0].bootCompleteTimeoutMs).toBeGreaterThanOrEqual(150_000);
 
-    expect(winHeadless[1].args).toContain('auto');
-    expect(winHeadless[1].args).toContain('-no-snapshot-load');
-    expect(winHeadless[1].args).toContain('-cores');
-    expect(winHeadless[1].args).toContain('2');
+    expect(winHeadless[1].args).toContain('swangle');
     expect(winHeadless[1].args.filter((a) => a === '-feature')).toHaveLength(1);
-    expect(winHeadless[1].args).toContain('-WiFiPacketStream,-Vulkan');
+    expect(winHeadless[1].args).toContain('-WiFiPacketStream');
 
-    expect(winHeadless[2].args).toContain('lavapipe');
+    expect(winHeadless[2].args).toContain('auto');
     expect(winHeadless[2].args).toContain('-no-snapshot-load');
     expect(winHeadless[2].args).toContain('-cores');
     expect(winHeadless[2].args).toContain('2');
     expect(winHeadless[2].args.filter((a) => a === '-feature')).toHaveLength(1);
-    expect(winHeadless[2].args).toContain('-WiFiPacketStream');
+    expect(winHeadless[2].args).toContain('-WiFiPacketStream,-Vulkan');
 
-    expect(winHeadless[3].args).toContain('guest');
+    expect(winHeadless[3].args).toContain('lavapipe');
     expect(winHeadless[3].args).toContain('-no-snapshot-load');
     expect(winHeadless[3].args).toContain('-cores');
     expect(winHeadless[3].args).toContain('2');
     expect(winHeadless[3].args.filter((a) => a === '-feature')).toHaveLength(1);
-    expect(winHeadless[3].args).toContain('-WiFiPacketStream,-Vulkan');
+    expect(winHeadless[3].args).toContain('-WiFiPacketStream');
+
+    expect(winHeadless[4].args).toContain('guest');
+    expect(winHeadless[4].args).toContain('-no-snapshot-load');
+    expect(winHeadless[4].args).toContain('-cores');
+    expect(winHeadless[4].args).toContain('2');
+    expect(winHeadless[4].args.filter((a) => a === '-feature')).toHaveLength(1);
+    expect(winHeadless[4].args).toContain('-WiFiPacketStream,-Vulkan');
 
     for (const p of winHeadless) {
       expect(p.args).not.toContain('-wipe-data');
@@ -293,8 +298,10 @@ describe('SharedAndroidManager', () => {
     });
     expect(neverBootedWin[0].args).toContain('-no-snapshot-load');
     expect(neverBootedWin[0].args).not.toContain('-wipe-data');
+    expect(neverBootedWin[1].args).toContain('-no-snapshot-load');
+    expect(neverBootedWin[1].args).not.toContain('-wipe-data');
 
-    for (const fallback of neverBootedWin.slice(1)) {
+    for (const fallback of neverBootedWin.slice(2)) {
       expect(fallback.args).toContain('-wipe-data');
       expect(fallback.args).toContain('-cores');
       expect(fallback.args).toContain('2');

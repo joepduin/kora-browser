@@ -4314,5 +4314,176 @@ describe('AgentOrchestrator', () => {
     const unknownStep = doneMsg?.steps?.find((s) => s.summary.includes('onbekende actie unknown_op'));
     expect(unknownStep?.ok).toBe(false);
   });
+
+  it('coerces string element_id and value fallback in android_actions type and supports focused-field typing', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    const typedCalls: Array<{ text: string; clear?: boolean; pressEnter?: boolean }> = [];
+    const tappedCoords: Array<{ x: number; y: number }> = [];
+
+    const mockSnap: AndroidUiSnapshot = {
+      packageName: 'com.example.app',
+      screenWidth: 1080,
+      screenHeight: 2400,
+      elements: [
+        {
+          id: 1,
+          role: 'input',
+          label: 'Zoekveld',
+          text: '',
+          contentDesc: '',
+          resourceId: 'com.example.app:id/search',
+          className: 'android.widget.EditText',
+          packageName: 'com.example.app',
+          bounds: { x: 100, y: 300, w: 800, h: 100, cx: 500, cy: 350 },
+          clickable: true,
+          checked: false,
+          focused: true,
+          scrollable: false,
+          isPassword: false,
+          enabled: true,
+        },
+      ],
+      textBlocks: ['Zoeken'],
+      hasScrollable: false,
+      hasWebView: false,
+      visualOnly: false,
+      fingerprint: 'search-fp',
+      capturedAt: Date.now(),
+    };
+
+    const mockDriver = {
+      serial: 'emulator-5554',
+      async getScreenSize() {
+        return { width: 1080, height: 2400 };
+      },
+      async captureUiSnapshot() {
+        return mockSnap;
+      },
+      async captureScreenshot() {
+        return {
+          base64: Buffer.from('jpeg').toString('base64'),
+          mimeType: 'image/jpeg' as const,
+          width: 480,
+          height: 1066,
+        };
+      },
+      async openApp() {
+        return { packageName: 'com.example.app', openedPlayStore: false };
+      },
+      async openPlayStore() {},
+      async openUrl() {},
+      async listInstalledApps() {
+        return [];
+      },
+      async readNotifications() {
+        return [];
+      },
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async tap(x: number, y: number) {
+        tappedCoords.push({ x, y });
+      },
+      async longPress() {},
+      async swipe() {},
+      async scroll() {},
+      async typeText(text: string, opts?: { clear?: boolean; pressEnter?: boolean }) {
+        typedCalls.push({ text, clear: opts?.clear, pressEnter: opts?.pressEnter });
+      },
+      async pressKey() {},
+      dispose() {},
+    } as unknown as AndroidDriver;
+
+    const androidManager = new SharedAndroidManager({
+      dataDir: dir,
+      mockDriver,
+    });
+
+    let turn = 0;
+    const { url } = await startMockOpenAIServer(() => {
+      turn++;
+      if (turn === 1) {
+        return {
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    id: 'c_type_coerced',
+                    type: 'function',
+                    function: {
+                      name: 'android_actions',
+                      arguments: JSON.stringify({
+                        note: 'Typ zoekopdracht in telefoon',
+                        actions: [
+                          { type: 'type', element_id: '1', value: 'Hallo', clear: true },
+                          { type: 'type', text: ' wereld', press_enter: true },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              tool_calls: [
+                {
+                  id: 'c_done',
+                  type: 'function',
+                  function: { name: 'finish_task', arguments: JSON.stringify({ summary: 'Ingevuld' }) },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+    const agent = dataStore.createAgent({ name: 'Bram', role: 'Phone', speedMode: 'fast' });
+    const chat = dataStore.listChats(agent.profile.id)[0];
+
+    const orch = new AgentOrchestrator(dataStore, vaultStore, makeMockBrowser().backend, {
+      onChatStream: () => {},
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    }, androidManager);
+
+    await orch.sendMessage({
+      agentId: agent.profile.id,
+      chatId: chat.id,
+      content: 'Typ in de telefoon',
+      mode: 'browser',
+    });
+
+    expect(tappedCoords).toEqual([{ x: 500, y: 350 }]);
+    expect(typedCalls).toEqual([
+      { text: 'Hallo', clear: true, pressEnter: false },
+      { text: ' wereld', clear: false, pressEnter: true },
+    ]);
+
+    androidManager.destroy();
+  });
 });
 

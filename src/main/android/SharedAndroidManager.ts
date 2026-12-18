@@ -420,6 +420,21 @@ export function buildEmulatorLaunchProfiles(
   if (platform === 'win32' && !showWindow) {
     return [
       {
+        name: 'gpu-host',
+        label: neverBooted ? 'hardware GPU (koud)' : 'hardware GPU',
+        args: [
+          ...base,
+          '-gpu',
+          'host',
+          '-feature',
+          '-WiFiPacketStream',
+          ...(neverBooted ? ['-no-snapshot-load'] : []),
+        ],
+        adbAttachTimeoutMs: 35_000,
+        adbOnlineTimeoutMs: neverBooted ? 90_000 : 65_000,
+        bootCompleteTimeoutMs: 150_000,
+      },
+      {
         name: 'gpu-swangle',
         label: neverBooted ? 'swangle (koud)' : 'swangle',
         args: [
@@ -819,6 +834,15 @@ export class SharedAndroidManager {
     };
   }
 
+  private clearDriver(): void {
+    try {
+      this.driver?.dispose?.();
+    } catch {
+      // ignore driver cleanup error
+    }
+    this.driver = null;
+  }
+
   private emitStatus(): void {
     this.onStatusChanged?.(this.getStatus());
   }
@@ -1209,7 +1233,7 @@ export class SharedAndroidManager {
               earlyExitSignal = signal;
               earlyExitRaw = logCapture.getText() || `exit code ${code ?? -1}`;
             } else if (wasRunning && isCurrent) {
-              this.driver = null;
+              this.clearDriver();
               this.deviceSerial = null;
               this.booted = false;
               this.state = 'stopped';
@@ -1467,7 +1491,7 @@ export class SharedAndroidManager {
           2000
         );
         this.emulatorProc = null;
-        this.driver = null;
+        this.clearDriver();
         this.deviceSerial = null;
         this.booted = false;
         this.setupMessage = undefined;
@@ -1501,14 +1525,13 @@ export class SharedAndroidManager {
     if (adbPath && this.deviceSerial) {
       await execFileOutput(
         adbPath,
-        ['-s', this.deviceSerial, 'shell', 'settings', 'put', 'global', 'stay_on_while_plugged_in', '7'],
-        5000,
-        env
-      ).catch(() => undefined);
-      await execFileOutput(
-        adbPath,
-        ['-s', this.deviceSerial, 'shell', 'wm', 'dismiss-keyguard'],
-        5000,
+        [
+          '-s',
+          this.deviceSerial,
+          'shell',
+          'settings put global stay_on_while_plugged_in 7; settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; wm dismiss-keyguard',
+        ],
+        6000,
         env
       ).catch(() => undefined);
     }
@@ -1538,7 +1561,7 @@ export class SharedAndroidManager {
       this.emulatorProc = null;
     }
 
-    this.driver = null;
+    this.clearDriver();
     this.deviceSerial = null;
     this.booted = false;
     this.externalDeviceConnected = false;
@@ -1784,6 +1807,7 @@ export class SharedAndroidManager {
   destroy(): void {
     this.startCancelled = true;
     this.releaseAllLeasesOnStop();
+    this.clearDriver();
     if (this.emulatorProc) {
       const adbPath = this.resolveAdbBinary();
       if (adbPath && this.deviceSerial) {

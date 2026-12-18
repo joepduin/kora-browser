@@ -62,11 +62,17 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
   const [apps, setApps] = useState<AndroidAppInfo[]>([]);
   const [ripples, setRipples] = useState<TapRipple[]>([]);
   const [showPlayTip, setShowPlayTip] = useState(true);
+  const [kbdFocused, setKbdFocused] = useState(false);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const bezelRef = useRef<HTMLDivElement | null>(null);
   const frameInFlightRef = useRef(false);
   const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const lastWheelAtRef = useRef(0);
+  const lastInteractionAtRef = useRef(0);
+  const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingCharsRef = useRef('');
+  const flushTimerRef = useRef<number | null>(null);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -92,17 +98,65 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
     }
   }, []);
 
+  const markInteraction = useCallback(() => {
+    lastInteractionAtRef.current = Date.now();
+  }, []);
+
+  const enqueueInput = useCallback(
+    (fn: () => Promise<void>) => {
+      const next = inputQueueRef.current.then(async () => {
+        try {
+          setActionError(null);
+          await fn();
+          window.setTimeout(() => void fetchFrame(), 50);
+        } catch (err) {
+          setActionError(cleanIpcError(err));
+        }
+      });
+      inputQueueRef.current = next.catch(() => undefined);
+    },
+    [fetchFrame]
+  );
+
+  const flushPendingText = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const chunk = pendingCharsRef.current;
+    if (!chunk) return;
+    pendingCharsRef.current = '';
+    enqueueInput(() => window.kora.android.type(chunk, { pressEnter: false }));
+  }, [enqueueInput]);
+
   useEffect(() => {
     void refreshStatus();
   }, [refreshStatus]);
 
   useEffect(() => {
+    return () => {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!active || !status?.running) return;
-    void fetchFrame();
-    const timer = window.setInterval(() => {
-      void fetchFrame();
-    }, 380);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | null = null;
+    const loop = async () => {
+      await fetchFrame();
+      if (cancelled) return;
+      const delay = Date.now() - lastInteractionAtRef.current < 2500 ? 130 : 380;
+      timer = window.setTimeout(() => void loop(), delay);
+    };
+    void loop();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [active, status?.running, fetchFrame]);
 
   const runAction = async (label: string, fn: () => Promise<unknown>) => {
@@ -150,8 +204,80 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!status?.running || e.button !== 0) return;
+    bezelRef.current?.focus({ preventScroll: true });
+    markInteraction();
     e.currentTarget.setPointerCapture(e.pointerId);
     swipeStartRef.current = { x: e.clientX, y: e.clientY, time: Date.now() };
+  };
+
+  const handleBezelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!status?.running || e.nativeEvent.isComposing) return;
+
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod) {
+      if (e.altKey) return;
+      const lower = e.key.toLowerCase();
+      if (lower === 'v') {
+        e.preventDefault();
+        markInteraction();
+        flushPendingText();
+        enqueueInput(async () => {
+          const clip = await navigator.clipboard.readText();
+          if (clip) {
+            await window.kora.android.type(clip, { pressEnter: false });
+          }
+        });
+      } else if (lower === 'a') {
+        e.preventDefault();
+        markInteraction();
+        flushPendingText();
+        enqueueInput(() => window.kora.android.pressKey('SELECT_ALL'));
+      } else if (lower === 'c') {
+        e.preventDefault();
+        markInteraction();
+        flushPendingText();
+        enqueueInput(() => window.kora.android.pressKey('COPY'));
+      } else if (lower === 'x') {
+        e.preventDefault();
+        markInteraction();
+        flushPendingText();
+        enqueueInput(() => window.kora.android.pressKey('CUT'));
+      }
+      return;
+    }
+
+    const specialKeyMap: Record<string, string> = {
+      Backspace: 'DEL',
+      Delete: 'DELETE',
+      Enter: 'ENTER',
+      Tab: 'TAB',
+      Escape: 'BACK',
+      ArrowUp: 'UP',
+      ArrowDown: 'DOWN',
+      ArrowLeft: 'LEFT',
+      ArrowRight: 'RIGHT',
+      Home: 'MOVE_HOME',
+      End: 'MOVE_END',
+    };
+    const mapped = specialKeyMap[e.key];
+    if (mapped) {
+      e.preventDefault();
+      markInteraction();
+      flushPendingText();
+      enqueueInput(() => window.kora.android.pressKey(mapped));
+      return;
+    }
+
+    if (e.key.length === 1 && !e.altKey) {
+      e.preventDefault();
+      markInteraction();
+      pendingCharsRef.current += e.key;
+      if (pendingCharsRef.current.length >= 24) {
+        flushPendingText();
+      } else if (flushTimerRef.current === null) {
+        flushTimerRef.current = window.setTimeout(flushPendingText, 55);
+      }
+    }
   };
 
   const handlePointerUp = async (e: React.PointerEvent<HTMLDivElement>) => {
@@ -166,6 +292,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
     const dy = e.clientY - start.y;
     const dist = Math.hypot(dx, dy);
 
+    markInteraction();
     try {
       setActionError(null);
       if (dist < 8) {
@@ -175,7 +302,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
         const dur = Math.max(120, Math.min(900, Date.now() - start.time));
         await window.kora.android.swipe(p1.x, p1.y, p2.x, p2.y, dur);
       }
-      window.setTimeout(() => void fetchFrame(), 140);
+      window.setTimeout(() => void fetchFrame(), 50);
     } catch (err) {
       setActionError(cleanIpcError(err));
     }
@@ -186,6 +313,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
     const now = Date.now();
     if (now - lastWheelAtRef.current < 220) return;
     lastWheelAtRef.current = now;
+    markInteraction();
     const w = frame?.width || status.screenWidth || 1080;
     const h = frame?.height || status.screenHeight || 2400;
     const cx = Math.round(w * 0.5);
@@ -194,7 +322,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
     const y2 = Math.round(h * (scrollingDown ? 0.34 : 0.68));
     try {
       await window.kora.android.swipe(cx, y1, cx, y2, 260);
-      window.setTimeout(() => void fetchFrame(), 160);
+      window.setTimeout(() => void fetchFrame(), 50);
     } catch {
       // ignore transient wheel swipe failure
     }
@@ -205,10 +333,11 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
     const val = typeText;
     if (!val || !status?.running) return;
     setTypeText('');
+    markInteraction();
     try {
       setActionError(null);
       await window.kora.android.type(val, { pressEnter: true });
-      window.setTimeout(() => void fetchFrame(), 160);
+      window.setTimeout(() => void fetchFrame(), 50);
     } catch (err) {
       setActionError(cleanIpcError(err));
     }
@@ -243,6 +372,11 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
           {status?.currentPackage && status.running && (
             <span className="phone-pkg-chip" title={status.currentPackage}>
               {status.currentPackage}
+            </span>
+          )}
+          {kbdFocused && status?.running && (
+            <span className="badge-soft green" title="Toetsenbord van je laptop typt direct op de telefoon">
+              Toetsenbord actief
             </span>
           )}
         </div>
@@ -471,8 +605,8 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
               <div className="phone-tip-banner">
                 <Info size={13} />
                 <span>
-                  Log één keer in op Google Play Store om apps zoals Pawns.app te installeren. Je
-                  kunt direct op het scherm hieronder klikken en slepen.
+                  Klik op het scherm om direct met je laptop-toetsenbord te typen (incl. Ctrl+V,
+                  Enter, Backspace), of open &ldquo;Los venster&rdquo; voor 60 FPS.
                 </span>
                 <button
                   type="button"
@@ -486,8 +620,16 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
             )}
 
             <div
-              className="phone-bezel"
+              ref={bezelRef}
+              tabIndex={status?.running ? 0 : -1}
+              className={`phone-bezel${kbdFocused ? ' kbd-focused' : ''}`}
               style={{ aspectRatio: `${nativeW} / ${nativeH}` }}
+              onFocus={() => setKbdFocused(true)}
+              onBlur={() => {
+                flushPendingText();
+                setKbdFocused(false);
+              }}
+              onKeyDown={handleBezelKeyDown}
               onPointerDown={handlePointerDown}
               onPointerUp={(e) => void handlePointerUp(e)}
               onWheel={(e) => void handleWheel(e)}
@@ -538,9 +680,10 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
             <button
               type="button"
               className="icon-btn"
-              onClick={() =>
-                void window.kora.android.pressKey('back').then(() => window.setTimeout(() => void fetchFrame(), 150))
-              }
+              onClick={() => {
+                markInteraction();
+                void window.kora.android.pressKey('back').then(() => window.setTimeout(() => void fetchFrame(), 50));
+              }}
               title="Terug"
             >
               <ArrowLeft size={14} />
@@ -548,9 +691,10 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
             <button
               type="button"
               className="icon-btn"
-              onClick={() =>
-                void window.kora.android.pressKey('home').then(() => window.setTimeout(() => void fetchFrame(), 150))
-              }
+              onClick={() => {
+                markInteraction();
+                void window.kora.android.pressKey('home').then(() => window.setTimeout(() => void fetchFrame(), 50));
+              }}
               title="Home"
             >
               <Home size={14} />
@@ -558,9 +702,10 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
             <button
               type="button"
               className="icon-btn"
-              onClick={() =>
-                void window.kora.android.pressKey('recents').then(() => window.setTimeout(() => void fetchFrame(), 150))
-              }
+              onClick={() => {
+                markInteraction();
+                void window.kora.android.pressKey('recents').then(() => window.setTimeout(() => void fetchFrame(), 50));
+              }}
               title="Recente apps"
             >
               <Square size={12} />
@@ -568,9 +713,10 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
             <button
               type="button"
               className="icon-btn"
-              onClick={() =>
-                void window.kora.android.pressKey('enter').then(() => window.setTimeout(() => void fetchFrame(), 150))
-              }
+              onClick={() => {
+                markInteraction();
+                void window.kora.android.pressKey('enter').then(() => window.setTimeout(() => void fetchFrame(), 50));
+              }}
               title="Enter"
             >
               <Circle size={12} />

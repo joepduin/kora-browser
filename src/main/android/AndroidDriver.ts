@@ -1,4 +1,8 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import type { AgentSpeedMode, AndroidAppInfo } from '../../shared/types';
 import {
   parseAndroidUiXml,
@@ -51,7 +55,190 @@ const KEYCODE_MAP: Record<string, string> = {
   VOLUME_UP: 'KEYCODE_VOLUME_UP',
   VOLUME_DOWN: 'KEYCODE_VOLUME_DOWN',
   POWER: 'KEYCODE_POWER',
+  MOVE_HOME: 'KEYCODE_MOVE_HOME',
+  MOVE_END: 'KEYCODE_MOVE_END',
 };
+
+const KEY_COMBO_MAP: Record<string, [number, number]> = {
+  SELECT_ALL: [113, 29], // Ctrl + A
+  COPY: [113, 31], // Ctrl + C
+  PASTE: [113, 50], // Ctrl + V
+  CUT: [113, 52], // Ctrl + X
+};
+
+export type ResolvedAndroidKeyCommand =
+  | { kind: 'keyevent'; keycode: string }
+  | { kind: 'keycombination'; codes: [number, number] };
+
+export function resolveAndroidKeyCommand(key: string): ResolvedAndroidKeyCommand {
+  const upper = key.trim().toUpperCase();
+  const combo = KEY_COMBO_MAP[upper];
+  if (combo) {
+    return { kind: 'keycombination', codes: combo };
+  }
+  const keycode =
+    KEYCODE_MAP[upper] ??
+    (upper.startsWith('KEYCODE_') || /^\d+$/.test(upper) ? upper : 'KEYCODE_ENTER');
+  return { kind: 'keyevent', keycode };
+}
+
+export function parseEmulatorConsolePort(serial: string): number | null {
+  const m = serial.trim().match(/^emulator-(\d+)$/);
+  if (!m) return null;
+  const port = Number.parseInt(m[1], 10);
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+}
+
+class EmulatorConsoleClient {
+  private readonly port: number;
+  private readonly tmpPngPath: string;
+  private socket: net.Socket | null = null;
+  private authenticated = false;
+  private queue: Promise<unknown> = Promise.resolve();
+  private disabled = false;
+
+  constructor(port: number) {
+    this.port = port;
+    this.tmpPngPath = path.join(os.tmpdir(), `kora-emu-screen-${port}.png`);
+  }
+
+  private resetSocket(): void {
+    this.authenticated = false;
+    if (this.socket) {
+      try {
+        this.socket.destroy();
+      } catch {
+        // ignore
+      }
+      this.socket = null;
+    }
+  }
+
+  private readConsoleReply(sock: net.Socket, timeoutMs: number): Promise<string> {
+    return new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('Emulator console timeout'));
+      }, timeoutMs);
+
+      const onData = (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        if (/(?:^|\r?\n)(OK|KO:[^\r\n]*)\r?\n/.test(buf)) {
+          cleanup();
+          resolve(buf);
+        }
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onClose = () => {
+        cleanup();
+        reject(new Error('Emulator console closed'));
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        sock.off('data', onData);
+        sock.off('error', onError);
+        sock.off('close', onClose);
+      };
+
+      sock.on('data', onData);
+      sock.on('error', onError);
+      sock.on('close', onClose);
+    });
+  }
+
+  private async ensureConnected(): Promise<net.Socket | null> {
+    if (this.disabled) return null;
+    if (this.socket && !this.socket.destroyed && this.authenticated) {
+      return this.socket;
+    }
+
+    this.resetSocket();
+    const tokenPath = path.join(os.homedir(), '.emulator_console_auth_token');
+    let token = '';
+    try {
+      token = fs.readFileSync(tokenPath, 'utf8').trim();
+    } catch {
+      this.disabled = true;
+      return null;
+    }
+
+    const sock = net.createConnection(this.port, '127.0.0.1');
+    sock.setNoDelay(true);
+    try {
+      const greeting = await this.readConsoleReply(sock, 2500);
+      if (!/(?:^|\r?\n)OK\r?\n/.test(greeting)) {
+        sock.destroy();
+        return null;
+      }
+      if (token) {
+        const authPromise = this.readConsoleReply(sock, 2500);
+        sock.write(`auth ${token}\r\n`);
+        const authReply = await authPromise;
+        if (!/(?:^|\r?\n)OK\r?\n/.test(authReply)) {
+          sock.destroy();
+          this.disabled = true;
+          return null;
+        }
+      }
+      sock.on('error', () => {
+        if (this.socket === sock) this.resetSocket();
+      });
+      sock.on('close', () => {
+        if (this.socket === sock) this.resetSocket();
+      });
+      this.socket = sock;
+      this.authenticated = true;
+      return sock;
+    } catch {
+      try {
+        sock.destroy();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+  }
+
+  captureScreenshotPng(timeoutMs = 4000): Promise<Buffer | null> {
+    const run = this.queue.then(async () => {
+      try {
+        const sock = await this.ensureConnected();
+        if (!sock) return null;
+        const replyPromise = this.readConsoleReply(sock, timeoutMs);
+        const safePath = this.tmpPngPath.includes(' ')
+          ? `"${this.tmpPngPath}"`
+          : this.tmpPngPath;
+        sock.write(`screenrecord screenshot ${safePath}\r\n`);
+        const reply = await replyPromise;
+        if (!/(?:^|\r?\n)OK\r?\n/.test(reply)) {
+          return null;
+        }
+        const buf = await fs.promises.readFile(this.tmpPngPath);
+        return buf.length > 0 ? buf : null;
+      } catch {
+        this.resetSocket();
+        return null;
+      }
+    });
+    this.queue = run.catch(() => null);
+    return run;
+  }
+
+  dispose(): void {
+    this.resetSocket();
+    try {
+      if (fs.existsSync(this.tmpPngPath)) {
+        fs.unlinkSync(this.tmpPngPath);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -132,11 +319,158 @@ export class AndroidDriver {
   private readonly env?: NodeJS.ProcessEnv;
   private cachedSize: { width: number; height: number } | null = null;
   private cmdQueue: Promise<unknown> = Promise.resolve();
+  private consoleClient: EmulatorConsoleClient | null = null;
+  private shellProc: ChildProcessWithoutNullStreams | null = null;
+  private shellSeq = 0;
+  private screenshotInFlight: Promise<{
+    base64: string;
+    mimeType: 'image/jpeg' | 'image/png';
+    width: number;
+    height: number;
+  }> | null = null;
+  private cachedNativeImage: typeof import('electron').nativeImage | null | undefined = undefined;
 
   constructor(opts: AndroidDriverOptions) {
     this.adbPath = opts.adbPath;
     this.serial = opts.serial;
     this.env = opts.env;
+    const consolePort = parseEmulatorConsolePort(opts.serial);
+    if (consolePort !== null) {
+      this.consoleClient = new EmulatorConsoleClient(consolePort);
+    }
+  }
+
+  dispose(): void {
+    this.consoleClient?.dispose();
+    this.closeFastInputShell();
+  }
+
+  private closeFastInputShell(): void {
+    if (this.shellProc) {
+      try {
+        this.shellProc.kill();
+      } catch {
+        // ignore
+      }
+      this.shellProc = null;
+    }
+  }
+
+  private ensureFastInputShell(): ChildProcessWithoutNullStreams {
+    if (
+      this.shellProc &&
+      this.shellProc.exitCode === null &&
+      this.shellProc.signalCode === null &&
+      !this.shellProc.killed &&
+      this.shellProc.stdin.writable
+    ) {
+      return this.shellProc;
+    }
+    this.closeFastInputShell();
+    const proc = spawn(this.adbPath, ['-s', this.serial, 'shell'], {
+      windowsHide: true,
+      env: this.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    proc.on('exit', () => {
+      if (this.shellProc === proc) {
+        this.shellProc = null;
+      }
+    });
+    proc.on('error', () => {
+      if (this.shellProc === proc) {
+        this.shellProc = null;
+      }
+    });
+    this.shellProc = proc;
+    return proc;
+  }
+
+  private runFastInputShell(shellCmd: string, timeoutMs = 8000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let proc: ChildProcessWithoutNullStreams;
+      try {
+        proc = this.ensureFastInputShell();
+      } catch (err) {
+        reject(err);
+        return;
+      }
+
+      const seq = ++this.shellSeq;
+      const marker = `__KORA_SH_${seq}__`;
+      const markerRe = new RegExp(`${marker}(\\d+)`);
+      let outBuf = '';
+      let errBuf = '';
+
+      const timer = setTimeout(() => {
+        cleanup();
+        this.closeFastInputShell();
+        reject(new Error(`Persistent adb shell timeout (${shellCmd.slice(0, 48)})`));
+      }, timeoutMs);
+
+      const onStdout = (chunk: Buffer) => {
+        outBuf += chunk.toString('utf8');
+        const m = outBuf.match(markerRe);
+        if (m) {
+          cleanup();
+          const exitCode = Number.parseInt(m[1], 10);
+          if (exitCode === 0) {
+            resolve();
+          } else {
+            reject(
+              new Error(
+                `cmd input afgesloten met code ${exitCode}: ${errBuf.trim() || outBuf.trim()}`
+              )
+            );
+          }
+        }
+      };
+      const onStderr = (chunk: Buffer) => {
+        errBuf += chunk.toString('utf8');
+      };
+      const onExit = () => {
+        cleanup();
+        if (this.shellProc === proc) this.shellProc = null;
+        reject(new Error('Persistent adb shell afgesloten'));
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        if (this.shellProc === proc) this.shellProc = null;
+        reject(err);
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        proc.stdout.off('data', onStdout);
+        proc.stderr.off('data', onStderr);
+        proc.off('exit', onExit);
+        proc.off('error', onError);
+      };
+
+      proc.stdout.on('data', onStdout);
+      proc.stderr.on('data', onStderr);
+      proc.on('exit', onExit);
+      proc.on('error', onError);
+
+      try {
+        proc.stdin.write(`${shellCmd}; echo ${marker}$?\n`);
+      } catch (writeErr) {
+        cleanup();
+        this.closeFastInputShell();
+        reject(writeErr);
+      }
+    });
+  }
+
+  private async runInputCommand(
+    fastShellCmd: string,
+    fallbackArgs: string[],
+    timeoutMs = 8000
+  ): Promise<void> {
+    try {
+      await this.runFastInputShell(fastShellCmd, timeoutMs);
+    } catch {
+      await this.execAdbText(fallbackArgs, timeoutMs);
+    }
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -260,29 +594,42 @@ export class AndroidDriver {
     width: number;
     height: number;
   }> {
-    return this.enqueue(async () => {
-      const pngBuffer = await this.execAdbBuffer(['exec-out', 'screencap', '-p'], 12_000);
+    if (this.screenshotInFlight) {
+      return this.screenshotInFlight;
+    }
+
+    const capturePromise = (async () => {
+      let pngBuffer = this.consoleClient
+        ? await this.consoleClient.captureScreenshotPng(4000)
+        : null;
+      if (!pngBuffer) {
+        pngBuffer = await this.execAdbBuffer(['exec-out', 'screencap', '-p'], 12_000);
+      }
       const size = await this.getScreenSize();
 
       if (typeof process.versions.electron === 'string') {
         try {
-          const electronMod = await import('electron');
-          const nativeImage =
-            electronMod.nativeImage ??
-            (electronMod as unknown as { default?: typeof electronMod }).default?.nativeImage;
+          if (this.cachedNativeImage === undefined) {
+            const electronMod = await import('electron');
+            this.cachedNativeImage =
+              electronMod.nativeImage ??
+              (electronMod as unknown as { default?: typeof electronMod }).default?.nativeImage ??
+              null;
+          }
+          const nativeImage = this.cachedNativeImage;
           if (nativeImage) {
             let img = nativeImage.createFromBuffer(pngBuffer);
             if (!img.isEmpty()) {
               const targetWidth = opts?.maxWidth ?? 540;
               const imgSize = img.getSize();
               if (targetWidth > 0 && imgSize.width > targetWidth) {
-                img = img.resize({ width: targetWidth, quality: 'better' });
+                img = img.resize({ width: targetWidth, quality: 'good' });
               }
               const jpegBuf = img.toJPEG(opts?.quality ?? 72);
               const finalSize = img.getSize();
               return {
                 base64: jpegBuf.toString('base64'),
-                mimeType: 'image/jpeg',
+                mimeType: 'image/jpeg' as const,
                 width: finalSize.width || size.width,
                 height: finalSize.height || size.height,
               };
@@ -295,11 +642,20 @@ export class AndroidDriver {
 
       return {
         base64: pngBuffer.toString('base64'),
-        mimeType: 'image/png',
+        mimeType: 'image/png' as const,
         width: size.width,
         height: size.height,
       };
-    });
+    })();
+
+    this.screenshotInFlight = capturePromise;
+    try {
+      return await capturePromise;
+    } finally {
+      if (this.screenshotInFlight === capturePromise) {
+        this.screenshotInFlight = null;
+      }
+    }
   }
 
   async captureUiSnapshot(): Promise<AndroidUiSnapshot> {
@@ -360,7 +716,11 @@ export class AndroidDriver {
     const px = Math.max(0, Math.round(x));
     const py = Math.max(0, Math.round(y));
     await this.enqueue(() =>
-      this.execAdbText(['shell', 'input', 'tap', String(px), String(py)], 8000)
+      this.runInputCommand(
+        `cmd input tap ${px} ${py}`,
+        ['shell', 'input', 'tap', String(px), String(py)],
+        8000
+      )
     );
   }
 
@@ -369,7 +729,8 @@ export class AndroidDriver {
     const py = Math.max(0, Math.round(y));
     const dur = Math.max(300, Math.min(3000, Math.round(durationMs)));
     await this.enqueue(() =>
-      this.execAdbText(
+      this.runInputCommand(
+        `cmd input swipe ${px} ${py} ${px} ${py} ${dur}`,
         ['shell', 'input', 'swipe', String(px), String(py), String(px), String(py), String(dur)],
         10_000
       )
@@ -383,19 +744,15 @@ export class AndroidDriver {
     y2: number,
     durationMs = 300
   ): Promise<void> {
+    const sx1 = Math.round(x1);
+    const sy1 = Math.round(y1);
+    const sx2 = Math.round(x2);
+    const sy2 = Math.round(y2);
     const dur = Math.max(80, Math.min(2500, Math.round(durationMs)));
     await this.enqueue(() =>
-      this.execAdbText(
-        [
-          'shell',
-          'input',
-          'swipe',
-          String(Math.round(x1)),
-          String(Math.round(y1)),
-          String(Math.round(x2)),
-          String(Math.round(y2)),
-          String(dur),
-        ],
+      this.runInputCommand(
+        `cmd input swipe ${sx1} ${sy1} ${sx2} ${sy2} ${dur}`,
+        ['shell', 'input', 'swipe', String(sx1), String(sy1), String(sx2), String(sy2), String(dur)],
         10_000
       )
     );
@@ -429,24 +786,66 @@ export class AndroidDriver {
   ): Promise<void> {
     if (opts?.clear) {
       await this.enqueue(async () => {
-        // Move cursor to end, select all (Ctrl+A via keycombination on API 34), then delete
-        await this.execAdbText(['shell', 'input', 'keyevent', 'KEYCODE_MOVE_END'], 5000).catch(
-          () => undefined
-        );
-        await this.execAdbText(['shell', 'input', 'keycombination', '113', '29'], 5000).catch(
-          () => undefined
-        );
-        await this.execAdbText(['shell', 'input', 'keyevent', 'KEYCODE_DEL'], 5000).catch(
-          () => undefined
-        );
+        try {
+          await this.runFastInputShell(
+            'cmd input keyevent KEYCODE_MOVE_END; cmd input keycombination 113 29; cmd input keyevent KEYCODE_DEL',
+            6000
+          );
+        } catch {
+          // Fallback to one-shot ADB calls if persistent shell fails
+          await this.execAdbText(['shell', 'input', 'keyevent', 'KEYCODE_MOVE_END'], 5000).catch(
+            () => undefined
+          );
+          await this.execAdbText(['shell', 'input', 'keycombination', '113', '29'], 5000).catch(
+            () => undefined
+          );
+          await this.execAdbText(['shell', 'input', 'keyevent', 'KEYCODE_DEL'], 5000).catch(
+            () => undefined
+          );
+        }
       });
     }
 
-    const escaped = escapeAdbInputText(text);
-    if (escaped) {
+    if (/^[ ]+$/.test(text)) {
+      const spaceKeys = Array.from({ length: Math.min(text.length, 32) }, () => 'KEYCODE_SPACE');
       await this.enqueue(() =>
-        this.execAdbText(['shell', 'input', 'text', escaped], 12_000)
+        this.runInputCommand(
+          `cmd input keyevent ${spaceKeys.join(' ')}`,
+          ['shell', 'input', 'keyevent', ...spaceKeys],
+          8000
+        )
       );
+    } else {
+      const escaped = escapeAdbInputText(text);
+      if (escaped) {
+        const leadingDashesMatch = escaped.match(/^(-+)/);
+        if (leadingDashesMatch) {
+          const dashCount = leadingDashesMatch[1].length;
+          const rest = escaped.slice(dashCount);
+          const minusKeys = Array.from({ length: dashCount }, () => 'KEYCODE_MINUS');
+          const fastCmd = rest
+            ? `cmd input keyevent ${minusKeys.join(' ')}; cmd input text ${rest}`
+            : `cmd input keyevent ${minusKeys.join(' ')}`;
+          await this.enqueue(async () => {
+            try {
+              await this.runFastInputShell(fastCmd, 12_000);
+            } catch {
+              await this.execAdbText(['shell', 'input', 'keyevent', ...minusKeys], 8000);
+              if (rest) {
+                await this.execAdbText(['shell', 'input', 'text', rest], 12_000);
+              }
+            }
+          });
+        } else {
+          await this.enqueue(() =>
+            this.runInputCommand(
+              `cmd input text ${escaped}`,
+              ['shell', 'input', 'text', escaped],
+              12_000
+            )
+          );
+        }
+      }
     }
 
     if (opts?.pressEnter) {
@@ -455,13 +854,22 @@ export class AndroidDriver {
   }
 
   async pressKey(key: string): Promise<void> {
-    const upper = key.trim().toUpperCase();
-    const mapped =
-      KEYCODE_MAP[upper] ??
-      (upper.startsWith('KEYCODE_') || /^\d+$/.test(upper) ? upper : 'KEYCODE_ENTER');
-    await this.enqueue(() =>
-      this.execAdbText(['shell', 'input', 'keyevent', mapped], 6000)
-    );
+    const cmd = resolveAndroidKeyCommand(key);
+    await this.enqueue(() => {
+      if (cmd.kind === 'keycombination') {
+        const [a, b] = cmd.codes;
+        return this.runInputCommand(
+          `cmd input keycombination ${a} ${b}`,
+          ['shell', 'input', 'keycombination', String(a), String(b)],
+          6000
+        );
+      }
+      return this.runInputCommand(
+        `cmd input keyevent ${cmd.keycode}`,
+        ['shell', 'input', 'keyevent', cmd.keycode],
+        6000
+      );
+    });
   }
 
   async isPackageInstalled(packageName: string): Promise<boolean> {
