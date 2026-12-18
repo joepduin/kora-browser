@@ -798,23 +798,30 @@ export class AndroidDriver {
 
   async scroll(
     direction: 'up' | 'down' | 'left' | 'right',
-    fraction = 0.52
+    fraction = 0.68,
+    steps = 1
   ): Promise<void> {
     const { width, height } = await this.getScreenSize();
     const frac = Math.max(0.15, Math.min(0.85, fraction));
+    const count = Math.max(1, Math.min(4, Math.round(steps || 1)));
     const midX = Math.round(width * 0.5);
     const midY = Math.round(height * 0.5);
     const dy = Math.round(height * frac * 0.5);
     const dx = Math.round(width * frac * 0.5);
 
-    if (direction === 'down') {
-      await this.swipe(midX, Math.min(height - 120, midY + dy), midX, Math.max(140, midY - dy), 320);
-    } else if (direction === 'up') {
-      await this.swipe(midX, Math.max(140, midY - dy), midX, Math.min(height - 120, midY + dy), 320);
-    } else if (direction === 'right') {
-      await this.swipe(Math.min(width - 80, midX + dx), midY, Math.max(80, midX - dx), midY, 280);
-    } else {
-      await this.swipe(Math.max(80, midX - dx), midY, Math.min(width - 80, midX + dx), midY, 280);
+    for (let i = 0; i < count; i++) {
+      if (direction === 'down') {
+        await this.swipe(midX, Math.min(height - 120, midY + dy), midX, Math.max(140, midY - dy), 260);
+      } else if (direction === 'up') {
+        await this.swipe(midX, Math.max(140, midY - dy), midX, Math.min(height - 120, midY + dy), 260);
+      } else if (direction === 'right') {
+        await this.swipe(Math.min(width - 80, midX + dx), midY, Math.max(80, midX - dx), midY, 240);
+      } else {
+        await this.swipe(Math.max(80, midX - dx), midY, Math.min(width - 80, midX + dx), midY, 240);
+      }
+      if (i < count - 1) {
+        await sleep(80);
+      }
     }
   }
 
@@ -823,12 +830,11 @@ export class AndroidDriver {
     opts?: { clear?: boolean; pressEnter?: boolean }
   ): Promise<void> {
     if (opts?.clear) {
+      const delBurst = Array.from({ length: 16 }, () => 'KEYCODE_DEL').join(' ');
+      const clearFastCmd = `cmd input keyevent KEYCODE_MOVE_END; cmd input keycombination 113 29; cmd input keyevent KEYCODE_DEL ${delBurst}`;
       await this.enqueue(async () => {
         try {
-          await this.runFastInputShell(
-            'cmd input keyevent KEYCODE_MOVE_END; cmd input keycombination 113 29; cmd input keyevent KEYCODE_DEL',
-            6000
-          );
+          await this.runFastInputShell(clearFastCmd, 6000);
         } catch {
           // Fallback to one-shot ADB calls if persistent shell fails
           await this.execAdbText(['shell', 'input', 'keyevent', 'KEYCODE_MOVE_END'], 5000).catch(
@@ -837,9 +843,10 @@ export class AndroidDriver {
           await this.execAdbText(['shell', 'input', 'keycombination', '113', '29'], 5000).catch(
             () => undefined
           );
-          await this.execAdbText(['shell', 'input', 'keyevent', 'KEYCODE_DEL'], 5000).catch(
-            () => undefined
-          );
+          await this.execAdbText(
+            ['shell', 'input', 'keyevent', 'KEYCODE_DEL', ...Array.from({ length: 16 }, () => 'KEYCODE_DEL')],
+            6000
+          ).catch(() => undefined);
         }
       });
     }

@@ -122,7 +122,7 @@ describe('AndroidDriver fast input & key helpers', () => {
     expect(
       writtenShellCommands.some((c) =>
         c.includes(
-          'cmd input keyevent KEYCODE_MOVE_END; cmd input keycombination 113 29; cmd input keyevent KEYCODE_DEL'
+          'cmd input keyevent KEYCODE_MOVE_END; cmd input keycombination 113 29; cmd input keyevent KEYCODE_DEL KEYCODE_DEL'
         )
       )
     ).toBe(true);
@@ -167,6 +167,14 @@ describe('AndroidDriver fast input & key helpers', () => {
       'pm grant com.iproyal.android android.permission.ACCESS_COARSE_LOCATION'
     );
 
+    driver.dispose();
+  });
+
+  it('executes multi-step scrolls in a single scroll(direction, fraction, steps) call', async () => {
+    const driver = new AndroidDriver({ adbPath: 'adb', serial: 'emulator-5554' });
+    await driver.scroll('down', 0.68, 2);
+    const swipeCmds = writtenShellCommands.filter((c) => c.includes('cmd input swipe '));
+    expect(swipeCmds).toHaveLength(2);
     driver.dispose();
   });
 });

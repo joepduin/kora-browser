@@ -132,7 +132,8 @@ export interface AndroidDriverLike {
   tap(x: number, y: number, speedMode?: AgentSpeedMode): Promise<void>;
   longPress(x: number, y: number, durationMs?: number): Promise<void>;
   swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): Promise<void>;
-  scroll(direction: 'up' | 'down' | 'left' | 'right', fraction?: number): Promise<void>;
+  scroll(direction: 'up' | 'down' | 'left' | 'right', fraction?: number, steps?: number): Promise<void>;
+  getForegroundApp?(): Promise<{ packageName: string; activityName?: string }>;
   typeText(text: string, opts?: { clear?: boolean; pressEnter?: boolean }): Promise<void>;
   pressKey(key: string): Promise<void>;
   openApp(appOrPackage: string): Promise<{ packageName: string; openedPlayStore?: boolean }>;
@@ -474,6 +475,10 @@ const ANDROID_TOOLS: OpenAIToolDefinition[] = [
                     'Toets voor press_key: enter, backspace, delete, tab, back, home, select_all, up, down, left, right.',
                 },
                 direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+                steps: {
+                  type: 'integer',
+                  description: 'Aantal scroll-stappen (1-4) voor swipe met direction.',
+                },
                 x: { type: 'number' },
                 y: { type: 'number' },
                 x2: { type: 'number' },
@@ -1273,7 +1278,7 @@ export class AgentOrchestrator {
       );
       if (this.android) {
         lines.push(
-          '12. GEDEELDE ANDROID TELEFOON (GOOGLE PLAY STORE): Alle agents delen 1 virtuele telefoon (automatisch vergrendeld tijdens gebruik). Gebruik android_screen / android_actions / android_fill_credential om apps via Google Play Store te installeren (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram) en mobiele enquêtes uit te voeren. Typ tekst met android_actions(type="type", text="...", element_id=... of (x,y), of zonder doel in het actieve invoerveld; clear/press_enter optioneel) en stuur toetsen met press_key (enter, backspace, tab, back, home, select_all). Vraag de gebruiker pas om hulp als Google-inloggen/Play Store verificatie ontbreekt; geef de telefoon vrij met android_screen(action="release") of bij overstap naar de desktop-browser.'
+          '12. GEDEELDE ANDROID TELEFOON (GOOGLE PLAY STORE): Alle agents delen 1 virtuele telefoon (automatisch vergrendeld tijdens gebruik). Gebruik android_screen / android_actions / android_fill_credential om apps via Google Play Store te installeren (bijv. Pawns.app = com.iproyal.android, WhatsApp, Instagram) en mobiele enquêtes uit te voeren. Combineer acties in één android_actions-batch (bijv. tap + swipe(direction="down", steps=2)) om stappen te besparen; vraag geen android_screen(screenshot) aan als [ELEMENTEN] de knoppen al toont. Typ tekst met android_actions(type="type", text="...", element_id=... of (x,y), of zonder doel in het actieve invoerveld; clear/press_enter optioneel) en stuur toetsen met press_key (enter, backspace, tab, back, home, select_all). Na 3+ opeenvolgende screenouts op hetzelfde portaal: meld de gebruiker netjes welke enquêtes niet kwalificeerden i.p.v. eindeloos door te klikken. Vraag de gebruiker pas om hulp als Google-inloggen/Play Store verificatie ontbreekt; geef de telefoon vrij met android_screen(action="release") of bij overstap naar de desktop-browser.'
         );
       }
 
@@ -2091,6 +2096,25 @@ export class AgentOrchestrator {
       );
 
       if (prevSnapshot) {
+        const accordionRows = prevSnapshot.elements.filter((e) => e.isAccordionRow);
+        if (accordionRows.length > 0) {
+          const accKey = `${prevSnapshot.url}::${prevSnapshot.headings[0] ?? ''}`;
+          const doneLabels = answeredAccordionRows.get(accKey);
+          if (doneLabels && doneLabels.size > 0) {
+            const stillUnmarked = accordionRows
+              .filter(
+                (r) =>
+                  !r.answeredValue &&
+                  doneLabels.has(r.label.replace(/\s+\d+$/, '').trim().toLowerCase())
+              )
+              .map((r) => `[${r.id}] "${r.label}"`);
+            if (stillUnmarked.length > 0) {
+              parts.push(
+                `[REEDS INGEVULDE ACCORDION-RIJEN — OPEN DEZE NIET OPNIEUW]\n${stillUnmarked.join(', ')}`
+              );
+            }
+          }
+        }
         if (useCompactDiff && lastDiffResult) {
           parts.push(lastDiffResult.text);
         } else {
@@ -2160,6 +2184,8 @@ export class AgentOrchestrator {
     const completenessGuardFingerprints = new Set<string>();
     const pathAutoAdvance = new Map<string, 'auto' | 'manual'>();
     const attemptedSurveyCards = new Set<string>();
+    const answeredAccordionRows = new Map<string, Set<string>>();
+    let lastAndroidScreenshotFp = '';
     let lastOpenedSurveyCardLabel = '';
     let lastAlertsKey = '';
     let lastMatrixKey = '';
@@ -2620,6 +2646,12 @@ export class AgentOrchestrator {
             const actions = Array.isArray(args.actions)
               ? (args.actions as Array<Record<string, unknown>>)
               : [];
+            if (actions.length === 0) {
+              stepOk = false;
+              stepSummary = 'Lege browser-acties geweigerd';
+              toolOutput =
+                'FOUT: batch_actions kreeg een lege actions-lijst. Stuur minimaal één concrete actie (click, click_text, type, select, check, scroll, wait).';
+            } else {
             const note = typeof args.note === 'string' ? args.note : '';
             this.setRunStatus(opts.ctrl, 'running', note || `${actions.length} browser-acties uitvoeren…`);
             driver = this.browser.getCdpDriver(agentId);
@@ -2808,12 +2840,17 @@ export class AgentOrchestrator {
                 } else if (
                   actType === 'click' &&
                   elId === undefined &&
-                  typeof act.x === 'number' &&
-                  typeof act.y === 'number' &&
+                  parseNumericField(act.x) !== undefined &&
+                  parseNumericField(act.y) !== undefined &&
                   driver.clickCoords
                 ) {
-                  await driver.clickCoords(act.x, act.y, opts.profile.speedMode);
-                  results.push(`click(${act.x},${act.y}) ok`);
+                  const cx = parseNumericField(act.x)!;
+                  const cy = parseNumericField(act.y)!;
+                  await driver.clickCoords(cx, cy, opts.profile.speedMode);
+                  results.push(`click(${cx},${cy}) ok`);
+                } else if (actType === 'click') {
+                  batchHadError = true;
+                  results.push('FOUT bij click: click vereist element_id, text of (x, y)');
                 } else if (actType === 'click_text' && driver.clickByText) {
                   const clickedLabel = await driver.clickByText(
                     String(act.text ?? act.value ?? ''),
@@ -2830,11 +2867,13 @@ export class AgentOrchestrator {
                 } else if (
                   actType === 'click_coords' &&
                   driver.clickCoords &&
-                  typeof act.x === 'number' &&
-                  typeof act.y === 'number'
+                  parseNumericField(act.x) !== undefined &&
+                  parseNumericField(act.y) !== undefined
                 ) {
-                  await driver.clickCoords(act.x, act.y, opts.profile.speedMode);
-                  results.push(`click_coords(${act.x},${act.y}) ok`);
+                  const cx = parseNumericField(act.x)!;
+                  const cy = parseNumericField(act.y)!;
+                  await driver.clickCoords(cx, cy, opts.profile.speedMode);
+                  results.push(`click_coords(${cx},${cy}) ok`);
                 } else if (actType === 'type' && elId !== undefined) {
                   const txt = String(act.text ?? act.value ?? '');
                   const targetEl = prevSnapshot?.elements.find((e) => e.id === elId);
@@ -2940,6 +2979,28 @@ export class AgentOrchestrator {
                     lastAnswerElId = elId;
                   }
                 }
+                if (prevSnapshot) {
+                  const clickedMeta = elId !== undefined
+                    ? prevSnapshot.elements.find((e) => e.id === elId)
+                    : undefined;
+                  if (!clickedMeta?.isAccordionRow) {
+                    const openAccordions = prevSnapshot.elements.filter(
+                      (e) => e.isAccordionRow && e.expanded
+                    );
+                    if (openAccordions.length > 0) {
+                      const accKey = `${prevSnapshot.url}::${prevSnapshot.headings[0] ?? ''}`;
+                      let set = answeredAccordionRows.get(accKey);
+                      if (!set) {
+                        set = new Set<string>();
+                        answeredAccordionRows.set(accKey, set);
+                      }
+                      for (const row of openAccordions) {
+                        const normLabel = row.label.replace(/\s+\d+$/, '').trim().toLowerCase();
+                        if (normLabel) set.add(normLabel);
+                      }
+                    }
+                  }
+                }
               }
 
               const pacingMs =
@@ -3041,6 +3102,7 @@ export class AgentOrchestrator {
                 lastStatusNote = `[Gebruiker hervat: ${userNote}]`;
               }
               toolOutput += `\n[Gebruiker hervat${userNote ? `: ${userNote}` : ''}]`;
+            }
             }
           } else if (name === 'navigate') {
             if (usedAndroidInRun) {
@@ -3272,14 +3334,37 @@ export class AgentOrchestrator {
                 const notifs = await aDrv.readNotifications();
                 stepSummary = `${notifs.length} Android melding(en)`;
                 toolOutput = JSON.stringify(notifs.slice(0, 20));
+              } else if (action === 'screenshot') {
+                this.setRunStatus(opts.ctrl, 'running', 'Android screenshot maken…');
+                const aDrv = await ensureAndroidDriver('Android screenshot maken');
+                lastAndroidDriver = aDrv;
+                const pkgName =
+                  lastAndroidSnapshot?.packageName ||
+                  (await aDrv.getForegroundApp?.().then((fg) => fg.packageName).catch(() => '')) ||
+                  'android';
+                const currentFp = lastAndroidSnapshot?.fingerprint ?? pkgName;
+                const sameScreenRetry = Boolean(currentFp && lastAndroidScreenshotFp === currentFp);
+                const shot = await aDrv.captureScreenshot({
+                  maxWidth: sameScreenRetry ? 640 : 540,
+                  quality: sameScreenRetry ? 78 : 72,
+                });
+                lastAndroidScreenshotFp = currentFp;
+                pendingScreenshots = [
+                  {
+                    base64: shot.base64,
+                    label: `Android (${pkgName}, ${shot.width}x${shot.height})`,
+                  },
+                ];
+                pendingScreenshotDetail = sameScreenRetry ? 'high' : 'low';
+                pendingScreenshotNote =
+                  'Actueel Android telefoonscherm. Tik op basis van element_id of coördinaten (x, y).';
+                pendingTileCount = 1;
+                isScreenshotStep = true;
+                stepTileCount = 1;
+                stepSummary = `Android screenshot (${pkgName})`;
+                toolOutput = `Android screenshot (${pkgName}, ${shot.width}x${shot.height}) vastgelegd en bijgevoegd.`;
               } else {
-                this.setRunStatus(
-                  opts.ctrl,
-                  'running',
-                  action === 'screenshot'
-                    ? 'Android screenshot maken…'
-                    : 'Android telefoonscherm inspecteren…'
-                );
+                this.setRunStatus(opts.ctrl, 'running', 'Android telefoonscherm inspecteren…');
                 const aDrv = await ensureAndroidDriver('Android scherm inspecteren');
                 lastAndroidDriver = aDrv;
                 const snap = await aDrv.captureUiSnapshot();
@@ -3287,44 +3372,26 @@ export class AgentOrchestrator {
                 if (!lastAndroidFingerprint) {
                   lastAndroidFingerprint = snap.fingerprint;
                 }
-                if (action === 'screenshot') {
-                  const shot = await aDrv.captureScreenshot({ maxWidth: 640, quality: 80 });
-                  pendingScreenshots = [
-                    {
-                      base64: shot.base64,
-                      label: `Android (${snap.packageName}, ${shot.width}x${shot.height})`,
-                    },
-                  ];
-                  pendingScreenshotDetail = 'high';
-                  pendingScreenshotNote =
-                    'Actueel Android telefoonscherm. Tik op basis van element_id of coördinaten (x, y).';
-                  pendingTileCount = 1;
-                  isScreenshotStep = true;
-                  stepTileCount = 1;
-                  stepSummary = `Android screenshot (${snap.packageName})`;
-                  toolOutput = `Android screenshot (${snap.packageName}, ${shot.width}x${shot.height}) vastgelegd en bijgevoegd.`;
-                } else {
-                  if (
-                    isAndroidScreenVisualOnly(snap) &&
-                    !autoScreenshotFingerprints.has(`android:${snap.fingerprint}`)
-                  ) {
-                    autoScreenshotFingerprints.add(`android:${snap.fingerprint}`);
-                    try {
-                      const shot = await aDrv.captureScreenshot({ maxWidth: 640, quality: 75 });
-                      pendingScreenshots = [
-                        { base64: shot.base64, label: `Android visueel scherm (${snap.packageName})` },
-                      ];
-                      pendingScreenshotDetail = 'high';
-                      pendingScreenshotNote =
-                        'Android-scherm bevat weinig/geen toegankelijkheidstekst of toont een WebView. Gebruik de screenshot om knoppen/opties te lezen.';
-                      pendingTileCount = 1;
-                    } catch {
-                      // ignore screenshot failure
-                    }
+                if (
+                  isAndroidScreenVisualOnly(snap) &&
+                  !autoScreenshotFingerprints.has(`android:${snap.fingerprint}`)
+                ) {
+                  autoScreenshotFingerprints.add(`android:${snap.fingerprint}`);
+                  try {
+                    const shot = await aDrv.captureScreenshot({ maxWidth: 640, quality: 75 });
+                    pendingScreenshots = [
+                      { base64: shot.base64, label: `Android visueel scherm (${snap.packageName})` },
+                    ];
+                    pendingScreenshotDetail = 'high';
+                    pendingScreenshotNote =
+                      'Android-scherm bevat weinig/geen toegankelijkheidstekst of toont een WebView. Gebruik de screenshot om knoppen/opties te lezen.';
+                    pendingTileCount = 1;
+                  } catch {
+                    // ignore screenshot failure
                   }
-                  stepSummary = `Android UI geïnspecteerd (${snap.packageName})`;
-                  toolOutput = `Android scherm vernieuwd (${snap.packageName}, ${snap.elements.length} elementen).`;
                 }
+                stepSummary = `Android UI geïnspecteerd (${snap.packageName})`;
+                toolOutput = `Android scherm vernieuwd (${snap.packageName}, ${snap.elements.length} elementen).`;
               }
             }
           } else if (name === 'android_actions') {
@@ -3336,6 +3403,12 @@ export class AgentOrchestrator {
               const actions = Array.isArray(args.actions)
                 ? (args.actions as Array<Record<string, unknown>>)
                 : [];
+              if (actions.length === 0) {
+                stepOk = false;
+                stepSummary = 'Lege telefoon-acties geweigerd';
+                toolOutput =
+                  'FOUT: android_actions kreeg een lege actions-lijst. Stuur minimaal één concrete actie (tap, tap_text, type, swipe, press_key, open_app).';
+              } else {
               const note = typeof args.note === 'string' ? args.note : '';
               this.setRunStatus(
                 opts.ctrl,
@@ -3468,8 +3541,14 @@ export class AgentOrchestrator {
                         act.direction === 'right'
                           ? act.direction
                           : 'down';
-                      await aDrv.scroll(dir);
-                      results.push(`scroll(${dir})`);
+                      const scrollSteps = Math.max(
+                        1,
+                        Math.min(4, Math.round(parseNumericField(act.steps) ?? 1))
+                      );
+                      await aDrv.scroll(dir, 0.68, scrollSteps);
+                      results.push(
+                        scrollSteps > 1 ? `scroll(${dir} x${scrollSteps})` : `scroll(${dir})`
+                      );
                     }
                   } else if (actType === 'press_key') {
                     mutatesScreen = true;
@@ -3520,7 +3599,7 @@ export class AgentOrchestrator {
               }
 
               if (mutatesScreen) {
-                await sleep(320);
+                await sleep(180);
               }
               const freshSnap = await aDrv.captureUiSnapshot();
               lastAndroidSnapshot = freshSnap;
@@ -3549,6 +3628,7 @@ export class AgentOrchestrator {
               if (batchHadError) stepOk = false;
               stepSummary = note || `${results.length} telefoon-actie(s): ${freshSnap.packageName}`;
               toolOutput = `Android acties (${freshSnap.packageName}): ${results.join('; ')}.`;
+              }
             }
           } else if (name === 'android_fill_credential') {
             if (!this.android) {

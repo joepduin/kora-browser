@@ -430,6 +430,8 @@ describe('DomDistiller', () => {
     expect(() => new Function(script)).not.toThrow();
     expect(script).toContain('hasImageOnlyChoices');
     expect(script).toContain('isAccordionRow');
+    expect(script).toContain('SelectedCount');
+    expect(script).toContain('parentElement.nextElementSibling');
 
     const host = makeSnapshot({ hasVisualChoices: false, hasImageOnlyChoices: undefined });
     const child = makeSnapshot({

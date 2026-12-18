@@ -4485,5 +4485,233 @@ describe('AgentOrchestrator', () => {
 
     androidManager.destroy();
   });
+
+  it('skips uiautomator dump on android_screen screenshot, rejects empty actions, and passes multi-step scroll', async () => {
+    const dir = makeTempDir();
+    const secretBox = new SecretBox(dir);
+    const dataStore = new DataStore(dir, secretBox, false);
+    const vaultStore = new VaultStore(dir, secretBox);
+
+    let uiDumpCalls = 0;
+    let screenshotCalls = 0;
+    let scrolled = false;
+    const scrollCalls: Array<{ direction: string; fraction?: number; steps?: number }> = [];
+
+    const makeSnap = (): AndroidUiSnapshot => ({
+      packageName: 'com.iproyal.android',
+      screenWidth: 1080,
+      screenHeight: 2400,
+      elements: [
+        {
+          id: 1,
+          role: 'button',
+          label: 'Surveys',
+          text: 'Surveys',
+          contentDesc: '',
+          resourceId: 'com.iproyal.android:id/surveys',
+          className: 'android.widget.Button',
+          packageName: 'com.iproyal.android',
+          bounds: { x: 100, y: 200, w: 300, h: 90, cx: 250, cy: 245 },
+          clickable: true,
+          checked: false,
+          focused: false,
+          scrollable: true,
+          isPassword: false,
+          enabled: true,
+        },
+      ],
+      textBlocks: ['Surveys'],
+      hasScrollable: true,
+      hasWebView: true,
+      visualOnly: false,
+      fingerprint: scrolled ? 'pawns-list-scrolled-fp' : 'pawns-list-fp',
+      capturedAt: Date.now(),
+    });
+
+    const mockDriver = {
+      serial: 'emulator-5554',
+      async getScreenSize() {
+        return { width: 1080, height: 2400 };
+      },
+      async getForegroundApp() {
+        return { packageName: 'com.iproyal.android' };
+      },
+      async captureUiSnapshot() {
+        uiDumpCalls++;
+        return makeSnap();
+      },
+      async captureScreenshot() {
+        screenshotCalls++;
+        return {
+          base64: Buffer.from('jpeg').toString('base64'),
+          mimeType: 'image/jpeg' as const,
+          width: 540,
+          height: 1200,
+        };
+      },
+      async openApp() {
+        return { packageName: 'com.iproyal.android', openedPlayStore: false };
+      },
+      async openPlayStore() {},
+      async openUrl() {},
+      async listInstalledApps() {
+        return [];
+      },
+      async readNotifications() {
+        return [];
+      },
+      async fillCredentialLocally() {
+        return { filledUsername: false, filledPassword: false, submitted: false };
+      },
+      async tap() {},
+      async longPress() {},
+      async swipe() {},
+      async scroll(direction: 'up' | 'down' | 'left' | 'right', fraction?: number, steps?: number) {
+        scrolled = true;
+        scrollCalls.push({ direction, fraction, steps });
+      },
+      async typeText() {},
+      async pressKey() {},
+      dispose() {},
+    } as unknown as AndroidDriver;
+
+    const androidManager = new SharedAndroidManager({
+      dataDir: dir,
+      mockDriver,
+    });
+
+    let turn = 0;
+    const { url, capturedPayloads } = await startMockOpenAIServer(() => {
+      turn++;
+      if (turn === 1) {
+        return {
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    id: 'c_inspect',
+                    type: 'function',
+                    function: { name: 'android_screen', arguments: JSON.stringify({ action: 'inspect' }) },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (turn === 2) {
+        return {
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    id: 'c_shot',
+                    type: 'function',
+                    function: { name: 'android_screen', arguments: JSON.stringify({ action: 'screenshot' }) },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (turn === 3) {
+        return {
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    id: 'c_empty',
+                    type: 'function',
+                    function: { name: 'android_actions', arguments: JSON.stringify({ actions: [] }) },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (turn === 4) {
+        return {
+          choices: [
+            {
+              message: {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    id: 'c_scroll2',
+                    type: 'function',
+                    function: {
+                      name: 'android_actions',
+                      arguments: JSON.stringify({
+                        note: 'Scroll omlaag',
+                        actions: [{ type: 'swipe', direction: 'down', steps: 2 }],
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      return {
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              tool_calls: [
+                {
+                  id: 'c_done',
+                  type: 'function',
+                  function: { name: 'finish_task', arguments: JSON.stringify({ summary: 'Klaar' }) },
+                },
+              ],
+            },
+          },
+        ],
+      };
+    });
+
+    const prov = dataStore.saveProvider({
+      name: 'Mock',
+      preset: 'custom',
+      baseUrl: url,
+      apiKey: 'k',
+      models: ['worker-mini'],
+      enabled: true,
+    });
+    dataStore.updateSettings({ activeProviderId: prov.id, defaultModel: 'worker-mini' });
+    const agent = dataStore.createAgent({ name: 'Bram', role: 'Phone', speedMode: 'fast' });
+    const chat = dataStore.listChats(agent.profile.id)[0];
+
+    const orch = new AgentOrchestrator(dataStore, vaultStore, makeMockBrowser().backend, {
+      onChatStream: () => {},
+      onAgentStatus: () => {},
+      onMemoryUpdated: () => {},
+      onTokenUsage: () => {},
+    }, androidManager);
+
+    await orch.sendMessage({
+      agentId: agent.profile.id,
+      chatId: chat.id,
+      content: 'Check telefoon snelheid',
+      mode: 'browser',
+    });
+
+    // 1 dump for turn 1 inspect + 1 dump for turn 4 android_actions; 0 dumps for turn 2 screenshot & turn 3 empty actions!
+    expect(uiDumpCalls).toBe(2);
+    expect(screenshotCalls).toBe(1);
+    expect(JSON.stringify(capturedPayloads[2])).toContain('"detail":"low"');
+    expect(scrollCalls).toEqual([{ direction: 'down', fraction: 0.68, steps: 2 }]);
+
+    androidManager.destroy();
+  });
 });
 
