@@ -82,11 +82,7 @@ function createWindow(dataDir: string): void {
 
   sharedAndroidManager = new SharedAndroidManager({
     dataDir,
-    initialShowWindow: initialSettings.androidShowWindow ?? false,
     onStatusChanged: (st) => sendToRenderer(IPC.EVENT_ANDROID_STATUS, st),
-    onShowWindowChanged: (showWin) => {
-      dataStore.updateSettings({ androidShowWindow: showWin });
-    },
   });
 
   orchestrator = new AgentOrchestrator(
@@ -342,9 +338,6 @@ function createWindow(dataDir: string): void {
   ipcMain.handle(IPC.ANDROID_SETUP, () => sharedAndroidManager?.setupManagedPhone());
   ipcMain.handle(IPC.ANDROID_START, () => sharedAndroidManager?.startPhone());
   ipcMain.handle(IPC.ANDROID_STOP, () => sharedAndroidManager?.stopPhone());
-  ipcMain.handle(IPC.ANDROID_SET_SHOW_WINDOW, (_e, showWindow: boolean) =>
-    sharedAndroidManager?.setShowWindow(Boolean(showWindow))
-  );
   ipcMain.handle(IPC.ANDROID_SCREENSHOT, () => sharedAndroidManager?.captureScreenFrame() ?? null);
   ipcMain.handle(IPC.ANDROID_TAP, (_e, x: number, y: number) =>
     sharedAndroidManager?.userTap(x, y)

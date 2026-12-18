@@ -2,15 +2,17 @@ import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const writtenShellCommands: string[] = [];
+const execFileCalls: Array<{ exe: string; args: string[] }> = [];
 
 vi.mock('node:child_process', () => {
   return {
     execFile(
-      _exe: string,
-      _args: string[],
+      exe: string,
+      args: string[],
       _options: unknown,
       cb?: (err: Error | null, stdout: string, stderr: string) => void
     ) {
+      execFileCalls.push({ exe, args });
       const callback = typeof _options === 'function' ? (_options as typeof cb) : cb;
       callback?.(null, '', '');
     },
@@ -53,12 +55,15 @@ vi.mock('node:child_process', () => {
 
 import {
   AndroidDriver,
+  DEFAULT_ANDROID_LOCATION,
+  formatEmulatorGeoFixCommand,
   parseEmulatorConsolePort,
   resolveAndroidKeyCommand,
 } from '../src/main/android/AndroidDriver';
 
 afterEach(() => {
   writtenShellCommands.length = 0;
+  execFileCalls.length = 0;
 });
 
 describe('AndroidDriver fast input & key helpers', () => {
@@ -128,6 +133,38 @@ describe('AndroidDriver fast input & key helpers', () => {
     ).toBe(true);
     expect(writtenShellCommands.some((c) => c.includes('cmd input keyevent KEYCODE_ENTER'))).toBe(
       true
+    );
+
+    driver.dispose();
+  });
+
+  it('defaults GPS location to Aan de Kromme Sloot 50, Uitgeest and formats geo fix with longitude first', async () => {
+    expect(DEFAULT_ANDROID_LOCATION.label).toBe('Aan de Kromme Sloot 50, 1911 LT Uitgeest');
+    expect(DEFAULT_ANDROID_LOCATION.latitude).toBe(52.512812);
+    expect(DEFAULT_ANDROID_LOCATION.longitude).toBe(4.705896);
+
+    expect(formatEmulatorGeoFixCommand(52.512812, 4.705896, 1, 12)).toBe(
+      'geo fix 4.705896 52.512812 1 12'
+    );
+
+    // Use unused port 59999 so TCP console falls back cleanly to adb emu geo fix
+    const driver = new AndroidDriver({ adbPath: 'adb', serial: 'emulator-59999' });
+    const ok = await driver.setGeoLocation();
+    expect(ok).toBe(true);
+    expect(
+      execFileCalls.some(
+        (c) =>
+          c.args.join(' ') === '-s emulator-59999 emu geo fix 4.705896 52.512812 1 12'
+      )
+    ).toBe(true);
+
+    await driver.grantLocationPermissions('com.iproyal.android');
+    const grantCall = execFileCalls.find((c) => c.args.includes('shell'));
+    expect(grantCall?.args.join(' ')).toContain(
+      'pm grant com.iproyal.android android.permission.ACCESS_FINE_LOCATION'
+    );
+    expect(grantCall?.args.join(' ')).toContain(
+      'pm grant com.iproyal.android android.permission.ACCESS_COARSE_LOCATION'
     );
 
     driver.dispose();

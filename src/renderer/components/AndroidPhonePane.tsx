@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   Circle,
   Download,
-  ExternalLink,
   Home,
   Info,
   Loader2,
@@ -382,21 +381,6 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
         </div>
 
         <div className="phone-toolbar-actions">
-          <button
-            type="button"
-            className={`icon-btn phone-pill-btn ${status?.showWindow ? 'active' : ''}`}
-            disabled={!status?.installed || busyAction !== null}
-            onClick={() =>
-              void runAction('window', () =>
-                window.kora.android.setShowWindow(!(status?.showWindow ?? false))
-              )
-            }
-            title="Toon of verberg het losse telefoonvenster"
-          >
-            <ExternalLink size={13} />
-            <span>Los venster</span>
-          </button>
-
           {status?.running || status?.state === 'starting' ? (
             <button
               type="button"
@@ -606,7 +590,7 @@ export const AndroidPhonePane: React.FC<AndroidPhonePaneProps> = ({
                 <Info size={13} />
                 <span>
                   Klik op het scherm om direct met je laptop-toetsenbord te typen (incl. Ctrl+V,
-                  Enter, Backspace), of open &ldquo;Los venster&rdquo; voor 60 FPS.
+                  Enter, Backspace). Locatie staat ingesteld op Aan de Kromme Sloot 50, Uitgeest.
                 </span>
                 <button
                   type="button"

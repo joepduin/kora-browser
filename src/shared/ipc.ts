@@ -45,7 +45,6 @@ export const IPC = {
   ANDROID_SETUP: 'android:setup',
   ANDROID_START: 'android:start',
   ANDROID_STOP: 'android:stop',
-  ANDROID_SET_SHOW_WINDOW: 'android:setShowWindow',
   ANDROID_SCREENSHOT: 'android:screenshot',
   ANDROID_TAP: 'android:tap',
   ANDROID_SWIPE: 'android:swipe',

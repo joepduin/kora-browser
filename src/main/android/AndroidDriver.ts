@@ -82,6 +82,24 @@ export function resolveAndroidKeyCommand(key: string): ResolvedAndroidKeyCommand
   return { kind: 'keyevent', keycode };
 }
 
+export const DEFAULT_ANDROID_LOCATION = {
+  label: 'Aan de Kromme Sloot 50, 1911 LT Uitgeest',
+  latitude: 52.512812,
+  longitude: 4.705896,
+  altitudeMeters: 1,
+  satellites: 12,
+} as const;
+
+export function formatEmulatorGeoFixCommand(
+  lat: number,
+  lon: number,
+  altitudeMeters = DEFAULT_ANDROID_LOCATION.altitudeMeters,
+  satellites = DEFAULT_ANDROID_LOCATION.satellites
+): string {
+  // Emulator console expects longitude first, latitude second.
+  return `geo fix ${lon.toFixed(6)} ${lat.toFixed(6)} ${Math.round(altitudeMeters)} ${Math.round(satellites)}`;
+}
+
 export function parseEmulatorConsolePort(serial: string): number | null {
   const m = serial.trim().match(/^emulator-(\d+)$/);
   if (!m) return null;
@@ -203,29 +221,49 @@ class EmulatorConsoleClient {
     }
   }
 
-  captureScreenshotPng(timeoutMs = 4000): Promise<Buffer | null> {
+  private runSerialized<T>(
+    command: string,
+    timeoutMs: number,
+    onOk: () => Promise<T> | T,
+    fallback: T
+  ): Promise<T> {
     const run = this.queue.then(async () => {
       try {
         const sock = await this.ensureConnected();
-        if (!sock) return null;
+        if (!sock) return fallback;
         const replyPromise = this.readConsoleReply(sock, timeoutMs);
-        const safePath = this.tmpPngPath.includes(' ')
-          ? `"${this.tmpPngPath}"`
-          : this.tmpPngPath;
-        sock.write(`screenrecord screenshot ${safePath}\r\n`);
+        sock.write(`${command}\r\n`);
         const reply = await replyPromise;
         if (!/(?:^|\r?\n)OK\r?\n/.test(reply)) {
-          return null;
+          return fallback;
         }
-        const buf = await fs.promises.readFile(this.tmpPngPath);
-        return buf.length > 0 ? buf : null;
+        return await onOk();
       } catch {
         this.resetSocket();
-        return null;
+        return fallback;
       }
     });
-    this.queue = run.catch(() => null);
+    this.queue = run.catch(() => fallback);
     return run;
+  }
+
+  sendCommand(command: string, timeoutMs = 3000): Promise<boolean> {
+    return this.runSerialized(command, timeoutMs, () => true, false);
+  }
+
+  captureScreenshotPng(timeoutMs = 4000): Promise<Buffer | null> {
+    const safePath = this.tmpPngPath.includes(' ')
+      ? `"${this.tmpPngPath}"`
+      : this.tmpPngPath;
+    return this.runSerialized(
+      `screenrecord screenshot ${safePath}`,
+      timeoutMs,
+      async () => {
+        const buf = await fs.promises.readFile(this.tmpPngPath);
+        return buf.length > 0 ? buf : null;
+      },
+      null
+    );
   }
 
   dispose(): void {
@@ -910,12 +948,56 @@ export class AndroidDriver {
     );
   }
 
+  async setGeoLocation(
+    lat = DEFAULT_ANDROID_LOCATION.latitude,
+    lon = DEFAULT_ANDROID_LOCATION.longitude,
+    altitudeMeters = DEFAULT_ANDROID_LOCATION.altitudeMeters,
+    satellites = DEFAULT_ANDROID_LOCATION.satellites
+  ): Promise<boolean> {
+    const cmd = formatEmulatorGeoFixCommand(lat, lon, altitudeMeters, satellites);
+    if (this.consoleClient) {
+      const ok = await this.consoleClient.sendCommand(cmd, 3000);
+      if (ok) return true;
+    }
+    try {
+      await this.execAdbText(
+        [
+          'emu',
+          'geo',
+          'fix',
+          lon.toFixed(6),
+          lat.toFixed(6),
+          String(Math.round(altitudeMeters)),
+          String(Math.round(satellites)),
+        ],
+        5000
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async grantLocationPermissions(packageName: string): Promise<void> {
+    const pkg = packageName.trim();
+    if (!/^[a-zA-Z0-9_.]+$/.test(pkg)) return;
+    await this.execAdbText(
+      [
+        'shell',
+        `pm grant ${pkg} android.permission.ACCESS_FINE_LOCATION 2>/dev/null; pm grant ${pkg} android.permission.ACCESS_COARSE_LOCATION 2>/dev/null; true`,
+      ],
+      4000
+    ).catch(() => undefined);
+  }
+
   async openApp(
     appOrPackage: string
   ): Promise<{ packageName: string; openedPlayStore?: boolean }> {
     const pkg = resolveAndroidAppPackage(appOrPackage);
     const installed = await this.isPackageInstalled(pkg);
     if (installed) {
+      await this.grantLocationPermissions(pkg).catch(() => undefined);
+      await this.setGeoLocation().catch(() => undefined);
       await this.enqueue(() =>
         this.execAdbText(
           ['shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1'],
@@ -942,6 +1024,7 @@ export class AndroidDriver {
   async openUrl(url: string): Promise<void> {
     const clean = url.trim();
     if (!clean) return;
+    await this.setGeoLocation().catch(() => undefined);
     await this.enqueue(() =>
       this.execAdbText(
         ['shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', clean],

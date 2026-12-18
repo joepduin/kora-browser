@@ -137,14 +137,11 @@ describe('SharedAndroidManager', () => {
     manager.destroy();
   });
 
-  it('returns native screen dimensions in captureScreenFrame and persists setShowWindow', async () => {
+  it('returns native screen dimensions in captureScreenFrame without showWindow option', async () => {
     const dir = makeTempDir();
-    const persistedWindowStates: boolean[] = [];
     const manager = new SharedAndroidManager({
       dataDir: dir,
-      initialShowWindow: false,
       mockDriver: makeStubDriver(),
-      onShowWindowChanged: (show) => persistedWindowStates.push(show),
     });
 
     const frame = await manager.captureScreenFrame();
@@ -152,10 +149,6 @@ describe('SharedAndroidManager', () => {
     expect(frame?.width).toBe(1080);
     expect(frame?.height).toBe(2400);
     expect(frame?.dataUrl.startsWith('data:image/jpeg;base64,')).toBe(true);
-
-    const updated = await manager.setShowWindow(true);
-    expect(updated.showWindow).toBe(true);
-    expect(persistedWindowStates).toEqual([true]);
 
     manager.destroy();
   });

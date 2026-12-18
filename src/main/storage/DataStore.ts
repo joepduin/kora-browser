@@ -183,7 +183,6 @@ export class DataStore {
       language: 'nl',
       sidebarCollapsed: false,
       browserSplitRatio: 0.52,
-      androidShowWindow: false,
     };
     atomicWriteJson(this.settingsPath, defaults);
   }
@@ -203,7 +202,6 @@ export class DataStore {
       language: current?.language ?? 'nl',
       sidebarCollapsed: current?.sidebarCollapsed ?? false,
       browserSplitRatio: current?.browserSplitRatio ?? 0.52,
-      androidShowWindow: current?.androidShowWindow ?? false,
     };
   }
 

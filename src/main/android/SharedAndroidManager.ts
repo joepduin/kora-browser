@@ -737,9 +737,7 @@ interface LeaseWaiter {
 
 export interface SharedAndroidManagerOptions {
   dataDir: string;
-  initialShowWindow?: boolean;
   onStatusChanged?: (status: AndroidPhoneStatus) => void;
-  onShowWindowChanged?: (showWindow: boolean) => void;
   /** Internal test hook: inject driver without spawning OS processes */
   mockDriver?: AndroidDriver;
 }
@@ -747,7 +745,6 @@ export interface SharedAndroidManagerOptions {
 export class SharedAndroidManager {
   private readonly provisioner: AndroidProvisioner;
   private readonly onStatusChanged?: (status: AndroidPhoneStatus) => void;
-  private readonly onShowWindowChanged?: (showWindow: boolean) => void;
 
   private state: AndroidPhoneState;
   private setupStage: AndroidSetupStage = 'idle';
@@ -755,7 +752,6 @@ export class SharedAndroidManager {
   private setupMessage?: string;
   private lastError?: string;
 
-  private showWindow: boolean;
   private emulatorProc: ChildProcess | null = null;
   private deviceSerial: string | null = null;
   private driver: AndroidDriver | null = null;
@@ -776,12 +772,11 @@ export class SharedAndroidManager {
   private leaseReason?: string;
   private waitQueue: LeaseWaiter[] = [];
   private leaseWatchdog: ReturnType<typeof setTimeout> | null = null;
+  private locationHeartbeat: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: SharedAndroidManagerOptions) {
     this.provisioner = new AndroidProvisioner(opts.dataDir);
-    this.showWindow = opts.initialShowWindow ?? false;
     this.onStatusChanged = opts.onStatusChanged;
-    this.onShowWindowChanged = opts.onShowWindowChanged;
 
     if (opts.mockDriver) {
       this.driver = opts.mockDriver;
@@ -816,7 +811,6 @@ export class SharedAndroidManager {
       booted: this.booted,
       deviceSerial: this.deviceSerial,
       avdName: SHARED_AVD_NAME,
-      showWindow: this.showWindow,
       screenWidth: this.screenWidth,
       screenHeight: this.screenHeight,
       currentPackage: this.currentPackage,
@@ -834,7 +828,25 @@ export class SharedAndroidManager {
     };
   }
 
+  private stopLocationHeartbeat(): void {
+    if (this.locationHeartbeat) {
+      clearInterval(this.locationHeartbeat);
+      this.locationHeartbeat = null;
+    }
+  }
+
+  private startLocationHeartbeat(drv: AndroidDriver): void {
+    this.stopLocationHeartbeat();
+    this.locationHeartbeat = setInterval(() => {
+      if (this.driver === drv && this.booted) {
+        void drv.setGeoLocation?.().catch(() => undefined);
+      }
+    }, 45_000);
+    this.locationHeartbeat.unref?.();
+  }
+
   private clearDriver(): void {
+    this.stopLocationHeartbeat();
     try {
       this.driver?.dispose?.();
     } catch {
@@ -962,12 +974,7 @@ export class SharedAndroidManager {
     return this.setupPromise;
   }
 
-  async startPhone(opts?: { showWindow?: boolean }): Promise<AndroidPhoneStatus> {
-    if (opts?.showWindow !== undefined && opts.showWindow !== this.showWindow) {
-      this.showWindow = opts.showWindow;
-      this.onShowWindowChanged?.(this.showWindow);
-    }
-
+  async startPhone(): Promise<AndroidPhoneStatus> {
     if (this.startPromise) return this.startPromise;
 
     if (this.state === 'running' && this.driver && this.booted) {
@@ -1139,7 +1146,7 @@ export class SharedAndroidManager {
         const hasBootedOnce = hasAvdBootedOnce(paths.avdDir, paths.avdName);
         let profiles = buildEmulatorLaunchProfiles(
           paths.avdName,
-          this.showWindow,
+          false,
           process.platform,
           { hasBootedOnce }
         );
@@ -1192,7 +1199,7 @@ export class SharedAndroidManager {
           const child = spawn(paths.emulatorPath, profile.args, {
             cwd: emulatorCwd,
             env: emulatorEnv,
-            windowsHide: !this.showWindow,
+            windowsHide: true,
             stdio: ['ignore', 'pipe', 'pipe'],
           });
           this.emulatorProc = child;
@@ -1529,12 +1536,26 @@ export class SharedAndroidManager {
           '-s',
           this.deviceSerial,
           'shell',
-          'settings put global stay_on_while_plugged_in 7; settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; wm dismiss-keyguard',
+          [
+            'settings put global stay_on_while_plugged_in 7',
+            'settings put global window_animation_scale 0',
+            'settings put global transition_animation_scale 0',
+            'settings put global animator_duration_scale 0',
+            'cmd location set-location-enabled true',
+            'settings put secure location_mode 3',
+            'settings put global assisted_gps_enabled 1',
+            'wm dismiss-keyguard',
+            'for pkg in com.android.chrome $(pm list packages -3 2>/dev/null | cut -d: -f2); do pm grant "$pkg" android.permission.ACCESS_FINE_LOCATION 2>/dev/null; pm grant "$pkg" android.permission.ACCESS_COARSE_LOCATION 2>/dev/null; done',
+            'true',
+          ].join('; '),
         ],
-        6000,
+        8000,
         env
       ).catch(() => undefined);
     }
+
+    await drv.setGeoLocation?.().catch(() => undefined);
+    this.startLocationHeartbeat(drv);
 
     const [size, fg, playReady] = await Promise.all([
       drv.getScreenSize(true),
@@ -1569,20 +1590,6 @@ export class SharedAndroidManager {
     this.lastError = undefined;
     this.state = paths.installed ? 'stopped' : 'not_installed';
     this.releaseAllLeasesOnStop();
-    this.emitStatus();
-    return this.getStatus();
-  }
-
-  async setShowWindow(showWindow: boolean): Promise<AndroidPhoneStatus> {
-    const changed = this.showWindow !== showWindow;
-    this.showWindow = showWindow;
-    this.onShowWindowChanged?.(showWindow);
-
-    if (changed && this.state === 'running' && this.emulatorProc) {
-      await this.stopPhone();
-      return this.startPhone({ showWindow });
-    }
-
     this.emitStatus();
     return this.getStatus();
   }

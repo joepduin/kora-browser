@@ -83,7 +83,6 @@ const api: KoraApi = {
     setup: () => ipcRenderer.invoke(IPC.ANDROID_SETUP),
     start: () => ipcRenderer.invoke(IPC.ANDROID_START),
     stop: () => ipcRenderer.invoke(IPC.ANDROID_STOP),
-    setShowWindow: (showWindow) => ipcRenderer.invoke(IPC.ANDROID_SET_SHOW_WINDOW, showWindow),
     screenshot: () => ipcRenderer.invoke(IPC.ANDROID_SCREENSHOT),
     tap: (x, y) => ipcRenderer.invoke(IPC.ANDROID_TAP, x, y),
     swipe: (x1, y1, x2, y2, durationMs) =>

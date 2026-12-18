@@ -48,7 +48,6 @@ export interface AppSettings {
   language: 'nl' | 'en';
   sidebarCollapsed: boolean;
   browserSplitRatio: number;
-  androidShowWindow?: boolean;
 }
 
 export type AndroidPhoneState =
@@ -76,7 +75,6 @@ export interface AndroidPhoneStatus {
   booted: boolean;
   deviceSerial: string | null;
   avdName: string;
-  showWindow: boolean;
   screenWidth: number;
   screenHeight: number;
   currentPackage?: string;
@@ -517,7 +515,6 @@ export interface KoraApi {
     setup(): Promise<AndroidPhoneStatus>;
     start(): Promise<AndroidPhoneStatus>;
     stop(): Promise<AndroidPhoneStatus>;
-    setShowWindow(showWindow: boolean): Promise<AndroidPhoneStatus>;
     screenshot(): Promise<AndroidScreenFrame | null>;
     tap(x: number, y: number): Promise<void>;
     swipe(x1: number, y1: number, x2: number, y2: number, durationMs?: number): Promise<void>;
